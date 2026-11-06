@@ -191,12 +191,14 @@ class HttpQueryServiceClient(BaseQueryServiceClient):
         cube_name: str,
         version: str | None = None,
         request_headers: dict[str, str] | None = None,
+        strategy: str | None = None,
     ) -> dict[str, Any]:
         """Deactivate a cube's Druid materialization workflow via HTTP query service."""
         return self._client.deactivate_cube_workflow(  # pragma: no cover
             cube_name=cube_name,
             version=version,
             request_headers=request_headers,
+            strategy=strategy,
         )
 
     def deactivate_workflows(

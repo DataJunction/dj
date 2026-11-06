@@ -1392,6 +1392,33 @@ class TestQueryServiceClient:
         assert mock_request.call_args[0][0] == "/cubes/test.cube/workflow?version=v3"
         assert result["status"] == "deactivated"
 
+    def test_deactivate_cube_workflow_with_strategy(
+        self,
+        mocker: MockerFixture,
+    ) -> None:
+        """
+        A strategy narrows the deactivation to that strategy's workflows.
+        """
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.text = '{"status": "paused"}'
+        mock_response.json.return_value = {"status": "paused"}
+        mock_request = mocker.patch(
+            "datajunction_server.service_clients.RequestsSessionWithEndpoint.delete",
+            return_value=mock_response,
+        )
+
+        QueryServiceClient(uri=self.endpoint).deactivate_cube_workflow(
+            "test.cube",
+            version="v3",
+            strategy="full",
+        )
+
+        assert (
+            mock_request.call_args[0][0]
+            == "/cubes/test.cube/workflow?version=v3&strategy=full"
+        )
+
     def test_deactivate_cube_workflow_failure_returns_failed_status(
         self,
         mocker: MockerFixture,

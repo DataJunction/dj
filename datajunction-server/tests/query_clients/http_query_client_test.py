@@ -66,6 +66,7 @@ class TestHttpQueryServiceClientCubeV2Methods:
             cube_name="test.cube",
             version=None,
             request_headers={"X-Test": "1"},
+            strategy=None,
         )
 
     def test_deactivate_cube_workflow_with_version(self, mock_client):
@@ -77,12 +78,14 @@ class TestHttpQueryServiceClientCubeV2Methods:
             "test.cube",
             version="v3",
             request_headers={"X-Test": "1"},
+            strategy="full",
         )
 
         mock_inner.deactivate_cube_workflow.assert_called_once_with(
             cube_name="test.cube",
             version="v3",
             request_headers={"X-Test": "1"},
+            strategy="full",
         )
 
     def test_deactivate_workflows(self, mock_client):
