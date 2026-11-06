@@ -45,6 +45,7 @@ from datajunction_server.models.materialization import (
     GenericMaterializationConfig,
     MaterializationInfo,
     MaterializationJobTypeEnum,
+    MaterializationStrategy,
     Measure,
     MetricMeasures,
     UpsertMaterialization,
@@ -810,14 +811,65 @@ async def apply_cube_materialization_swap(
             outcome,
             request_headers,
         )
-    stop_cube_materialization_workflows(
-        query_service_client=query_service_client,
-        cube_name=swap.cube_name,
-        cube_version=swap.previous_version,
-        materializations=swap.superseded,
-        request_headers=request_headers,
-    )
+    if swap.superseded:
+        stop_cube_materialization_workflows(
+            query_service_client=query_service_client,
+            cube_name=swap.cube_name,
+            cube_version=swap.previous_version,
+            materializations=swap.superseded,
+            request_headers=request_headers,
+            survivors=await _swap_survivors(session, swap),
+        )
     return outcome
+
+
+async def _active_materializations(
+    session: AsyncSession,
+    node_revision_id: int,
+) -> list[Materialization]:
+    """The materializations still active on a node revision."""
+    return list(
+        (
+            await session.execute(
+                select(Materialization)
+                .where(
+                    Materialization.node_revision_id == node_revision_id,
+                    Materialization.deactivated_at.is_(None),
+                )
+                .order_by(Materialization.id),
+            )
+        )
+        .scalars()
+        .all(),
+    )
+
+
+async def _swap_survivors(
+    session: AsyncSession,
+    swap: CubeMaterializationSwap,
+) -> list[Materialization]:
+    """
+    The cube's materializations a swap leaves running beside the ones it stops.
+
+    Only a swap within one revision has any: a version bump supersedes every row
+    of the old revision, and no row of the new one shares a workflow with it.
+    """
+    if swap.previous_version != swap.new_version:
+        return []
+    superseded = {id(mat) for mat in swap.superseded}
+    try:
+        return [
+            mat
+            for mat in await _active_materializations(session, swap.new_revision_id)
+            if id(mat) not in superseded
+        ]
+    except Exception as exc:  # pragma: no cover
+        _logger.warning(
+            "Cannot read the active materializations of cube=%s: %s (continuing)",
+            swap.cube_name,
+            str(exc),
+        )
+        return []
 
 
 async def _launch_backfill(
@@ -1014,12 +1066,23 @@ def _as_day(value: Any) -> date | None:
         return None
 
 
+def recorded_workflow_names(materialization: Materialization) -> list[str]:
+    """
+    The workflow names DJ wrote down for a materialization.
+
+    Kept on the row, except for a cube planner row, which keeps them in its config.
+    """
+    config = materialization.config if isinstance(materialization.config, dict) else {}
+    return list(materialization.workflow_names or config.get("workflow_names") or [])
+
+
 def stop_cube_materialization_workflows(
     query_service_client: QueryServiceClient,
     cube_name: str,
     cube_version: str,
     materializations: list[Materialization],
     request_headers: dict[str, str] | None = None,
+    survivors: Sequence[Materialization] = (),
 ) -> str | None:
     """
     Ask the query service to stop the workflows behind cube materializations.
@@ -1030,6 +1093,12 @@ def stop_cube_materialization_workflows(
     names fall back to the cube name + version endpoint, whose arguments are
     identical for every materialization on a revision, so it is called at most once.
 
+    `survivors` are the cube's materializations that stay active. A cube can have
+    one materialization per strategy, so stopping one must not stop another: a
+    name a survivor also recorded is not stopped, and the fallback is told which
+    strategies to stop rather than stopping the whole cube version. Before each
+    strategy had its own workflow, two rows could record the same name.
+
     Never raises: a query service that is unreachable, or that has already forgotten
     the workflow, must not block the DJ-side operation that triggered the teardown.
     Returns a message describing the failure instead, `None` when there was none, so
@@ -1037,17 +1106,31 @@ def stop_cube_materialization_workflows(
     has already dropped its own record of the materialization, and a workflow left
     running past that point is one nothing will ever clean up.
     """
+    kept = {
+        name for survivor in survivors for name in recorded_workflow_names(survivor)
+    }
     workflow_names: list[str] = []
-    needs_legacy_stop = False
+    legacy_strategies: list[str | None] = []
     for materialization in materializations:
-        config = (
-            materialization.config if isinstance(materialization.config, dict) else {}
+        recorded = recorded_workflow_names(materialization)
+        if recorded:
+            for name in recorded:
+                if name not in kept and name not in workflow_names:
+                    workflow_names.append(name)
+            continue
+        strategy = (
+            # Scoped only when something else on the cube keeps running, and only
+            # for a `druid_cube` row: the query service names only those per
+            # strategy, and an older job's workflow name tells no strategy.
+            MaterializationStrategy(materialization.strategy).value
+            if survivors
+            and materialization.strategy
+            and materialization.job
+            == MaterializationJobTypeEnum.DRUID_CUBE.value.job_class
+            else None
         )
-        names = materialization.workflow_names or config.get("workflow_names") or []
-        if names:
-            workflow_names.extend(names)
-        else:
-            needs_legacy_stop = True
+        if strategy not in legacy_strategies:
+            legacy_strategies.append(strategy)
     try:
         if workflow_names:
             query_service_client.deactivate_workflows(
@@ -1059,16 +1142,18 @@ def stop_cube_materialization_workflows(
                 cube_name,
                 workflow_names,
             )
-        if needs_legacy_stop:
+        for strategy in legacy_strategies:
             query_service_client.deactivate_cube_workflow(
                 cube_name,
                 version=cube_version,
                 request_headers=request_headers,
+                **({"strategy": strategy} if strategy else {}),
             )
             _logger.info(
-                "Deactivated workflow for cube=%s version=%s (legacy)",
+                "Deactivated workflow for cube=%s version=%s strategy=%s (legacy)",
                 cube_name,
                 cube_version,
+                strategy,
             )
     except Exception as exc:
         _logger.warning(
@@ -1258,6 +1343,10 @@ async def schedule_materialization_jobs(
     materialization_jobs = {
         cls.__name__: cls for cls in MaterializationJob.__subclasses__()
     }
+    previous = {
+        materialization.name: recorded_workflow_names(materialization)
+        for materialization in materializations
+    }
     materialization_to_output = {}
     for materialization in materializations:
         clazz = materialization_jobs.get(materialization.job)
@@ -1269,7 +1358,69 @@ async def schedule_materialization_jobs(
                 is_branch_deploy=is_branch_deploy,
             )
     await record_workflow_names(session, materializations, materialization_to_output)
+    await retire_dropped_workflows(
+        session,
+        node_revision_id,
+        previous,
+        materialization_to_output,
+        query_service_client,
+        request_headers,
+    )
     return materialization_to_output
+
+
+async def retire_dropped_workflows(
+    session: AsyncSession,
+    node_revision_id: int,
+    previous: dict[str, list[str]],
+    scheduled: dict[str, MaterializationInfo],
+    query_service_client: QueryServiceClient,
+    request_headers: dict[str, str] | None = None,
+) -> list[str]:
+    """
+    Stop the workflows a rescheduled materialization no longer runs on.
+
+    The query service can move a materialization to a new workflow name. When a
+    cube got one workflow per strategy, a cube whose only materialization was
+    `full` moved off the shared name. The old workflow is still active and runs on
+    its schedule, and once the new names are recorded nothing else knows of it.
+    So a name the row recorded before and does not record now is stopped, unless
+    another active materialization of the revision still records it: before each
+    strategy had its own workflow, two rows could record the same name.
+
+    Never raises, and returns the names it stopped.
+    """
+    dropped = [
+        name
+        for mat_name, before in previous.items()
+        if (info := scheduled.get(mat_name)) and info.workflow_names
+        for name in before
+        if name not in info.workflow_names
+    ]
+    if not dropped:
+        return []
+    try:
+        claimed = {
+            name
+            for mat in await _active_materializations(session, node_revision_id)
+            for name in recorded_workflow_names(mat)
+        }
+        retired = list(dict.fromkeys(name for name in dropped if name not in claimed))
+        if retired:
+            query_service_client.deactivate_workflows(
+                workflow_names=retired,
+                request_headers=request_headers,
+            )
+            _logger.info("Deactivated workflows no longer scheduled: %s", retired)
+        return retired
+    except Exception as exc:
+        _logger.warning(
+            "Failed to deactivate workflows %s that are no longer scheduled: %s "
+            "(continuing)",
+            dropped,
+            str(exc),
+        )
+        return []
 
 
 async def record_workflow_names(

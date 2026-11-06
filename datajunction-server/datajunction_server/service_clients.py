@@ -7,7 +7,7 @@ import logging
 from enum import Enum
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urljoin
+from urllib.parse import urlencode, urljoin
 
 import httpx
 import requests
@@ -669,6 +669,7 @@ class QueryServiceClient:
         cube_name: str,
         version: str | None = None,
         request_headers: dict[str, str] | None = None,
+        strategy: str | None = None,
     ) -> dict[str, Any]:
         """
         Deactivate a cube's Druid materialization workflows by cube name and version.
@@ -677,13 +678,21 @@ class QueryServiceClient:
             cube_name: Full cube name (e.g., 'default.my_cube').
             version: Optional cube version. If provided, deactivates version-specific
                      workflows. If not provided, falls back to legacy naming.
+            strategy: Optional strategy. If provided, deactivates only the workflows
+                      of that strategy, so the cube's other materializations keep
+                      running.
 
         Returns:
             Dict with 'status'
         """
         url = f"/cubes/{cube_name}/workflow"
-        if version:
-            url = f"{url}?version={version}"
+        params = {
+            key: value
+            for key, value in (("version", version), ("strategy", strategy))
+            if value
+        }
+        if params:
+            url = f"{url}?{urlencode(params)}"
 
         response = self.requests_session.delete(
             url,

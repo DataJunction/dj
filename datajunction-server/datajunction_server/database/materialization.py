@@ -184,6 +184,9 @@ class Materialization(Base):
                     .raiseload("*"),
                 ),
             )
+            # A fixed order, so the query service is always asked to schedule a
+            # cube's materializations in the same sequence.
+            .order_by(cls.id)
         )
         result = await session.execute(statement)
         return result.unique().scalars().all()
