@@ -1,3 +1,5 @@
+"""Reuse of DJ's parsed query ASTs during semantic fingerprinting."""
+
 import asyncio
 
 import pytest
@@ -5,6 +7,7 @@ import pytest
 from datajunction_server.internal.deployment.utils import extract_node_graph
 from datajunction_server.models.deployment import (
     ColumnSpec,
+    DimensionJoinLinkSpec,
     DimensionSpec,
     MetricSpec,
     SourceSpec,
@@ -13,6 +16,7 @@ from datajunction_server.models.deployment import (
 from datajunction_server.semantic_fingerprints import v2_dependencies
 from datajunction_server.semantic_fingerprints.engine import local_node_fingerprint
 from datajunction_server.semantic_fingerprints.v2 import (
+    ComponentKey,
     SemanticGraphSnapshot,
     compare_components,
     compute_v2_fingerprints,
@@ -157,7 +161,7 @@ def test_copied_namespace_invalidates_stale_ast_without_mutating_caller():
 
 @pytest.mark.parametrize(
     ("required_dimensions", "expected_precision"),
-    [([], "precise"), (["ns.project.amount"], "unknown")],
+    [([], "precise"), (["ns.project.amount"], "conservative")],
 )
 def test_authored_metric_alias_is_stable_after_v1_parse_cache(
     required_dimensions,
@@ -179,9 +183,7 @@ def test_authored_metric_alias_is_stable_after_v1_parse_cache(
 
     assert fresh.nodes == after_v1_cache.nodes
     assert after_v1_cache.nodes["ns.total"].precision == expected_precision
-    assert (after_v1_cache.nodes["ns.total"].full.digest is not None) == (
-        expected_precision != "unknown"
-    )
+    assert after_v1_cache.nodes["ns.total"].full.digest is not None
 
 
 def evaluate_projection(query):
@@ -223,16 +225,18 @@ def evaluate_opaque_relation(query, hidden_table):
 
 
 def test_opaque_query_tokens_ignore_comments_and_whitespace():
-    before = evaluate_projection(
-        "SELECT amount FROM ns.source GROUP BY amount",
+    before = evaluate_metric(
+        "SELECT SUM(amount) FROM ns.project",
+        ["ns.project.amount"],
     )
-    after = evaluate_projection(
-        "SELECT /* explanation */ amount FROM ns.source GROUP BY amount",
+    after = evaluate_metric(
+        "SELECT /* explanation */ SUM ( amount ) FROM ns.project",
+        ["ns.project.amount"],
     )
 
-    assert_conservative(before, "ns.project")
-    assert_conservative(after, "ns.project")
-    assert_unchanged(before.nodes["ns.project"].full, after.nodes["ns.project"].full)
+    assert_conservative(before, "ns.total")
+    assert_conservative(after, "ns.total")
+    assert_unchanged(before.nodes["ns.total"].full, after.nodes["ns.total"].full)
 
 
 def test_tablesample_erased_from_ast_does_not_produce_equal_fingerprint():
@@ -377,6 +381,78 @@ def test_inner_cte_names_do_not_shadow_physical_relations_outside_their_scope():
     after = evaluate(*specs.values())
 
     assert_changed(before.nodes["ns.project"].full, after.nodes["ns.project"].full)
+
+
+def test_abbreviated_dimension_attribute_in_filter_keeps_node_and_role_route():
+    fact = source(
+        "ns.fact",
+        "fact",
+        (("amount", "double"), ("country_id", "bigint")),
+        dimension_links=[
+            DimensionJoinLinkSpec(
+                dimension_node="ns.country",
+                join_on="ns.fact.country_id = ns.country.id",
+                role="launch",
+            ),
+        ],
+    )
+    country_rows = source(
+        "ns.country_rows",
+        "countries",
+        (("id", "bigint"), ("name", "string")),
+    )
+    country = DimensionSpec(
+        name="ns.country",
+        query="SELECT id, name FROM ns.country_rows",
+        columns=country_rows.columns,
+    )
+    query = (
+        "SELECT SUM(amount) FILTER "
+        "(WHERE country.name[launch] = 'US') AS total FROM ns.fact"
+    )
+    transform = TransformSpec(
+        name="ns.total",
+        query=query,
+        columns=[ColumnSpec(name="total", type="double")],
+    )
+    specs = {
+        spec.rendered_name: spec for spec in (fact, country_rows, country, transform)
+    }
+    before = evaluate(*specs.values())
+    changed_country = country.model_copy(
+        update={"query": "SELECT id, UPPER(name) AS name FROM ns.country_rows"},
+    )
+    after_specs = {**specs, "ns.country": changed_country}
+    after = evaluate(*after_specs.values())
+    assert_changed(before.nodes["ns.total"].full, after.nodes["ns.total"].full)
+
+    changed_route = fact.model_copy(
+        update={
+            "dimension_links": [
+                DimensionJoinLinkSpec(
+                    dimension_node="ns.country",
+                    join_on="ns.fact.country_id + 1 = ns.country.id",
+                    role="launch",
+                ),
+            ],
+        },
+        deep=True,
+    )
+    route_before = evaluate(*specs.values())
+    route_after = evaluate(
+        changed_route,
+        country_rows,
+        country,
+        transform,
+    )
+    assert_changed(
+        route_before.nodes["ns.total"].full,
+        route_after.nodes["ns.total"].full,
+    )
+    assert (
+        "opaque_dimension_output:ns.country:name",
+        ComponentKey("ns.country", "output", "name"),
+    ) in before.bindings[ComponentKey("ns.total", "opaque")]
 
 
 def test_dimension_alias_overlap_uses_the_longest_matching_name():
