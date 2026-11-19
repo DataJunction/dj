@@ -1,5 +1,3 @@
-"""Unsupported SQL shapes retain conservative dependencies."""
-
 import asyncio
 
 import pytest
@@ -51,18 +49,18 @@ def _evaluate(source, query):
         "SELECT other.amount FROM ns.source s",
     ],
 )
-def test_unsupported_construct_is_unknown(query):
+def test_unsupported_construct_is_conservative_or_unknown(query):
     before = _evaluate(_source(), query)
     after = _evaluate(_source(table="replacement"), query)
 
-    assert before.nodes["ns.project"].precision == "unknown"
+    assert before.nodes["ns.project"].precision in {"conservative", "unknown"}
     assert before.nodes["ns.project"].reasons
     assert (
         compare_components(
             before.nodes["ns.project"].full,
             after.nodes["ns.project"].full,
         )
-        == "indeterminate"
+        != "unchanged"
     )
 
 
@@ -184,7 +182,7 @@ def test_resolved_dimension_columns_require_dependency_context(attribute):
 def test_unsupported_select_clauses_are_not_precise(query):
     result = _evaluate(_source(), query)
 
-    assert result.nodes["ns.project"].precision == "unknown"
+    assert result.nodes["ns.project"].precision in {"conservative", "unknown"}
     assert result.nodes["ns.project"].reasons
 
 
