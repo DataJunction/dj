@@ -1,3 +1,5 @@
+"""Unsupported SQL shapes retain conservative dependencies."""
+
 import asyncio
 
 import pytest
