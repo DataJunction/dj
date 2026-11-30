@@ -1,10 +1,12 @@
 """CTE sharing must preserve each independently optimized query's bindings."""
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import duckdb
 import pytest
 
+from datajunction_server.construction.build_v3 import builder
 from datajunction_server.construction.build_v3.combiners import _create_ctes
 from datajunction_server.construction.build_v3.cte_identity import CTENameRegistry
 from datajunction_server.construction.build_v3.metrics import (
@@ -17,6 +19,9 @@ from datajunction_server.construction.build_v3.types import (
     DecomposedMetricInfo,
     GeneratedMeasuresSQL,
     GrainGroupSQL,
+)
+from datajunction_server.construction.build_v3.window_lookback import (
+    WindowLookbackPlan,
 )
 from datajunction_server.models.decompose import (
     Aggregability,
@@ -547,8 +552,8 @@ def test_window_and_filter_wrappers_avoid_existing_names(collision, source):
     generated = generate_metrics_sql(ctx, measures, decomposed)
     names = [cte.alias.name.casefold() for cte in generated.query.ctes]
     assert len(names) == len(set(names))
-    # Window lookback densification looks up this fixed name. Only a relation
-    # that a top-level CTE could actually capture may displace it.
+    # Only a relation that a top-level CTE could actually capture displaces
+    # the preferred wrapper name.
     assert ("base_metrics" in names) == (
         collision != "base_metrics" or source != "physical"
     )
@@ -560,6 +565,121 @@ def test_window_and_filter_wrappers_avoid_existing_names(collision, source):
             (1, 2, None),
             (2, 3, 2),
         ]
+
+
+@pytest.mark.parametrize("source", ["plain", "cte", "physical", "qualified"])
+@pytest.mark.parametrize("with_cohort", [False, True])
+async def test_lookback_densifies_window_input_after_name_collision(
+    source,
+    with_cohort,
+    monkeypatch,
+):
+    """Sparse windows count calendar rows even when base_metrics is occupied."""
+    partition = "PARTITION BY example.date.region " if with_cohort else ""
+    definitions = {
+        "example.total": "SELECT SUM(cnt_sum)",
+        "example.running": "SELECT SUM(example.total) OVER "
+        f"({partition}ORDER BY example.date.day ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
+    }
+    nodes = {
+        name: SimpleNamespace(
+            name=name,
+            type=NodeType.METRIC,
+            current=SimpleNamespace(query=query, columns=[SimpleNamespace(type="int")]),
+        )
+        for name, query in definitions.items()
+    }
+    component = MetricComponent(
+        name="cnt_sum",
+        expression="cnt",
+        aggregation="SUM",
+        rule=AggregationRule(type=Aggregability.FULL),
+    )
+    decomposed = {
+        name: DecomposedMetricInfo(
+            metric_node=nodes[name],
+            components=[component] if name == "example.total" else [],
+            aggregability=Aggregability.FULL,
+            combiner=query,
+            derived_ast=parse(query),
+        )
+        for name, query in definitions.items()
+    }
+    dimension_names = ["day", "region"] if with_cohort else ["day"]
+    ctx = BuildContext(
+        session=SimpleNamespace(),
+        metrics=list(definitions),
+        dimensions=[f"example.date.{name}" for name in dimension_names],
+        dialect=Dialect.DUCKDB,
+        nodes=nodes,
+        parent_map={"example.running": ["example.total"]},
+        metric_filters=["example.running > 0"],
+        decomposed_metrics=decomposed,
+    )
+    table = {"physical": "base_metrics", "qualified": "q.base_metrics"}.get(
+        source,
+        "evidence",
+    )
+    columns = ", ".join([*dimension_names, "cnt_sum"])
+    sql = f"SELECT {columns} FROM {table}"
+    if source == "cte":
+        sql = f"WITH base_metrics AS ({sql}) SELECT {columns} FROM base_metrics"
+    base = group(sql, "fact", Dialect.DUCKDB)
+    base.grain = dimension_names
+    base.columns = [
+        ColumnMetadata(
+            name=name,
+            semantic_name=f"example.date.{name}",
+            type="string" if name == "region" else "int",
+            semantic_type="dimension",
+        )
+        for name in dimension_names
+    ]
+    base.metrics = ["example.total"]
+    base.components = [component]
+    measures = GeneratedMeasuresSQL(
+        grain_groups=[base],
+        dialect=Dialect.DUCKDB,
+        requested_dimensions=ctx.dimensions,
+        ctx=ctx,
+    )
+    offset = parse("SELECT 1 AS low_val").to_cte(ast.Name("lookback_low"))
+    low = parse("SELECT (SELECT low_val FROM lookback_low)").select.projection[0]
+    plan = WindowLookbackPlan(
+        output_restrictions=[("day", ast.Number(3), ast.Number(4))],
+        densify_specs=[("day", "calendar", "day", low, ast.Number(4))],
+        offset_ctes=[offset],
+    )
+    # Supply planned inputs without a metadata database, then run the real
+    # generator and the builder's densification/output-restriction passes.
+    monkeypatch.setattr(builder, "setup_build_context", AsyncMock(return_value=ctx))
+    monkeypatch.setattr(builder, "build_grain_groups", AsyncMock(return_value=measures))
+    monkeypatch.setattr(builder, "apply_live_window_lookback", lambda ctx: plan)
+    generated = await builder._build_metrics_sql(
+        session=ctx.session,
+        metrics=ctx.metrics,
+        dimensions=ctx.dimensions,
+        dialect=Dialect.DUCKDB,
+        use_materialized=False,
+    )
+    with duckdb.connect() as conn:
+        conn.execute("CREATE SCHEMA q")
+        conn.execute("CREATE TABLE calendar AS SELECT * FROM range(1, 5) AS t(day)")
+        conn.execute(f"CREATE TABLE {table}(day INT, region VARCHAR, cnt_sum INT)")
+        conn.execute(
+            f"INSERT INTO {table} VALUES (1,'north',5),(3,'north',7),(4,'north',11)",
+        )
+        if with_cohort:
+            conn.execute(f"INSERT INTO {table} VALUES (2,'south',3),(4,'south',2)")
+            expected = [
+                (3, "north", 7, 7),
+                (3, "south", 0, 3),
+                (4, "north", 11, 18),
+                (4, "south", 2, 2),
+            ]
+        else:
+            expected = [(3, 7, 7), (4, 11, 18)]
+        assert sorted(conn.execute(generated.sql).fetchall()) == expected
 
 
 def test_combined_measures_keep_variants_and_output_names():

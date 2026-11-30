@@ -27,8 +27,8 @@ class CTENameRegistry:
         # retain the generic rule: fold unquoted names, preserve quoted names.
         self.dialect = SQLGlotDialect.classes.get(str(dialect), SQLGlotDialect)()
         # Fixed names are emitted by the caller; lifted CTEs must not keep them.
-        # Reserve quoted spellings too: later stages also locate these aliases
-        # by their literal names (for example, lookback's base_metrics wrapper).
+        # Reserve quoted spellings too so lifted CTEs leave these preferred
+        # wrapper names available under case-sensitive identifier policies.
         self.fixed = {
             self.key(ast.Name(name, quote_style=quote_style))
             for name in (*self.WRAPPER_NAMES, *(reserved or []))
@@ -90,7 +90,7 @@ class CTENameRegistry:
 
         Lifted variants are already distinct. Relation aliases and qualified
         physical tables cannot be captured by a CTE name, so they do not force
-        fixed wrapper names such as base_metrics (which later stages look up).
+        a different name for wrappers such as base_metrics.
         """
         names = cls([], dialect=dialect)
         names.used = {

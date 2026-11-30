@@ -9,7 +9,10 @@ from datajunction_server.sql.parsing import ast
 from datajunction_server.sql.parsing.backends.antlr4 import parse
 
 if TYPE_CHECKING:
-    from datajunction_server.construction.build_v3.types import BuildContext
+    from datajunction_server.construction.build_v3.types import (
+        BuildContext,
+        GeneratedSQL,
+    )
 
 
 @dataclass
@@ -695,11 +698,11 @@ def apply_live_window_lookback(ctx: BuildContext) -> WindowLookbackPlan | None:
 
 
 def densify_window_base_metrics(
-    result: ast.Query,
+    result: GeneratedSQL,
     plan: WindowLookbackPlan | None,
 ) -> None:
     """
-    Rewrite the ``base_metrics`` CTE (the per-date grain relation the live
+    Rewrite the retained window-input CTE (the per-date grain relation the live
     window reads from) into a DENSE series so ``ROWS BETWEEN N PRECEDING``
     counts calendar positions rather than physical fact rows.
 
@@ -748,22 +751,20 @@ def densify_window_base_metrics(
     0-fill; every non-aggregation projection is a group-by dimension (the one
     aliased ``output_col_name`` is the order column; the rest are cohort dims).
 
-    No-op when no densification spec was registered.
+    The generator supplies the CTE directly; its allocated alias may differ
+    from ``base_metrics`` when that name is already occupied.
+
+    No-op when no densification spec or window-input CTE was registered.
     """
     if plan is None or not plan.densify_specs:
         return
 
     # Prepend the offset CTEs so the ranked subquery is defined before the fact
     # scan CTEs that reference it (CTE forward-references are not legal in Trino).
-    result.ctes = plan.offset_ctes + list(result.ctes)
+    result.query.ctes = plan.offset_ctes + list(result.query.ctes)
 
-    # Locate the base_metrics CTE by alias.
-    base_metrics_cte: ast.Query | None = None
-    for cte in result.ctes:
-        if cte.alias is not None and cte.alias.name == "base_metrics":
-            base_metrics_cte = cte
-            break
-    if base_metrics_cte is None:  # pragma: no cover
+    base_metrics_cte = result.window_base_metrics_cte
+    if base_metrics_cte is None:
         return
 
     spine_alias = "__spine"
