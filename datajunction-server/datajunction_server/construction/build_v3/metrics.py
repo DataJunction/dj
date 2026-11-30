@@ -31,8 +31,7 @@ from datajunction_server.construction.build_v3.filters import (
     parse_filter,
 )
 from datajunction_server.construction.build_v3.projection import (
-    column_inputs,
-    input_reference,
+    bind_metric_inputs,
 )
 from datajunction_server.construction.build_v3.types import (
     BaseMetricsResult,
@@ -827,31 +826,7 @@ def process_base_metrics(
             if not decomposed.components:
                 # Non-decomposable metric (like MAX_BY) - use original expression
                 # with column references rewritten to point to grain group CTE
-                expr_ast: ast.Expression = deepcopy(decomposed.combiner_ast)
-
-                # Rewrite column references in the expression to use the CTE alias
-                # _table must be an ast.Table (not ast.Name) for proper stringification
-                cte_table = ast.Table(name=ast.Name(alias))
-                for expression in list(column_inputs(expr_ast)):
-                    reference = input_reference(expression, gg.parent_name)
-                    try:
-                        input_alias = gg.input_column_aliases[reference]
-                    except KeyError as exc:
-                        raise DJInvalidInputException(
-                            f"Metric input {reference} was not projected by {gg.parent_name}",
-                        ) from exc
-                    input_alias = gg.raw_metric_input_aliases.get(
-                        input_alias,
-                        input_alias,
-                    )
-                    replacement = ast.Column(
-                        name=ast.Name(input_alias),
-                        _table=cte_table,
-                    )
-                    if expression is expr_ast:
-                        expr_ast = replacement
-                    else:
-                        expression.swap(replacement)
+                expr_ast = bind_metric_inputs(decomposed.combiner_ast, gg, alias)
 
                 metric_exprs[metric_name] = MetricExprInfo(
                     expr_ast=expr_ast,

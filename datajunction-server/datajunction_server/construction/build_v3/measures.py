@@ -1093,16 +1093,14 @@ def _build_group_by(
     resolved_dimensions: list[ResolvedDimension],
     dim_aliases: dict[tuple[str, str | None], str],
     main_alias: str,
-    grain_col_specs: list[tuple[ast.Expression, str]],
-    projected_dim_col_names: set[str],
+    grain_expressions: list[ast.Expression],
     filter_dimensions: set[str],
     parent_node_name: str | None = None,
 ) -> tuple[list[ast.Expression], dict[str, int]]:
     """Build the GROUP BY clause from dimensions and grain columns.
 
-    Dimensions marked as filter-only are excluded.  Grain columns that are
-    simple identifiers already present as a dimension are also skipped to
-    avoid duplicates.
+    Dimensions marked as filter-only are excluded. Grain expressions reuse
+    the bound projections, so deduplication includes source and join semantics.
 
     When a dimension's projection is wrapped in COALESCE (full-skip with
     a co-joined sibling dim — see :func:`build_dimension_col_expr`), the
@@ -1128,18 +1126,17 @@ def _build_group_by(
             ),
         )
 
-    for gc_expr, gc_alias in grain_col_specs:
-        if isinstance(gc_expr, ast.Column):
-            if gc_expr.name.name not in projected_dim_col_names:
-                group_by.append(make_column_ref(gc_expr.name.name, main_alias))
-        else:
-            # Repeat the expression in GROUP BY rather than referencing the
-            # projection alias.  Trino's analyzer resolves GROUP BY items
-            # against the FROM scope and does not fall back to SELECT aliases
-            # for complex expressions (e.g. ``IF(...)`` over filter columns),
-            # so an alias reference here would raise
-            # "Column ... cannot be resolved".  Spark accepts both forms.
-            group_by.append(deepcopy(gc_expr))
+    grouped_expressions = {str(expression) for expression in group_by}
+    for expression in grain_expressions:
+        expression = deepcopy(expression)
+        if isinstance(expression, ast.Aliasable):
+            expression.alias = None
+        # Compare the bound SQL, including table aliases and COALESCE. Repeat
+        # expressions rather than SELECT aliases for Trino GROUP BY support.
+        sql = str(expression)
+        if sql not in grouped_expressions:
+            group_by.append(expression)
+            grouped_expressions.add(sql)
 
     return group_by, dimension_positions
 
@@ -1460,11 +1457,6 @@ def build_select_ast(
     # column references to use the table alias, and select it with a clean alias.
     #
     # Simple inputs share bindings with dimensions and raw metric inputs.
-    # GROUP BY retains its dimension/source-column deduplication below.
-    projected_dim_col_names: set[str] = set()
-    for rd in resolved_dimensions:
-        if rd.original_ref not in effective_filter_dimensions:
-            projected_dim_col_names.add(rd.column_name)
     grain_aliases: list[str] = []
     for gc_expr, gc_alias in grain_col_specs:
         if isinstance(gc_expr, ast.Column):
@@ -1550,12 +1542,22 @@ def build_select_ast(
     for expression in raw_inputs or []:
         emit_input(expression)
 
+    grain_output_names = set(grain_aliases)
+    grain_expressions = [
+        cast(
+            ast.Expression,
+            column.expression.child
+            if isinstance(column.expression, ast.Alias)
+            else column.expression,
+        )
+        for column in projection.columns
+        if column.metadata.name in grain_output_names
+    ]
     group_by, dimension_group_by_positions = _build_group_by(
         resolved_dimensions,
         dim_aliases,
         main_alias,
-        grain_col_specs,
-        projected_dim_col_names,
+        grain_expressions,
         effective_filter_dimensions,
         parent_node_name=parent_node.name,
     )

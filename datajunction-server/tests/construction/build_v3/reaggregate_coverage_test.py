@@ -794,6 +794,10 @@ def test_build_select_ast_preserves_input_when_grain_alias_is_occupied(
         "t1.id value",
         f"t1.value {input_alias}",
     ]
+    assert [str(column) for column in result.query.select.group_by] == [
+        "t1.id",
+        "t1.value",
+    ]
 
 
 def test_build_select_ast_rejects_metric_without_metadata():
@@ -921,6 +925,34 @@ def test_non_decomposable_inputs_keep_dimension_roles():
     )
 
 
+@pytest.mark.parametrize("grain_source", ["t1", "t2"])
+def test_group_by_distinguishes_same_named_inputs_from_different_sources(grain_source):
+    """Only a grain expression from the dimension's actual source is redundant."""
+    dimension_node = cast(Node, _source_node("test.dimension"))
+    dimension = ResolvedDimension(
+        original_ref="test.dimension.value",
+        node_name="test.dimension",
+        column_name="value",
+        role=None,
+        join_path=JoinPath(links=[], target_dimension=dimension_node),
+        is_local=False,
+    )
+    expression = parse(f"SELECT {grain_source}.value").select.projection[0]
+
+    group_by, positions = _build_group_by(
+        [dimension],
+        {("test.dimension", ""): "t2"},
+        "t1",
+        [expression, expression],
+        set(),
+    )
+
+    assert positions == {"test.dimension.value": 0}
+    assert [str(column) for column in group_by] == (
+        ["t2.value", "t1.value"] if grain_source == "t1" else ["t2.value"]
+    )
+
+
 def test_group_by_positions_include_coalesced_sibling_dimension():
     """The position is recorded while the full-skip COALESCE is built."""
     sibling_node = cast(Node, _source_node("test.customer"))
@@ -960,7 +992,6 @@ def test_group_by_positions_include_coalesced_sibling_dimension():
         {("test.customer", ""): "t2"},
         "t1",
         [],
-        set(),
         set(),
         parent_node_name="test.parent",
     )

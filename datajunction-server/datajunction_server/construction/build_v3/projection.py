@@ -1,12 +1,16 @@
 """Column identities and the projections emitted by a measures query."""
 
 from collections.abc import Iterator
+from copy import deepcopy
 from dataclasses import dataclass, field
 
 from datajunction_server.construction.build_v3.filters import (
     dimension_ref_of_expression,
 )
-from datajunction_server.construction.build_v3.types import ColumnMetadata
+from datajunction_server.construction.build_v3.types import (
+    ColumnMetadata,
+    GrainGroupSQL,
+)
 from datajunction_server.errors import DJInvalidInputException
 from datajunction_server.sql.parsing import ast
 from datajunction_server.utils import SEPARATOR
@@ -37,6 +41,31 @@ def column_inputs(expression: ast.Node) -> Iterator[ast.Expression]:
         return
     for child in expression.children:
         yield from column_inputs(child)
+
+
+def bind_metric_inputs(
+    expression: ast.Expression,
+    grain_group: GrainGroupSQL,
+    table_alias: str | None = None,
+) -> ast.Expression:
+    """Copy a metric formula and bind its inputs to the emitted measures columns."""
+    bound = deepcopy(expression)
+    table = ast.Table(name=ast.Name(table_alias)) if table_alias is not None else None
+    for column in list(column_inputs(bound)):
+        reference = input_reference(column, grain_group.parent_name)
+        try:
+            input_alias = grain_group.input_column_aliases[reference]
+        except KeyError as exc:
+            raise DJInvalidInputException(
+                f"Metric input {reference} was not projected by {grain_group.parent_name}",
+            ) from exc
+        input_alias = grain_group.raw_metric_input_aliases.get(input_alias, input_alias)
+        replacement = ast.Column(name=ast.Name(input_alias), _table=table)
+        if column is bound:
+            bound = replacement
+        else:
+            column.swap(replacement)
+    return bound
 
 
 @dataclass
