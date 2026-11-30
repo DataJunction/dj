@@ -447,6 +447,14 @@ class GeneratedSQL:
     # holds no ctx to read the sink from. Set in builder.build_metrics_sql.
     warnings: list[DJWarning] = field(default_factory=list)
 
+    # The aggregation stage read by windows, retained for lookback densification.
+    # Its allocated SQL alias is not a contract between compiler passes.
+    window_base_metrics_cte: ast.Query | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
+
     @property
     def sql(self) -> str:
         """Render the query AST to SQL string for the target dialect."""

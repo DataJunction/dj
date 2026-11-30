@@ -1879,6 +1879,7 @@ def generate_metrics_sql(
 
     # Track window metrics and their CTEs
     window_metrics_cte_alias: str | None = None
+    base_metrics_query: ast.Query | None = None
     grain_window_ctes: dict[str, str] = {}  # metric_name -> window CTE alias
     grain_levels: dict[str, GrainLevelInfo] = {}  # For FROM clause building
 
@@ -2266,4 +2267,5 @@ def generate_metrics_sql(
         columns=columns_metadata,
         dialect=measures_result.dialect,
         scan_estimate=scan_estimate,
+        window_base_metrics_cte=base_metrics_query,
     )
