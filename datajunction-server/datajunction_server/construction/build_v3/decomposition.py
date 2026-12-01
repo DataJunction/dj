@@ -156,13 +156,16 @@ async def decompose_metric(
     else:
         aggregability = Aggregability.FULL
 
-    return DecomposedMetricInfo(
+    result = DecomposedMetricInfo(
         metric_node=metric_node,
         components=components,
         aggregability=aggregability,
         combiner=combiner,
         derived_ast=derived_ast,
     )
+    # Resolve before planning can adapt components or their physical bindings.
+    _ = result.aggregation_capabilities
+    return result
 
 
 def build_component_expression(

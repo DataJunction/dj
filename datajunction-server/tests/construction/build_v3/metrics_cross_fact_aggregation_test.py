@@ -1246,3 +1246,51 @@ def test_legacy_limited_operator_without_combiner_quantifier():
         assert conn.execute(
             "SELECT " + str(expression) + " FROM (SELECT 306 AS account_id) v",
         ).fetchone() == (306,)
+
+
+def test_logical_capabilities_survive_alias_changes_and_separate_builds():
+    groups, metrics = scenario(own_full=True)
+    visits = groups[1]
+    contract = visits.resolve_aggregation_capabilities(metrics)
+    # The bind uses only this fact's owners, even if unrelated facts use the
+    # same logical component name with a different exact operator.
+    unrelated_key = component("account_id", level=["account_id"])
+    metrics["test.unrelated"] = metric(
+        "unrelated",
+        [unrelated_key],
+        "SUM(DISTINCT account_id)",
+    )
+    visits.component_aliases["account_id"] = "private_membership"
+    visits.components = [
+        c.model_copy(update={"merge": None}) for c in visits.components
+    ]
+    rebound = visits.resolve_aggregation_capabilities(metrics)
+    assert rebound == contract
+    assert visits.component_capabilities["minutes"].merge == "SUM"
+    assert (
+        visits.component_capabilities["account_id"].distinct_operator("account_id")
+        == "COUNT"
+    )
+    fresh_groups, fresh_metrics = scenario(own_full=True)
+    result = compile_groups(fresh_groups, fresh_metrics)
+    with evidence() as conn:
+        assert conn.execute(result.sql).fetchall() == [(1, 43, 3, 2, 53)]
+    assert fresh_groups[1].component_aliases["account_id"] == "account_id"
+    assert metrics["test.visitors"].aggregation_capabilities[
+        "account_id"
+    ].membership_grain == ("account_id",)
+
+
+def test_owner_capabilities_only_read_the_metric_combiner():
+    key = component("account_id", level=["account_id"])
+    owner = metric("visitors", [key], "COUNT(DISTINCT account_id)")
+    # An unrelated operation in a CTE must not determine how the output
+    # component is collapsed. Only the metric's combiner owns that contract.
+    owner.derived_ast = parse(
+        "WITH totals AS (SELECT SUM(DISTINCT account_id) AS account_id FROM visits) "
+        "SELECT COUNT(DISTINCT account_id) FROM totals",
+    )
+    assert (
+        owner.aggregation_capabilities["account_id"].distinct_operator("account_id")
+        == "COUNT"
+    )

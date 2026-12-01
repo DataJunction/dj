@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import cached_property
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
@@ -15,6 +16,12 @@ from datajunction_server.models.decompose import Aggregability, MetricComponent
 from datajunction_server.models.dialect import Dialect
 from datajunction_server.models.materialization import MaterializationTarget
 from datajunction_server.models.node_type import NodeType
+from datajunction_server.sql.aggregation_capabilities import (
+    AggregationCapabilities,
+    GroupAggregationCapabilities,
+    combine_component_capabilities,
+    resolve_metric_capabilities,
+)
 from datajunction_server.sql.parsing import ast
 from datajunction_server.sql.parsing.ast import to_sql
 from datajunction_server.sql.parsing.backends.antlr4 import parse
@@ -370,9 +377,8 @@ class GrainGroupSQL:
     is_cross_fact_window: bool = False
 
     # Pre-aggregation: True when collect_and_build_ctes() added a wrapper CTE that
-    # applies COUNT(DISTINCT grain_key) per requested dimension combination.
-    # When True, _build_metric_aggregation() should emit SUM(pre_agg_col) instead of
-    # COUNT(DISTINCT raw_grain_col), since the wrapper CTE already did the DISTINCT work.
+    # collapses components per requested dimension combination. Exact DISTINCT
+    # outputs use MAX passthrough; FULL outputs retain their merge operators.
     is_pre_aggregated: bool = False
 
     # Scan estimation: source tables accessed during SQL generation
@@ -382,6 +388,51 @@ class GrainGroupSQL:
     # Scan estimate calculated from scanned_sources by looking up availability states
     # Populated by calculate_scan_estimate in sql.py endpoint
     scan_estimate: ScanEstimate | None = None
+
+    # Logical contracts survive physical alias changes and pre-join wrappers.
+    component_capabilities: dict[str, AggregationCapabilities] = field(
+        default_factory=dict,
+    )
+
+    def resolve_aggregation_capabilities(
+        self,
+        decomposed_metrics: dict[str, DecomposedMetricInfo] | None = None,
+    ) -> GroupAggregationCapabilities:
+        """Bind this input to its base owners; adapt legacy direct callers once."""
+        owners = combine_component_capabilities(
+            decomposed_metrics[name].aggregation_capabilities
+            for name in self.metrics
+            if decomposed_metrics is not None and name in decomposed_metrics
+        )
+        resolved: dict[str, AggregationCapabilities] = {}
+        for comp in self.components:
+            capability = owners.get(comp.name) or self.component_capabilities.get(
+                comp.name,
+            )
+            if capability is None:
+                capability = AggregationCapabilities.from_component(comp)
+            resolved[comp.name] = replace(
+                capability,
+                aggregability=self.component_aggregabilities.get(
+                    comp.name,
+                    capability.aggregability,
+                ),
+            )
+        self.component_capabilities = resolved
+        return GroupAggregationCapabilities(
+            components=tuple(resolved[c.name] for c in self.components),
+            aggregability=self.aggregability,
+            requires_dimension_collapse=bool(self.reaggregate_dimension_aliases),
+            is_pre_aggregated=self.is_pre_aggregated,
+            can_collapse_extra_grain=(
+                self.aggregability != Aggregability.NONE
+                and not self.reaggregate_dimension_aliases
+                and all(
+                    AggregationCapabilities.from_component(c).can_collapse_extra_grain
+                    for c in self.components
+                )
+            ),
+        )
 
     @property
     def sql(self) -> str:
@@ -564,6 +615,11 @@ class DecomposedMetricInfo:
         str  # Expression combining merged components into final value (deprecated)
     )
     derived_ast: ast.Query  # The full derived query AST
+
+    @cached_property
+    def aggregation_capabilities(self) -> dict[str, AggregationCapabilities]:
+        """Resolve logical semantics once per owner, before SQL planning."""
+        return resolve_metric_capabilities(self.components, self.combiner_ast)
 
     @property
     def combiner_ast(self) -> ast.Expression:

@@ -55,7 +55,7 @@ from datajunction_server.construction.build_v3.utils import (
     make_column_ref,
 )
 from datajunction_server.errors import DJInvalidInputException
-from datajunction_server.models.decompose import Aggregability, MetricComponent
+from datajunction_server.models.decompose import Aggregability
 from datajunction_server.models.dialect import Dialect
 from datajunction_server.models.node_type import NodeType
 from datajunction_server.models.reaggregate import ReaggregationFunction
@@ -461,48 +461,6 @@ def validate_fixed_grain_query_shape(
         )
 
 
-def _decomposed_metrics_for_group(
-    gg: GrainGroupSQL,
-    decomposed_metrics: dict[str, DecomposedMetricInfo] | None,
-) -> dict[str, DecomposedMetricInfo]:
-    """Use this group's base owners, including implicit parents of derived metrics.
-
-    Bare DISTINCT component names can coincide across unrelated facts. Expanded
-    derived combiners can also contain components from more than one fact.
-    """
-    metrics = decomposed_metrics or {}
-    return {name: metrics[name] for name in gg.metrics if name in metrics}
-
-
-def _distinct_component_operator(
-    component: MetricComponent,
-    decomposed_metrics: dict[str, DecomposedMetricInfo] | None,
-) -> str:
-    """
-    Recover an exact DISTINCT operator from its authoritative combiner.
-
-    The extractor deliberately leaves aggregation/merge unset for DISTINCT.
-    One wrapper column cannot hold both COUNT(DISTINCT x) and SUM(DISTINCT x).
-    The supplied metrics must belong to the current grain group.
-    """
-    operators = {
-        func.name.name.upper()
-        for metric in (decomposed_metrics or {}).values()
-        if any(comp.name == component.name for comp in metric.components)
-        for func in metric.combiner_ast.find_all(ast.Function)
-        if func.quantifier == ast.SetQuantifier.Distinct
-        and _references_component(func, component.name)
-    }
-    if len(operators) > 1:
-        raise DJInvalidInputException(
-            f"Conflicting DISTINCT operators for component `{component.name}`: "
-            f"{sorted(operators)} cannot share a pre-aggregated output. "
-            "Query these metrics separately.",
-        )
-    # Preserve the direct-helper contract for callers without decomposition.
-    return next(iter(operators), component.aggregation or "COUNT")
-
-
 def _build_pre_agg_wrapper_cte(
     alias: str,
     gg: GrainGroupSQL,
@@ -517,22 +475,18 @@ def _build_pre_agg_wrapper_cte(
     AVG operands and sketch states are combined according to decomposition.
     """
     wrapper_alias = f"{alias}_agg"
-    decomposed_metrics = _decomposed_metrics_for_group(gg, decomposed_metrics)
+    gg.resolve_aggregation_capabilities(decomposed_metrics)
     limited_grain_keys = {
-        gg.component_aliases.get(comp.name) or comp.rule.level[0]
-        for comp in gg.components
-        if comp.rule.type == Aggregability.LIMITED and comp.rule.level
+        gg.component_aliases.get(name) or capability.membership_grain[0]
+        for name, capability in gg.component_capabilities.items()
+        if capability.aggregability == Aggregability.LIMITED
+        and capability.membership_grain
     }
     dim_col_names = (
         dimension_aliases
         if dimension_aliases is not None
         else [col for col in gg.grain if col not in limited_grain_keys]
     )
-    original_components = {
-        comp.name: comp
-        for metric in decomposed_metrics.values()
-        for comp in metric.components
-    }
     projection: list[Any] = [make_column_ref(name) for name in dim_col_names]
     # Reserve later component names too: a private alias must not steal an
     # output from another component or shadow a selected distinct key.
@@ -540,36 +494,34 @@ def _build_pre_agg_wrapper_cte(
     reserved_names = dimension_names | {comp.name.lower() for comp in gg.components}
     output_aliases: dict[str, str] = {}
     seen: set[str] = set()
-    for component in gg.components:
-        if component.name in seen:
+    for comp in gg.components:
+        if comp.name in seen:
             continue
-        seen.add(component.name)
-        comp = original_components.get(component.name, component)
-        aggregability = gg.component_aggregabilities.get(
-            component.name,
-            comp.rule.type,
-        )
+        seen.add(comp.name)
+        capability = gg.component_capabilities[comp.name]
         column = gg.component_aliases.get(comp.name)
-        if aggregability == Aggregability.LIMITED:
-            column = column or (comp.rule.level[0] if comp.rule.level else None)
+        if capability.aggregability == Aggregability.LIMITED:
+            column = column or (
+                capability.membership_grain[0] if capability.membership_grain else None
+            )
             if column is None:
                 raise DJInvalidInputException(
                     f"Missing DISTINCT input for component `{comp.name}`.",
                 )
             expression = ast.Function(
-                ast.Name(_distinct_component_operator(comp, decomposed_metrics)),
+                ast.Name(capability.distinct_operator(comp.name)),
                 args=[make_column_ref(column)],
                 quantifier=ast.SetQuantifier.Distinct,
             )
         else:
-            if aggregability != Aggregability.FULL or not comp.merge:
+            if not capability.can_merge:
                 raise DJInvalidInputException(
                     f"Cannot pre-aggregate component `{comp.name}`: "
                     "a fully aggregatable component with a merge function is required.",
                 )
             expression = build_merge_call(
-                comp.merge,
-                comp.merge_args,
+                cast(str, capability.merge),
+                list(capability.merge_args),
                 make_column_ref(column or comp.name),
             )
         output_name = comp.name
@@ -619,29 +571,13 @@ def collect_and_build_ctes(
 
     Returns (all_cte_asts, cte_aliases).
     """
-    group_components = [
-        {
-            comp.name: comp
-            for metric in _decomposed_metrics_for_group(gg, decomposed_metrics).values()
-            for comp in metric.components
-        }
-        for gg in grain_groups
+    group_capabilities = [
+        gg.resolve_aggregation_capabilities(decomposed_metrics) for gg in grain_groups
     ]
-    # Raw DISTINCT and MIN/MAX ignore duplicated inputs. Other merges (SUM,
-    # AVG operands, sketch states, or non-decomposable metrics) may change.
     duplication_sensitive_groups = {
         index
-        for index, (gg, original_components) in enumerate(
-            zip(grain_groups, group_components),
-        )
-        if gg.aggregability == Aggregability.NONE
-        or any(
-            gg.component_aggregabilities.get(comp.name, comp.rule.type)
-            == Aggregability.FULL
-            and (original_components.get(comp.name, comp).merge or "").upper()
-            not in {"MIN", "MAX"}
-            for comp in gg.components
-        )
+        for index, capability in enumerate(group_capabilities)
+        if not capability.supports_cross_fact_window_fanout
     }
     queries = [gg.query for gg in grain_groups]
     names = CTENameRegistry(
@@ -680,19 +616,11 @@ def collect_and_build_ctes(
             else bool(limited_grain_keys)
             and any(col not in limited_grain_keys for col in gg.grain)
         )
-        can_collapse = (
-            gg.aggregability != Aggregability.NONE
-            and not gg.reaggregate_dimension_aliases
-            and all(
-                comp.rule.type in (Aggregability.FULL, Aggregability.LIMITED)
-                and comp.rule.fixed_grain is None
-                for comp in gg.components
-            )
-        )
+        capability = group_capabilities[group_index]
         needs_pre_agg = (
             len(grain_groups) > 1
             and bool(gg.components)
-            and can_collapse
+            and capability.can_collapse_extra_grain
             and has_extra_grain
         )
         # Retained extra grain can cause fanout even if this input cannot use
@@ -702,7 +630,7 @@ def collect_and_build_ctes(
             skip_pre_agg
             and len(grain_groups) > 1
             and has_extra_grain
-            and not gg.reaggregate_dimension_aliases
+            and not capability.requires_dimension_collapse
         ):
             # This input's extra grain can repeat OTHER inputs, not itself.
             # Its own SUM is safe if every other input is unique at join grain.
@@ -754,16 +682,7 @@ def _validate_reaggregate_base_group_join_safety(
     unsafe_groups = [
         gg.parent_name
         for gg in grain_groups
-        if not gg.reaggregate_dimension_aliases
-        and not (
-            gg.aggregability == Aggregability.LIMITED
-            and gg.is_pre_aggregated
-            and all(
-                gg.component_aggregabilities.get(comp.name, comp.rule.type)
-                == Aggregability.LIMITED
-                for comp in gg.components
-            )
-        )
+        if not gg.resolve_aggregation_capabilities().supports_dimension_collapse_join
     ]
     if not unsafe_groups:
         return
