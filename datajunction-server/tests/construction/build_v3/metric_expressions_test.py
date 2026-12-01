@@ -32,7 +32,9 @@ def expression_context():
         for name, query in definitions.items()
     }
     ctx.parent_map = {}
-    ctx.get_parsed_query.side_effect = lambda node: parse(node.current.query)
+    ctx.get_parsed_query.side_effect = lambda node: parse(
+        (ctx.nodes[node] if isinstance(node, str) else node).current.query,
+    )
     return ctx
 
 
