@@ -1,6 +1,7 @@
 """Exact cross-fact aggregates must collapse identities before the fact join."""
 
 from copy import deepcopy
+from itertools import permutations
 from types import SimpleNamespace
 
 import duckdb
@@ -602,6 +603,387 @@ def test_cross_fact_windows_keep_duplicate_insensitive_inputs(operator):
         assert conn.execute(result.sql).fetchall() == [
             (1, 1 if operator == "COUNT" else 43, 3, 2, None),
         ], result.sql
+
+
+@pytest.mark.parametrize("operator", ["MIN", "MAX", "SUM"])
+@pytest.mark.parametrize("reverse_groups", [False, True])
+@pytest.mark.parametrize("reverse_metrics", [False, True])
+@pytest.mark.parametrize("third_fine_group", [None, "distinct", "fixed_grain"])
+def test_window_fanout_checks_affected_groups(
+    operator,
+    reverse_groups,
+    reverse_metrics,
+    third_fine_group,
+):
+    groups, metrics = scenario(own_full=True)
+    value = component("volume", operator, merge=operator)
+    # Merged plans can clear merge metadata; recover it from this group's owner.
+    groups[0].components = [value.model_copy(update={"merge": None})]
+    groups[0].query = parse(
+        f"SELECT day, {operator}(volume) AS volume FROM downloads GROUP BY day",
+    )
+    metrics["test.downloads"] = metric("downloads", [value], operator + "(volume)")
+    if third_fine_group:
+        key = component("account_id", level=["account_id"])
+        components = [key]
+        owners = ["other_visitors"]
+        projection = ""
+        if third_fine_group == "fixed_grain":
+            fixed = component("other_volume", "MAX", merge="MAX")
+            fixed.rule.fixed_grain = []
+            components.append(fixed)
+            owners.append("global_max")
+            projection = ", MAX(minutes) AS other_volume"
+            metrics["test.global_max"] = metric(
+                "global_max",
+                [fixed],
+                "MAX(MAX(other_volume)) OVER ()",
+            )
+        groups.append(
+            group(
+                "other_visits",
+                "SELECT day, account_id"
+                + projection
+                + " FROM visits GROUP BY day, account_id",
+                components,
+                owners,
+                ["day", "account_id"],
+            ),
+        )
+        metrics["test.other_visitors"] = metric(
+            "other_visitors",
+            [key],
+            "COUNT(DISTINCT account_id)",
+        )
+    metrics["test.previous"] = metric(
+        "previous",
+        [],
+        "LAG(test.minutes) OVER (ORDER BY test.dim.day)",
+    )
+    if reverse_groups:
+        groups.reverse()
+    if reverse_metrics:
+        metrics = dict(reversed(list(metrics.items())))
+    if operator == "SUM" or third_fine_group:
+        # A third fine group can multiply visits' SUM, even when volume is MAX.
+        with pytest.raises(DJInvalidInputException, match="window.*fan.?out"):
+            compile_groups(groups, metrics)
+        return
+
+    result = compile_groups(groups, metrics)
+    with evidence() as conn:
+        # No downloads on day 2: the window must still see one visits row/day.
+        conn.execute("INSERT INTO visits VALUES (2,101,101,10), (2,102,NULL,20)")
+        rows = conn.execute(result.sql).fetchall()
+    names = [name.removeprefix("test.") for name in metrics]
+    assert {row[0]: dict(zip(names, row[1:])) for row in rows} == {
+        1: dict(downloads=43, visitors=3, mobile_visitors=2, minutes=53, previous=None),
+        2: dict(downloads=None, visitors=2, mobile_visitors=1, minutes=30, previous=53),
+    }, result.sql
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "fn, first",
+    [
+        (ReaggregationFunction.FIRST_VALUE, True),
+        (ReaggregationFunction.LAST_VALUE, False),
+        (ReaggregationFunction.MIN, True),
+        (ReaggregationFunction.MAX, False),
+    ],
+)
+def test_window_fanout_preserves_semi_additive_validation(reverse, fn, first):
+    groups = []
+    metrics = {}
+    for parent in ("left_fact", "right_fact"):
+        value = component(parent, "SUM", merge="SUM")
+        value.rule.reaggregate = DimensionReaggregateRule(
+            dimension="test.dim.snapshot",
+            fn=fn,
+        )
+        gg = group(
+            parent,
+            f"SELECT day, snapshot, SUM(balance) AS {parent} "
+            f"FROM {parent} GROUP BY day, snapshot",
+            [value],
+            [parent],
+            ["day", "snapshot"],
+        )
+        gg.reaggregate_dimension_aliases = {parent: "snapshot"}
+        groups.append(gg)
+        metrics["test." + parent] = metric(parent, [value], f"SUM({parent})")
+    metrics["test.previous"] = metric(
+        "previous",
+        [],
+        "LAG(test.left_fact) OVER (ORDER BY test.dim.day)",
+    )
+    if reverse:
+        groups.reverse()
+        metrics = dict(reversed(list(metrics.items())))
+    result = compile_groups(groups, metrics)
+    with duckdb.connect() as conn:
+        for parent, values in (
+            ("left_fact", "(1,1,20),(1,2,30),(2,1,40),(2,2,50)"),
+            ("right_fact", "(1,1,60),(1,2,70),(2,1,100),(2,2,110)"),
+        ):
+            conn.execute(f"CREATE TABLE {parent}(day INT, snapshot INT, balance INT)")
+            conn.execute(f"INSERT INTO {parent} VALUES {values}")
+        rows = conn.execute(result.sql).fetchall()
+    names = [name.removeprefix("test.") for name in metrics]
+    assert {row[0]: dict(zip(names, row[1:])) for row in rows} == {
+        1: dict(
+            left_fact=20 if first else 30,
+            right_fact=60 if first else 70,
+            previous=None,
+        ),
+        2: dict(
+            left_fact=40 if first else 50,
+            right_fact=100 if first else 110,
+            previous=20 if first else 30,
+        ),
+    }, result.sql
+
+
+async def test_api_window_two_semi_additive_facts_preserve_existing_collapse(client):
+    await api_model(client)
+    for name, parent, value, dimension in (
+        ("cf_last_minutes", "cf_visits", "minutes", "account_id"),
+        ("cf_last_volume", "cf_downloads", "volume", "volume"),
+    ):
+        await api_post(
+            client,
+            "/nodes/metric/",
+            {
+                "name": "default." + name,
+                "query": f"SELECT SUM({value}) FROM default.{parent}",
+                "mode": "published",
+                "reaggregate": {
+                    "rules": [
+                        {
+                            "dimension": f"default.{parent}.{dimension}",
+                            "fn": "last_value",
+                        },
+                    ],
+                },
+            },
+        )
+    await api_post(
+        client,
+        "/nodes/metric/",
+        {
+            "name": "default.cf_previous_last_minutes",
+            "query": (
+                "SELECT LAG(default.cf_last_minutes) OVER (ORDER BY default.cf_day.day)"
+            ),
+            "mode": "published",
+        },
+    )
+    with api_evidence() as conn:
+        conn.execute("INSERT INTO \"default\".cross_fact.cf_days VALUES (2, 'north')")
+        conn.execute(
+            'INSERT INTO "default".cross_fact.cf_downloads VALUES (1,7),(2,100)',
+        )
+        conn.execute(
+            'INSERT INTO "default".cross_fact.cf_visits VALUES '
+            "(2,101,'mobile',10),(2,102,'tv',20)",
+        )
+        for reverse in (False, True):
+            names = ["cf_last_minutes", "cf_last_volume", "cf_previous_last_minutes"]
+            if reverse:
+                names.reverse()
+            sql = await api_sql(client, names)
+            rows = conn.execute(sql).fetchall()
+            assert {row[0]: dict(zip(names, row[1:])) for row in rows} == {
+                1: dict(
+                    cf_last_minutes=13,
+                    cf_last_volume=43,
+                    cf_previous_last_minutes=None,
+                ),
+                2: dict(
+                    cf_last_minutes=20,
+                    cf_last_volume=100,
+                    cf_previous_last_minutes=13,
+                ),
+            }, sql
+
+
+async def test_api_window_fanout_uses_affected_metric_components(client):
+    await api_model(client)
+    for name, query in {
+        "cf_max_volume": "SELECT MAX(volume) FROM default.cf_downloads",
+        "cf_min_volume": "SELECT MIN(volume) FROM default.cf_downloads",
+        "cf_avg_volume": "SELECT AVG(volume) FROM default.cf_downloads",
+        "cf_mixed_volume": "SELECT default.cf_max_volume + default.cf_volume",
+        "cf_twice_minutes": "SELECT default.cf_minutes * 2",
+        "cf_previous_twice": (
+            "SELECT LAG(default.cf_twice_minutes) OVER (ORDER BY default.cf_day.day)"
+        ),
+        "cf_previous_minutes": (
+            "SELECT LAG(default.cf_minutes) OVER (ORDER BY default.cf_day.day)"
+        ),
+        "cf_previous_average": (
+            "SELECT LAG(default.cf_average) OVER (ORDER BY default.cf_day.day)"
+        ),
+    }.items():
+        await api_post(
+            client,
+            "/nodes/metric/",
+            {"name": "default." + name, "query": query, "mode": "published"},
+        )
+
+    with api_evidence() as conn:
+        conn.execute("INSERT INTO \"default\".cross_fact.cf_days VALUES (2, 'north')")
+        conn.execute('INSERT INTO "default".cross_fact.cf_downloads VALUES (2, 100)')
+        conn.execute(
+            'INSERT INTO "default".cross_fact.cf_visits VALUES '
+            "(2,101,'mobile',10), (2,102,'tv',20)",
+        )
+        for operator in ("min", "max"):
+            volume = f"cf_{operator}_volume"
+            for reverse in (False, True):
+                names = [
+                    volume,
+                    "cf_minutes",
+                    "cf_average",
+                    "cf_visitors",
+                    "cf_previous_minutes",
+                    "cf_previous_average",
+                ]
+                if reverse:
+                    names.reverse()
+                sql = await api_sql(client, names)
+                rows = conn.execute(sql).fetchall()
+                assert {row[0]: dict(zip(names, row[1:])) for row in rows} == {
+                    1: {
+                        volume: 43,
+                        "cf_minutes": 53,
+                        "cf_average": 10.6,
+                        "cf_visitors": 3,
+                        "cf_previous_minutes": None,
+                        "cf_previous_average": None,
+                    },
+                    2: {
+                        volume: 100,
+                        "cf_minutes": 30,
+                        "cf_average": 15,
+                        "cf_visitors": 2,
+                        "cf_previous_minutes": 53,
+                        "cf_previous_average": 10.6,
+                    },
+                }, sql
+                # The SUM owner may only be an implicit parent of a derived window.
+                names = [volume, "cf_visitors", "cf_previous_twice"]
+                if reverse:
+                    names.reverse()
+                sql = await api_sql(client, names)
+                rows = conn.execute(sql).fetchall()
+                assert {row[0]: dict(zip(names, row[1:])) for row in rows} == {
+                    1: {volume: 43, "cf_visitors": 3, "cf_previous_twice": None},
+                    2: {volume: 100, "cf_visitors": 2, "cf_previous_twice": 106},
+                }, sql
+
+    for volume in ("cf_volume", "cf_avg_volume", "cf_mixed_volume"):
+        for reverse in (False, True):
+            names = [volume, "cf_visitors", "cf_previous_twice"]
+            if reverse:
+                names.reverse()
+            response = await client.get(
+                "/sql/metrics/v3/",
+                params={
+                    "metrics": ["default." + name for name in names],
+                    "dimensions": ["default.cf_day.day"],
+                    "dialect": "duckdb",
+                    "use_materialized": False,
+                },
+            )
+            assert response.status_code in (400, 422), response.json()
+            assert "SQL window metrics with cross-fact fanout" in str(response.json())
+
+    await api_post(
+        client,
+        "/nodes/metric/",
+        {
+            "name": "default.cf_global_max",
+            "query": "SELECT MAX(volume) FROM default.cf_downloads",
+            "fixed_grain": [],
+            "mode": "published",
+        },
+    )
+    await api_post(
+        client,
+        "/nodes/metric/",
+        {
+            "name": "default.cf_distinct_volume",
+            "query": "SELECT COUNT(DISTINCT volume) FROM default.cf_downloads",
+            "mode": "published",
+        },
+    )
+    # This mixed group retains private volume keys but cannot use a wrapper.
+    # It can still multiply the visits SUM and must participate in the guard.
+    for reverse in (False, True):
+        names = ["cf_global_max", "cf_distinct_volume", "cf_previous_twice"]
+        if reverse:
+            names.reverse()
+        response = await client.get(
+            "/sql/metrics/v3/",
+            params={
+                "metrics": ["default." + name for name in names],
+                "dimensions": ["default.cf_day.day"],
+                "dialect": "duckdb",
+                "use_materialized": False,
+            },
+        )
+        assert response.status_code in (400, 422), response.json()
+        assert "SQL window metrics with cross-fact fanout" in str(response.json())
+
+    await api_post(
+        client,
+        "/nodes/source/",
+        {
+            "name": "default.cf_other_visits",
+            "catalog": "default",
+            "schema_": "cross_fact",
+            "table": "cf_other_visits",
+            "mode": "published",
+            "columns": [
+                {"name": "day", "type": "int"},
+                {"name": "account_id", "type": "int"},
+            ],
+        },
+    )
+    await api_post(
+        client,
+        "/nodes/default.cf_other_visits/link",
+        {
+            "dimension_node": "default.cf_day",
+            "join_type": "left",
+            "join_on": "default.cf_other_visits.day = default.cf_day.day",
+        },
+    )
+    await api_post(
+        client,
+        "/nodes/metric/",
+        {
+            "name": "default.cf_other_visitors",
+            "query": "SELECT COUNT(DISTINCT account_id) FROM default.cf_other_visits",
+            "mode": "published",
+        },
+    )
+    # Same private column name does not align two facts: joins only compare day.
+    for names in permutations(
+        ["cf_max_volume", "cf_previous_twice", "cf_other_visitors"],
+    ):
+        response = await client.get(
+            "/sql/metrics/v3/",
+            params={
+                "metrics": ["default." + name for name in names],
+                "dimensions": ["default.cf_day.day"],
+                "dialect": "duckdb",
+                "use_materialized": False,
+            },
+        )
+        assert response.status_code in (400, 422), response.json()
+        assert "SQL window metrics with cross-fact fanout" in str(response.json())
 
 
 async def test_api_global_fixed_grain_uses_unique_join_inputs(client):

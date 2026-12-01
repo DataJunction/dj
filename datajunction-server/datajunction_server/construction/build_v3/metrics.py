@@ -603,8 +603,8 @@ def collect_and_build_ctes(
     Merged FULL and LIMITED components keep their own merge/DISTINCT operators.
 
     Window callers may require private keys later. When skip_pre_agg=True,
-    reject only joins that need a collapsing wrapper rather than emitting
-    an unsafe join or dropping keys needed by the window stage.
+    reject joins where a finer-grained input can duplicate another input's
+    sensitive components, without dropping keys needed by the window stage.
 
     Returns (all_cte_asts, cte_aliases).
     """
@@ -618,8 +618,12 @@ def collect_and_build_ctes(
     ]
     # Raw DISTINCT and MIN/MAX ignore duplicated inputs. Other merges (SUM,
     # AVG operands, sketch states, or non-decomposable metrics) may change.
-    has_non_idempotent_metrics = any(
-        gg.aggregability == Aggregability.NONE
+    duplication_sensitive_groups = {
+        index
+        for index, (gg, original_components) in enumerate(
+            zip(grain_groups, group_components),
+        )
+        if gg.aggregability == Aggregability.NONE
         or any(
             gg.component_aggregabilities.get(comp.name, comp.rule.type)
             == Aggregability.FULL
@@ -627,8 +631,7 @@ def collect_and_build_ctes(
             not in {"MIN", "MAX"}
             for comp in gg.components
         )
-        for gg, original_components in zip(grain_groups, group_components)
-    )
+    }
     # Collect all inner CTEs, dedupe by original name
     # CTEs with the same name are shared (e.g., v3_product dimension used by multiple grain groups)
     shared_ctes: dict[str, ast.Query] = {}  # original_name -> CTE AST
@@ -653,7 +656,7 @@ def collect_and_build_ctes(
     # Track index per parent for naming: {parent}_{index}
     parent_index_counter: dict[str, int] = {}
 
-    for gg in grain_groups:
+    for group_index, gg in enumerate(grain_groups):
         # Get short parent name (last part after separator)
         parent_short = get_short_name(gg.parent_name)
         # Get next index for this parent
@@ -702,8 +705,18 @@ def collect_and_build_ctes(
             and can_collapse
             and has_extra_grain
         )
-        if needs_pre_agg and skip_pre_agg:
-            if has_non_idempotent_metrics:
+        # Retained extra grain can cause fanout even if this input cannot use
+        # a wrapper (for example, a mixed global fixed-grain/DISTINCT input).
+        # Semi-additive joins retain their existing dedicated validation below.
+        if (
+            skip_pre_agg
+            and len(grain_groups) > 1
+            and has_extra_grain
+            and not gg.reaggregate_dimension_aliases
+        ):
+            # This input's extra grain can repeat OTHER inputs, not itself.
+            # Its own SUM is safe if every other input is unique at join grain.
+            if duplication_sensitive_groups - {group_index}:
                 raise DJInvalidInputException(
                     "SQL window metrics with cross-fact fanout at a finer grain "
                     "are not supported: an input must collapse private keys before "
