@@ -49,6 +49,28 @@ def test_input_requirements_stay_hidden_and_preserve_distinct_roles():
     assert ctx.input_dimensions == {"test.date.day[registration]"}
 
 
+def test_filter_scope_preserves_output_and_aggregate_input_requirements():
+    ctx = BuildContext(session=None, metrics=[], dimensions=["test.fact.requested"])
+    ctx.require_dimension("test.fact.requested", DimensionUse.FILTER)
+    ctx.require_dimension("test.fact.required", DimensionUse.REQUIRED)
+    ctx.require_dimension("test.fact.old_filter", DimensionUse.FILTER)
+    ctx.require_dimension("test.fact.value", DimensionUse.AGGREGATE_INPUT)
+    ctx.require_dimension("test.fact.value", DimensionUse.FILTER)
+
+    scoped = ctx.for_filters(("test.fact.new_filter = 1",))
+
+    assert scoped.output_dimensions == ["test.fact.requested", "test.fact.required"]
+    assert scoped.input_dimensions == {"test.fact.value", "test.fact.new_filter"}
+    assert "test.fact.old_filter" not in scoped.dimensions
+    assert scoped.dimension_uses["test.fact.required"] == {DimensionUse.REQUIRED}
+    assert scoped.dimension_uses["test.fact.value"] == {DimensionUse.AGGREGATE_INPUT}
+    assert ctx.dimension_uses["test.fact.value"] == {
+        DimensionUse.AGGREGATE_INPUT,
+        DimensionUse.FILTER,
+    }
+    assert "test.fact.new_filter" not in ctx.dimensions
+
+
 class TestDecomposedMetricInfo:
     """Tests for DecomposedMetricInfo."""
 

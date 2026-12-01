@@ -163,8 +163,6 @@ def _metric_refs_from_query(ctx: BuildContext, metric_name: str) -> set[str]:
     refs: set[str] = set()
     for col in query.select.projection[0].find_all(ast.Column):
         full_name = get_column_full_name(col)
-        if not full_name and hasattr(col, "identifier"):
-            full_name = col.identifier()
         node = ctx.nodes.get(full_name) if full_name else None
         if node and node.type == NodeType.METRIC:
             refs.add(full_name)

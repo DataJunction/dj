@@ -263,7 +263,7 @@ class BuildContext:
         scoped = BuildContext(
             session=self.session,
             metrics=self.metrics,
-            dimensions=[d for d in self.dimensions if d not in self.filter_dimensions],
+            dimensions=self.output_dimensions,
             filters=list(filters),
             dialect=self.dialect,
             combiner_dialect=self.combiner_dialect,
@@ -284,6 +284,16 @@ class BuildContext:
             pushdown_consumed_filters=set(self.pushdown_consumed_filters),
             warnings=self.warnings,
         )
+        scoped.dimension_uses = {
+            dimension: uses - {DimensionUse.FILTER}
+            for dimension, uses in self.dimension_uses.items()
+            if uses - {DimensionUse.FILTER}
+        }
+        scoped.dimensions = [
+            dimension
+            for dimension in self.dimensions
+            if dimension in scoped.dimension_uses
+        ]
         add_dimensions_from_filters(scoped)
         scoped.dimension_filters, scoped.metric_filters = classify_filters(
             scoped.filters,

@@ -2255,8 +2255,7 @@ async def _generate_sql(
             session,
             payload.metrics,
             payload.dimensions,
-            (list(cube_rev.cube_filters or []) if cube_rev else [])
-            + request_filters,
+            (list(cube_rev.cube_filters or []) if cube_rev else []) + request_filters,
             matched_cube=cube_rev,
             use_materialized=cube_rev is not None and group_limit is None,
             resolve_execution=True,
