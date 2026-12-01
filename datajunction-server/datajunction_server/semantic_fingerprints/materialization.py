@@ -130,7 +130,7 @@ def _current_storage_contract(
         storage is not None
         and storage.version == MATERIALIZATION_CONTRACT_VERSION
         and storage.planner_epoch == MATERIALIZATION_PLANNER_EPOCH
-        and _is_sha256_digest(storage.digest)
+        and _is_sha256_digest(storage.digest),
     )
 
 
@@ -167,7 +167,7 @@ def _component_payload(component: MetricComponent) -> dict[str, object]:
         "level": sorted(component.rule.level or []),
         "fixed_grain": sorted(component.rule.fixed_grain or []),
         "reaggregate": normalize_value(
-            component.rule.reaggregate.model_dump(mode="json")
+            component.rule.reaggregate.model_dump(mode="json"),
         )
         if component.rule.reaggregate
         else None,

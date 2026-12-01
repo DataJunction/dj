@@ -318,7 +318,8 @@ def test_unknown_types_and_old_contract_versions_fail_closed():
 def test_manifest_roundtrip_rejects_unknown_or_malformed_values():
     storage = _storage()
     fingerprint = MaterializationFingerprint(
-        semantic=_semantic("same"), storage=storage
+        semantic=_semantic("same"),
+        storage=storage,
     )
     assert MaterializationFingerprint.from_value(fingerprint.to_dict()) == fingerprint
     assert (
