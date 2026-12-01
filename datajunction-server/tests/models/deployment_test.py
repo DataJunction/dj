@@ -294,6 +294,7 @@ def test_deployment_spec():
         "force_nodes": [],
         "allow_empty": False,
         "default_catalog": None,
+        "semantic_fingerprint_version": 1,
     }
 
 
