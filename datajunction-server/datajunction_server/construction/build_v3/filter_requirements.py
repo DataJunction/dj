@@ -219,20 +219,6 @@ def _revision_entries(
     ]
 
 
-async def load_requirement_entries(
-    session: AsyncSession,
-    metrics: list[str],
-) -> list[RequirementEntry]:
-    """
-    Entries declared on the requested metrics and on every metric upstream.
-    """
-    if not metrics:
-        return []
-    names, _ = await find_upstream_node_names(session, metrics)
-    declared = await load_declared_entries(session, names)
-    return [entry for entries in declared.values() for entry in entries]
-
-
 def split_effective_entries(
     entries: list[RequirementEntry],
 ) -> tuple[list[EffectiveFilterRequirement], list[EffectiveFilterRequirement]]:
