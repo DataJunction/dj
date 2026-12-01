@@ -325,6 +325,8 @@ class GrainGroupSQL:
     # Mapping from component name (hashed) to actual SQL alias in the output
     # Used by metrics SQL to correctly reference component columns
     component_aliases: dict[str, str] = field(default_factory=dict)
+    # Full source reference (node.column, including role) -> emitted output alias.
+    input_column_aliases: dict[str, str] = field(default_factory=dict)
     # Raw input name -> private output name when GROUP_OTHERS buckets an input
     # still needed by a non-decomposable metric such as MAX_BY.
     raw_metric_input_aliases: dict[str, str] = field(default_factory=dict)
@@ -446,6 +448,14 @@ class GeneratedSQL:
     # Copied in rather than derived like GeneratedMeasuresSQL.warnings: this type
     # holds no ctx to read the sink from. Set in builder.build_metrics_sql.
     warnings: list[DJWarning] = field(default_factory=list)
+
+    # The aggregation stage read by windows, retained for lookback densification.
+    # Its allocated SQL alias is not a contract between compiler passes.
+    window_base_metrics_cte: ast.Query | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
 
     @property
     def sql(self) -> str:

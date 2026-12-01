@@ -6,8 +6,10 @@ from datajunction_server.construction.build_v3 import window_lookback as wl_mod
 from datajunction_server.construction.build_v3.dimension_refs import split_dimension_ref
 from datajunction_server.construction.build_v3.filters import parse_filter
 from datajunction_server.construction.build_v3.measures import build_lookback_filter
+from datajunction_server.construction.build_v3.types import GeneratedSQL
 from datajunction_server.construction.build_v3.window_lookback import (
     WindowLookback,
+    WindowLookbackPlan,
     _UnboundableFilter,
     _dimension_physical_table,
     _order_filter_bounds,
@@ -17,12 +19,14 @@ from datajunction_server.construction.build_v3.window_lookback import (
     build_densify_join,
     build_output_restriction,
     build_scan_bounds,
+    densify_window_base_metrics,
     read_window_lookback,
     resolve_offset_low,
     validate_window_lookback,
     zero_fill,
 )
 from datajunction_server.errors import DJInvalidInputException
+from datajunction_server.models.dialect import Dialect
 from datajunction_server.models.node import NodeType
 from datajunction_server.sql.parsing import ast
 from datajunction_server.sql.parsing.backends.antlr4 import parse
@@ -134,6 +138,23 @@ def test_zero_fill_wraps_additive_measure():
     assert wrapped.args[0] is measure
     assert isinstance(wrapped.args[1], ast.Number) and wrapped.args[1].value == 0
     assert str(wrapped) == "COALESCE(daily_visits, 0)"
+
+
+def test_densify_does_not_infer_window_input_from_cte_name():
+    """A named CTE is not a window stage unless the generator registers it."""
+    query = parse(
+        "WITH base_metrics AS (SELECT day, SUM(cnt) AS total FROM evidence GROUP BY day) "
+        "SELECT * FROM base_metrics",
+    )
+    original = str(query)
+    generated = GeneratedSQL(query=query, columns=[], dialect=Dialect.DUCKDB)
+    plan = WindowLookbackPlan(
+        output_restrictions=[],
+        densify_specs=[("day", "calendar", "day", ast.Number(1), ast.Number(3))],
+        offset_ctes=[],
+    )
+    densify_window_base_metrics(generated, plan)
+    assert str(generated.query) == original
 
 
 def test_build_scan_bounds_offsets_lower_only():
