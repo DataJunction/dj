@@ -88,7 +88,7 @@ async def prepare_metrics_query(
         session=session,
         metrics=metrics,
         dimensions=dimensions,
-        use_materialized=use_materialized,
+        use_materialized=use_materialized and not checked.metric_scopes,
         engine_name=engine_name,
         engine_version=engine_version,
         dialect_override=dialect,

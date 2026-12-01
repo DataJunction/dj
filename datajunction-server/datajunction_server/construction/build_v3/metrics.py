@@ -935,6 +935,18 @@ def process_base_metrics(
             decomposed = decomposed_metrics.get(metric_name)
             short_name = get_short_name(metric_name)
 
+            if result_column := gg.metric_result_columns.get(metric_name):
+                # Each input already has one row per output dimension tuple.
+                metric_exprs[metric_name] = MetricExprInfo(
+                    expr_ast=ast.Function(
+                        ast.Name("MAX"),
+                        args=[make_column_ref(result_column, alias)],
+                    ),
+                    short_name=short_name,
+                    cte_alias=alias,
+                )
+                continue
+
             if not decomposed:  # pragma: no cover
                 # No decomposition info at all - skip this metric
                 continue
@@ -1832,7 +1844,11 @@ def build_from_clause_with_grain_joins(
         Tuple of (from_clause, group_by)
     """
     # Validate: cross-fact metrics require shared dimensions
-    if len(cte_aliases) > 1 and not dim_col_aliases:
+    if (
+        len(cte_aliases) > 1
+        and not dim_col_aliases
+        and not all(gg.metric_result_columns for gg in grain_groups)
+    ):
         parent_names = [gg.parent_name for gg in grain_groups]
         raise DJInvalidInputException(
             f"Cross-fact metrics from different parent nodes ({', '.join(parent_names)}) "
