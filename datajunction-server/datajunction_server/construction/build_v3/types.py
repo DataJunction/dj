@@ -327,6 +327,10 @@ class GrainGroupSQL:
     component_aliases: dict[str, str] = field(default_factory=dict)
     # Full source reference (node.column, including role) -> emitted output alias.
     input_column_aliases: dict[str, str] = field(default_factory=dict)
+
+    # Complete metric values at the requested grain, built independently when
+    # their default-filter scopes differ. These must not be decomposed again.
+    metric_result_columns: dict[str, str] = field(default_factory=dict)
     # Raw input name -> private output name when GROUP_OTHERS buckets an input
     # still needed by a non-decomposable metric such as MAX_BY.
     raw_metric_input_aliases: dict[str, str] = field(default_factory=dict)

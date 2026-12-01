@@ -317,11 +317,21 @@ async def apply_metric_filter_requirements(
     """
     Check the filters against the metrics' requirements.
 
-    Returns the filters with defaults added, and warnings. Raises a 422 when
-    a required filter is missing.
+    Returns shared filters and warnings. Defaults shared by every metric branch
+    can be added here; differing defaults are retained by check_filter_requirements
+    for the SQL builder. Raises a 422 when a required filter is missing.
     """
-    entries = await load_requirement_entries(session, metrics)
-    return apply_requirements(entries, list(filters or []))
+    checked = await check_filter_requirements(session, metrics, filters)
+    return checked.filters, checked.warnings
+
+
+@dataclass(frozen=True)
+class MetricFilterScope:
+    """One metric evaluated under its caller's filters and its own defaults."""
+
+    metric: str
+    filters: tuple[str, ...]
+    children: tuple["MetricFilterScope", ...] = ()
 
 
 @dataclass(frozen=True)
@@ -336,6 +346,7 @@ class CheckedFilters:
 
     filters: list[str]
     warnings: list[DJWarning] = field(default_factory=list)
+    metric_scopes: dict[str, MetricFilterScope] = field(default_factory=dict)
 
 
 async def check_filter_requirements(
@@ -344,14 +355,48 @@ async def check_filter_requirements(
     filters: list[str] | None,
 ) -> CheckedFilters:
     """
-    apply_metric_filter_requirements, returned as CheckedFilters.
+    Validate requirements, retaining different defaults in separate metric scopes.
     """
-    effective, warnings = await apply_metric_filter_requirements(
-        session,
-        metrics,
-        filters,
-    )
-    return CheckedFilters(effective, warnings)
+    caller_filters = list(filters or [])
+    if not metrics:
+        return CheckedFilters(caller_filters)
+    names, parents = await find_upstream_node_names(session, metrics)
+    declared = await load_declared_entries(session, names)
+    entries = [entry for items in declared.values() for entry in items]
+    if not any(entry.default for entry in entries):
+        effective, validation_warnings = apply_requirements(entries, caller_filters)
+        return CheckedFilters(effective, validation_warnings)
+    warnings: dict[tuple[ErrorCode | None, str], DJWarning] = {}
+    leaves: set[tuple[str, ...]] = set()
+    scopes: dict[tuple[str, tuple[str, ...]], MetricFilterScope] = {}
+
+    def scope(name: str, inherited: tuple[str, ...]) -> MetricFilterScope:
+        key = (name, inherited)
+        if key in scopes:
+            return scopes[key]
+        effective, current_warnings = apply_requirements(
+            declared.get(name, []),
+            list(inherited),
+        )
+        for warning in current_warnings:
+            warnings[(warning.code, warning.message)] = warning
+        children = tuple(
+            scope(parent, tuple(effective))
+            for parent in parents.get(name, [])
+            if parent in declared
+        )
+        result = MetricFilterScope(name, tuple(effective), children)
+        scopes[key] = result
+        if not children:
+            leaves.add(tuple(effective))
+        return result
+
+    roots = {name: scope(name, tuple(caller_filters)) for name in metrics}
+    # Keep the usual combined build when all branches read the same rows.
+    # Otherwise defaults must travel with their metric, never in shared filters.
+    if len(leaves) == 1:
+        return CheckedFilters(list(next(iter(leaves))), list(warnings.values()))
+    return CheckedFilters(caller_filters, list(warnings.values()), roots)
 
 
 REQUIREMENT_WARNING_CODES = frozenset(

@@ -562,6 +562,26 @@ async def build_metrics_sql(
         if isinstance(filters, CheckedFilters)
         else await check_filter_requirements(session, metrics, filters)
     )
+    if checked.metric_scopes:
+        from datajunction_server.construction.build_v3.scoped_metrics import (
+            build_scoped_metrics_sql,
+        )
+
+        result = await build_scoped_metrics_sql(
+            session=session,
+            metrics=metrics,
+            dimensions=dimensions,
+            checked=checked,
+            orderby=orderby,
+            limit=limit,
+            dialect=dialect,
+            use_materialized=use_materialized,
+            query_parameters=query_parameters,
+            lookback_window=lookback_window,
+            group_others=group_others,
+        )
+        result.warnings = [*checked.warnings, *(result.warnings or [])]
+        return result
     result = await _build_metrics_sql(
         session=session,
         metrics=metrics,
