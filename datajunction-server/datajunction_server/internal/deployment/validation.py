@@ -600,22 +600,18 @@ class NodeSpecBulkValidator:
                 errors = []
             else:
                 parent_columns_map = self._build_parent_columns_map(spec)
-                pre_parsed = spec.query_ast
-                query_str = ""
-                if pre_parsed is None:
-                    raw_query = spec.rendered_query or ""
-                    query_str = (
-                        NodeRevision.format_metric_alias(
-                            raw_query,
-                            spec.rendered_name,
-                        )
-                        if spec.node_type == NodeType.METRIC
-                        else raw_query
+                raw_query = spec.rendered_query or ""
+                query_ast = spec.query_ast
+                if spec.node_type == NodeType.METRIC:
+                    query_ast = NodeRevision.metric_alias_ast(
+                        raw_query,
+                        spec.rendered_name,
+                        pre_parsed=query_ast,
                     )
                 validation = validate_node_query(
-                    query_str,
+                    raw_query,
                     parent_columns_map,
-                    pre_parsed=pre_parsed,
+                    pre_parsed=query_ast,
                 )
                 type_inference_errors = [
                     DJError(
