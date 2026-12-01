@@ -3737,12 +3737,14 @@ async def test_bigquery_offset_only_row_count_has_required_limit(monkeypatch):
     )
     monkeypatch.setattr(
         semantic_layer_api,
-        "resolve_dialect_and_engine_for_metrics",
+        "prepare_metrics_query",
         AsyncMock(
             return_value=SimpleNamespace(
-                dialect=Dialect.BIGQUERY,
-                catalog_name="warehouse",
-                engine=SimpleNamespace(uri="bigquery://real-project"),
+                execution=SimpleNamespace(
+                    dialect=Dialect.BIGQUERY,
+                    catalog_name="warehouse",
+                    engine=SimpleNamespace(uri="bigquery://real-project"),
+                ),
             ),
         ),
     )
@@ -3754,7 +3756,7 @@ async def test_bigquery_offset_only_row_count_has_required_limit(monkeypatch):
     response, _, _ = await semantic_layer_api._generate_sql(
         None,
         QueryPayload(metrics=["metric"], offset=3),
-        SimpleNamespace(cube_node_metrics=["metric"]),
+        SimpleNamespace(cube_node_metrics=["metric"], cube_filters=[]),
         row_count=True,
     )
     assert "LIMIT 9223372036854775807" in response.sql
@@ -3959,6 +3961,7 @@ async def test_generate_sql_djexception_returns_problem(
         current=SimpleNamespace(
             cube_node_metrics=["sem.total_amount"],
             cube_node_dimensions=["sem.region.region_name"],
+            cube_filters=[],
         ),
     )
     monkeypatch.setattr(
@@ -3966,12 +3969,14 @@ async def test_generate_sql_djexception_returns_problem(
         AsyncMock(return_value=fake_cube),
     )
     monkeypatch.setattr(
-        "datajunction_server.api.semantic_layer.resolve_dialect_and_engine_for_metrics",
+        "datajunction_server.api.semantic_layer.prepare_metrics_query",
         AsyncMock(
             return_value=SimpleNamespace(
-                dialect=Dialect.TRINO,
-                catalog_name="warehouse",
-                engine=SimpleNamespace(uri="trino://host"),
+                execution=SimpleNamespace(
+                    dialect=Dialect.TRINO,
+                    catalog_name="warehouse",
+                    engine=SimpleNamespace(uri="trino://host"),
+                ),
             ),
         ),
     )
@@ -4363,3 +4368,135 @@ async def test_discovery_endpoint_request_contract(client, endpoint, payload):
     assert response.headers["content-type"] == "application/problem+json"
     assert response.json()["code"] == "VALIDATION_ERROR"
     assert response.json()["invalid_params"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    ["divergent", "compatible", "request_override", "stored_override"],
+)
+async def test_semantic_metrics_select_engine_after_defaults(
+    client,
+    monkeypatch,
+    scenario,
+):
+    """A pinned Druid cube cannot determine the engine of a live scoped build."""
+    await _setup_cube(client)
+    await _expect(
+        await client.post(
+            "/nodes/metric/",
+            json={
+                "name": "sem.north_amount",
+                "description": "North amount",
+                "mode": "published",
+                "query": "SELECT SUM(amount) FROM sem.sales",
+                "required_filters": [
+                    {
+                        "dimension": "sem.region.region_name",
+                        "default": "sem.region.region_name = 'North'",
+                    },
+                ],
+            },
+        ),
+        201,
+    )
+    metrics = (
+        ["sem.north_amount"]
+        if scenario == "compatible"
+        else ["sem.north_amount", "sem.total_amount"]
+    )
+    stored_filters = (
+        ["sem.region.region_name = 'South'"] if scenario == "stored_override" else []
+    )
+    await _expect(
+        await client.post(
+            "/nodes/cube/",
+            json={
+                "name": "sem.scoped_cube",
+                "description": "Scoped cube",
+                "mode": "published",
+                "metrics": metrics,
+                "dimensions": ["sem.region.region_name"],
+                "filters": stored_filters,
+            },
+        ),
+        201,
+    )
+    await _expect(
+        await client.post(
+            "/engines/",
+            json={"name": "druid", "version": "30", "dialect": "druid"},
+        ),
+        200,
+        201,
+        409,
+    )
+    await _expect(await client.post("/catalogs/", json={"name": "semdruid"}), 200, 201)
+    await _expect(
+        await client.post(
+            "/catalogs/semdruid/engines/",
+            json=[{"name": "druid", "version": "30"}],
+        ),
+        200,
+        201,
+    )
+    await _expect(
+        await client.post(
+            "/data/sem.scoped_cube/availability/",
+            json={
+                "catalog": "semdruid",
+                "schema_": "druid",
+                "table": "materialized_scoped_cube",
+                "valid_through_ts": int(datetime.now(UTC).timestamp() * 1000),
+            },
+        ),
+        200,
+    )
+    filters = (
+        [{"column": "sem.region.region_name", "operator": "=", "value": "South"}]
+        if scenario == "request_override"
+        else []
+    )
+    query = {
+        "query": {
+            "metrics": metrics,
+            "dimensions": ["sem.region.region_name"],
+            "filters": filters,
+        },
+    }
+    # Record actual preparation: its checked filters must be reused for the build.
+    prepare = AsyncMock(wraps=semantic_layer_api.prepare_metrics_query)
+    monkeypatch.setattr(semantic_layer_api, "prepare_metrics_query", prepare)
+    response = await _expect(
+        await client.post("/semantic/views/sem.scoped_cube/sql", json=query),
+        200,
+    )
+    expected_engine = "trino" if scenario == "divergent" else "druid"
+    assert response.json()["dialect"] == expected_engine
+    assert ("materialized_scoped_cube" in response.json()["sql"]) == (
+        expected_engine == "druid"
+    )
+    assert prepare.await_count == 1
+    prepared_filters = prepare.call_args.args[3]
+    assert len(prepared_filters) == (1 if scenario.endswith("override") else 0)
+    result = SimpleNamespace(
+        state=QueryState.FINISHED,
+        errors=[],
+        results=SimpleNamespace(root=[SimpleNamespace(rows=[])]),
+    )
+    service = SimpleNamespace(submit_query=AsyncMock(return_value=result))
+    monkeypatch.setitem(
+        client.app.dependency_overrides,
+        get_query_service_client,
+        lambda: service,
+    )
+    await _expect(
+        await client.post("/semantic/views/sem.scoped_cube/query", json=query),
+        200,
+    )
+    submitted = service.submit_query.call_args.args[0]
+    assert submitted.engine_name == expected_engine
+    assert submitted.engine_version == ("451" if expected_engine == "trino" else "30")
+    assert submitted.catalog_name == (
+        "semcat" if expected_engine == "trino" else "semdruid"
+    )

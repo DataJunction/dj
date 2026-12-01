@@ -5571,7 +5571,7 @@ class TestMetricsSQLCrossFactWindow:
         1. Metrics from both facts are computed in their own grain group CTEs
         2. The base_metrics CTE has FULL OUTER JOIN to combine them
         3. conversion_rate is computed as an intermediate derived metric
-        4. The window aggregation CTE uses base_metrics as source (not individual CTEs)
+        4. At the requested weekly grain, the window reads base_metrics
         5. The final SELECT applies LAG on the cross-fact derived metric
         """
         # Create the metric locally for this test
@@ -5700,13 +5700,12 @@ class TestMetricsSQLCrossFactWindow:
         """
         Test cross-fact window metric when user requests finer grain than ORDER BY.
 
-        This tests the build_window_agg_cte_from_base_metrics code path:
+        This tests component aggregation at the coarser window grain:
         - User requests daily grain (v3.date.date_id[order])
         - Window metric orders by weekly grain (v3.date.week[order])
         - Metric is cross-fact (conversion_rate = order_count / visitor_count)
 
-        Reaggregation must fail because base_metrics no longer retains the distinct
-        grain keys needed to collapse order_count and visitor_count safely.
+        Cross-scan reaggregation of distinct metrics remains unsupported.
         """
         # Create the metric locally for this test
         response = await client_with_build_v3.post(
@@ -5740,21 +5739,21 @@ class TestMetricsSQLCrossFactWindow:
         assert response.status_code == 422, response.json()
         message = response.json()["message"]
         assert "Unsupported distinct metric reaggregation" in message
-        assert "no longer retains the distinct grain key" in message
+        assert "across multiple scan groups" in message
 
     @pytest.mark.asyncio
     async def test_cross_fact_window_on_derived_metric(self, client_with_build_v3):
         """
         Test cross-fact window metric that references a DERIVED metric.
 
-        This tests the derived metric expansion code in build_window_agg_cte_from_base_metrics:
+        This tests derived metric expansion at the coarser window grain:
         - efficiency_ratio = avg_order_value / pages_per_session
         - avg_order_value = total_revenue / order_count (derived from orders)
         - pages_per_session = page_view_count / visitor_count (derived from page_views)
         - wow_efficiency_ratio_change = LAG(efficiency_ratio, 1) OVER (ORDER BY week)
 
-        Expanding the derived metric reaches LIMITED leaf metrics, which cannot be
-        collapsed after base_metrics discards their distinct grain keys.
+        Expanding the derived metric reaches LIMITED leaf metrics, whose
+        cross-scan window reaggregation remains unsupported.
         """
         # Create the metric locally for this test
         response = await client_with_build_v3.post(
@@ -5789,13 +5788,13 @@ class TestMetricsSQLCrossFactWindow:
         """
         Test cross-fact window metric that directly references BASE metrics.
 
-        This tests the build_window_agg_cte_from_base_metrics code path:
+        This tests component aggregation at the coarser window grain:
         - wow_order_and_visitor_change = LAG(order_count + visitor_count, 1)
         - order_count is a base metric from order_details
         - visitor_count is a base metric from page_views_enriched
         - Both are in grain groups (not derived metrics)
 
-        This triggers build_window_agg_cte_from_base_metrics because:
+        This requires coarse window aggregation because:
         1. It's cross-fact (order_count + visitor_count span multiple facts)
         2. The base metrics ARE in grain groups (unlike derived metrics)
         3. Window ORDER BY grain (week) is coarser than requested grain (date_id)
@@ -5831,7 +5830,7 @@ class TestMetricsSQLCrossFactWindow:
         assert response.status_code == 422, response.json()
         message = response.json()["message"]
         assert "Unsupported distinct metric reaggregation" in message
-        assert "no longer retains the distinct grain key" in message
+        assert "across multiple scan groups" in message
 
     @pytest.mark.asyncio
     async def test_multi_fact_window_metrics_same_grain(self, client_with_build_v3):

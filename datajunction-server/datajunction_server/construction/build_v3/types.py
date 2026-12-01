@@ -417,11 +417,6 @@ class GrainGroupSQL:
     # For window grain groups: the ORDER BY dimension ref (e.g., "v3.date.week")
     window_order_by_dim: str | None = None
 
-    # For window grain groups: True if window metrics reference base metrics from
-    # multiple facts (cross-fact). This requires using base_metrics CTE as source
-    # instead of individual grain group CTEs.
-    is_cross_fact_window: bool = False
-
     # Pre-aggregation: True when collect_and_build_ctes() added a wrapper CTE that
     # applies COUNT(DISTINCT grain_key) per requested dimension combination.
     # When True, _build_metric_aggregation() should emit SUM(pre_agg_col) instead of
@@ -597,8 +592,6 @@ class BaseMetricsResult:
     all_metrics: set[str]  # All metric names in grain groups
     metric_exprs: dict[str, MetricExprInfo]  # metric_name -> expression info
     component_refs: dict[str, ColumnRef]  # component_name -> column reference
-    # Semi-additive base metrics collapsed before being projected by base_metrics.
-    precollapsed_reaggregate_metrics: set[str] = field(default_factory=set)
 
 
 @dataclass

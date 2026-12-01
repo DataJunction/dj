@@ -386,7 +386,7 @@ async def test_distinct_window_scope_join_rejects_uncollapsed_grain(
         },
     )
     assert response.status_code == 422, response.text
-    assert "retain raw grain" in response.text
+    assert "SQL window metrics with cross-fact fanout" in response.text
 
 
 @pytest.mark.asyncio
@@ -398,3 +398,37 @@ async def test_linked_dimension_default_is_private_to_its_metric(client_with_bui
         "v3.scope_b": 30,
         "v3.scope_c": 40,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("aggregation", "expected"),
+    [("MIN", 57), ("MAX", 62), ("AVG", 47 + 35 / 3), ("SUM", 82)],
+)
+async def test_coarse_window_merges_scoped_components(
+    client_with_build_v3,
+    aggregation,
+    expected,
+):
+    client = client_with_build_v3
+    await create_model(client, a_expression=f"{aggregation}(amount)")
+    await create_period_dimension(client)
+    response = await client.post(
+        "/nodes/metric/",
+        json={
+            "name": "v3.scope_window",
+            "description": "Previous week of a scoped formula",
+            "query": "SELECT LAG(v3.scope_c) OVER (ORDER BY v3.scope_period.week)",
+            "mode": "published",
+        },
+    )
+    assert response.status_code == 201, response.text
+    result = await values(
+        client,
+        ["v3.scope_b", "v3.scope_window"],
+        dimensions=["v3.scope_period.day", "v3.scope_period.week"],
+        rows=[(10, "US"), (10, "US"), (12, "CA"), (15, "US"), (20, "US"), (22, "CA")],
+    )
+    assert result[:3] == [(10, 0, 20, None), (12, 0, 12, None), (15, 0, 15, None)]
+    assert result[3] == pytest.approx((20, 1, 20, expected))
+    assert result[4] == pytest.approx((22, 1, 22, expected))

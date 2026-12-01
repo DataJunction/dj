@@ -8,6 +8,7 @@ if TYPE_CHECKING:
         GeneratedSQL as BuildV3GeneratedSQL,
     )
     from datajunction_server.construction.build_v3.group_others import GroupOthers
+    from datajunction_server.construction.build_v3.prepare import PreparedMetricsQuery
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
@@ -199,6 +200,7 @@ async def generate_metrics_sql(
     query_type: str | None = None,
     enforce_filter_requirements: bool = True,
     group_others: "GroupOthers | None" = None,
+    prepared: "PreparedMetricsQuery | None" = None,
 ) -> "BuildV3GeneratedSQL":
     """
     Shared core for the "generate SQL for specific metrics" flow, used by both the
@@ -218,6 +220,8 @@ async def generate_metrics_sql(
         their own response models.
       - Emit the build-latency metrics and ``[SQL]`` log here (tagged with
         ``endpoint``) so they reflect the merged, as-built values.
+      - Reuse ``prepared`` when the caller already checked this query and
+        selected its execution context, including the cube's stored filters.
       - Check the metrics' filter requirements (in ``prepare_metrics_query``)
         unless ``enforce_filter_requirements`` is False. Distinct-value lookups
         pass False: their metrics only scope the query to a cube.
@@ -247,17 +251,18 @@ async def generate_metrics_sql(
 
     # Check requirements, validate a pinned cube, and (without a dialect) pick
     # the dialect, all on the merged filters.
-    prepared = await prepare_metrics_query(
-        session,
-        metrics,
-        dimensions,
-        merged_filters,
-        matched_cube=matched_cube,
-        use_materialized=use_materialized,
-        dialect=dialect,
-        resolve_execution=dialect is None,
-        enforce_filter_requirements=enforce_filter_requirements,
-    )
+    if prepared is None:
+        prepared = await prepare_metrics_query(
+            session,
+            metrics,
+            dimensions,
+            merged_filters,
+            matched_cube=matched_cube,
+            use_materialized=use_materialized,
+            dialect=dialect,
+            resolve_execution=dialect is None,
+            enforce_filter_requirements=enforce_filter_requirements,
+        )
     resolved_dialect = prepared.dialect
     merged_filters = prepared.filters.filters
     # Only reuse the resolved cube if the caller didn't provide one.

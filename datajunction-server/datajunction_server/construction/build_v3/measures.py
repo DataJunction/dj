@@ -2972,8 +2972,6 @@ def build_window_metric_grain_groups(
         grain_group_sql.window_order_by_dim = (
             next(iter(grain_cols)) if grain_cols else None
         )
-        # Mark if this is a cross-fact window group (needs base_metrics as source)
-        grain_group_sql.is_cross_fact_window = is_cross_fact
         grain_group_sql.source_group_indices = scan_ids
 
         additional_grain_groups.append(grain_group_sql)

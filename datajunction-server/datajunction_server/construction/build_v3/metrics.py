@@ -38,6 +38,7 @@ from datajunction_server.construction.build_v3.filters import (
 from datajunction_server.construction.build_v3.projection import (
     bind_metric_inputs,
 )
+from datajunction_server.construction.build_v3.ranked_groups import null_safe_match
 from datajunction_server.construction.build_v3.types import (
     BaseMetricsResult,
     BuildContext,
@@ -145,18 +146,6 @@ def _replace_reaggregate_merge_expression(
         "Unsupported semi-additive metric shape: could not find the component "
         "merge expression in the metric combiner.",
     )
-
-
-def _source_dimension_alias(
-    source_dimension_aliases: dict[str, str],
-    dimension_ref: str,
-) -> str | None:
-    """
-    Return the source CTE's column alias for a dimension ref.
-
-    Semantic refs, including their roles, must match exactly.
-    """
-    return source_dimension_aliases.get(dimension_ref)
 
 
 def _metric_refs_from_query(ctx: BuildContext, metric_name: str) -> set[str]:
@@ -934,7 +923,6 @@ def process_base_metrics(
     """
     component_refs: dict[str, ColumnRef] = {}
     metric_exprs: dict[str, MetricExprInfo] = {}
-    precollapsed_reaggregate_metrics: set[str] = set()
 
     # Collect all metrics in grain groups
     all_metrics: set[str] = set()
@@ -970,11 +958,6 @@ def process_base_metrics(
                 alias,
                 gg,
             )
-            if any(
-                comp.rule.reaggregate and comp.name in gg.reaggregate_dimension_aliases
-                for comp in decomposed.components
-            ):
-                precollapsed_reaggregate_metrics.add(metric_name)
             # Convert component mappings to ColumnRef objects
             for comp_name, (cte_alias, col_name) in comp_mappings.items():
                 component_refs[comp_name] = ColumnRef(
@@ -998,7 +981,6 @@ def process_base_metrics(
         all_metrics=all_metrics,
         metric_exprs=metric_exprs,
         component_refs=component_refs,
-        precollapsed_reaggregate_metrics=precollapsed_reaggregate_metrics,
     )
 
 
@@ -1357,332 +1339,177 @@ class GrainLevelInfo:
     window_metrics: set[str]  # Window metrics that use this grain
 
 
-def build_window_agg_cte_from_grain_group(
-    window_grain_group: GrainGroupSQL,
-    base_grain_group: GrainGroupSQL,
-    source_cte_alias: str,
+def build_window_aggregation(
+    window_group: GrainGroupSQL,
+    sources: list[tuple[GrainGroupSQL, str]],
     ctx: BuildContext,
     decomposed_metrics: dict[str, DecomposedMetricInfo],
-) -> ast.Query:
+    names: CTENameRegistry,
+    name_prefix: str,
+) -> tuple[list[ast.Query], ast.Query]:
+    """Merge each scan's components at the window grain before joining inputs.
+
+    Finalized daily values do not retain enough state for a weekly AVG, and
+    different aggregates need different merge rules. Each input is reduced using
+    its original components and combiner. Formulas then read those coarse values.
     """
-    Build an aggregation CTE that computes base metrics from a grain group.
+    parents = sorted(
+        {
+            parent
+            for metric in window_group.window_metrics_served
+            for parent in _metric_parent_refs(ctx, metric)
+        },
+    )
+    available = {metric for group, _ in sources for metric in group.metrics}
+    leaves: set[str] = set()
 
-    This reaggregates from a base grain group (e.g., daily) to the coarser
-    window metric grain (e.g., weekly). Handles both:
-    - Base metrics: applies combiner expression with component references
-    - Derived metrics: expands metric references to underlying component expressions
+    def collect(name: str) -> None:
+        if name in leaves:
+            return
+        if name in available:
+            leaves.add(name)
+            return
+        for parent in _metric_parent_refs(ctx, name):
+            collect(parent)
 
-    Args:
-        window_grain_group: A grain group marked as is_window_grain_group=True
-        base_grain_group: The base grain group (source of component columns)
-        source_cte_alias: Alias of the base grain group CTE to SELECT from
-        ctx: Build context
-        decomposed_metrics: Decomposed metric info
+    for parent in parents:
+        collect(parent)
 
-    Returns:
-        AST Query that aggregates components into metrics
-    """
-    projection: list[Any] = []
-    group_by: list[ast.Expression] = []
-
-    # Collect dimension columns from the grain group (these are GROUP BY columns)
-    dim_columns: list[str] = []
-    for col in window_grain_group.columns:
-        if col.semantic_type == "dimension":
-            dim_columns.append(col.name)
-            col_ref = make_column_ref(col.name, source_cte_alias)
-            aliased = col_ref.set_alias(ast.Name(col.name))
-            aliased.set_as(True)
-            projection.append(aliased)
-            group_by.append(make_column_ref(col.name, source_cte_alias))
-
-    # Find the base metrics that the window metrics reference
-    base_metrics_needed: set[str] = set()
-    for window_metric_name in window_grain_group.window_metrics_served:
-        base_metrics_needed.update(_metric_parent_refs(ctx, window_metric_name))
-
-    def is_derived_metric(metric_name: str) -> bool:
-        """Check if a metric is derived (has metric parents, no direct components)."""
-        decomposed = decomposed_metrics.get(metric_name)
-        if not decomposed or not isinstance(decomposed, DecomposedMetricInfo):
-            return False  # pragma: no cover
-        # Derived metrics have parent metrics but no direct components in grain groups
-        parent_metrics = _metric_parent_refs(ctx, metric_name)
-        has_metric_parents = bool(parent_metrics)
-        return has_metric_parents and not decomposed.components
-
-    def get_metric_aggregation_expr(
-        metric_name: str,
-        visited: set[str],
-    ) -> ast.Expression | None:
-        """
-        Build aggregation expression for a metric that can be computed from
-        component columns in the source CTE.
-
-        For base metrics: returns combiner expression with component refs replaced
-        For derived metrics: recursively expands metric references
-        """
-        if metric_name in visited:
-            return None  # pragma: no cover
-        visited.add(metric_name)
-
-        decomposed = decomposed_metrics.get(metric_name)
-        if not decomposed:
-            return None  # pragma: no cover
-
-        combiner_ast = deepcopy(decomposed.combiner_ast)
-        if isinstance(combiner_ast, ast.Alias):
-            combiner_ast = combiner_ast.child  # pragma: no cover
-
-        if is_derived_metric(metric_name):  # pragma: no cover
-            # Derived metric: need to expand metric references
-            # Find column nodes that reference other metrics
-            for col_node in list(combiner_ast.find_all(ast.Column)):
-                col_name = (
-                    col_node.identifier() if hasattr(col_node, "identifier") else ""
+    dimensions = [
+        col for col in window_group.columns if col.semantic_type == "dimension"
+    ]
+    ctes: list[ast.Query] = []
+    aliases: list[str] = []
+    coarse_values: dict[str, MetricExprInfo] = {}
+    for group, source_alias in sources:
+        metric_names = sorted(leaves.intersection(group.metrics))
+        if not metric_names:
+            continue
+        source_dimensions = {
+            col.semantic_name: col.name
+            for col in group.columns
+            if col.semantic_type == "dimension"
+        }
+        dimension_refs = {
+            dimension.semantic_name: (
+                source_alias,
+                source_dimensions[dimension.semantic_name],
+            )
+            for dimension in dimensions
+        }
+        projection: list[Any] = [
+            make_column_ref(source_dimensions[col.semantic_name], source_alias)
+            .set_alias(ast.Name(col.name))
+            .set_as(True)
+            for col in dimensions
+        ]
+        expressions: dict[str, MetricExprInfo] = {}
+        for metric in metric_names:
+            info = decomposed_metrics[metric]
+            if len(sources) > 1 and info.aggregability != Aggregability.FULL:
+                raise DJInvalidInputException(
+                    "Unsupported distinct metric reaggregation across multiple scan groups."
+                    if info.aggregability == Aggregability.LIMITED
+                    else "Unsupported native-grain metric reaggregation across multiple scan groups.",
                 )
-                # Check if this column references a metric
-                short_col_name = col_name.split(".")[-1] if col_name else ""
+            expression, _ = build_base_metric_expression(info, source_alias, group)
+            replace_dimension_refs_in_ast(expression, dimension_refs)
+            wrap_divisions_in_nullif(expression)
+            expressions[metric] = MetricExprInfo(
+                expression,
+                get_short_name(metric),
+                source_alias,
+            )
 
-                # Try to find matching metric
-                parent_metric_name = None
-                for parent_name in _metric_parent_refs(ctx, metric_name):
-                    parent_short = get_short_name(parent_name)
-                    if parent_short == short_col_name or col_name.endswith(parent_name):
-                        parent_metric_name = parent_name
-                        break
-
-                if parent_metric_name:
-                    # Replace with parent metric's aggregation expression
-                    parent_expr = get_metric_aggregation_expr(
-                        parent_metric_name,
-                        visited.copy(),
-                    )
-                    if parent_expr:
-                        # Swap the column node with the parent's expression
-                        col_node.swap(parenthesize_if_needed(parent_expr, col_node))
+        if len(sources) == 1:
+            # Keep a single scan as one aggregation SELECT, including its formulas.
+            output_expressions = resolve_metric_expressions(ctx, parents, expressions)
         else:
-            combiner_ast, _ = build_base_metric_expression(
-                decomposed,
-                source_cte_alias,
-                base_grain_group,
-            )
-
-        return combiner_ast
-
-    # Build aggregation expressions for each base metric
-    for base_metric_name in sorted(base_metrics_needed):
-        decomposed = decomposed_metrics.get(base_metric_name)
-        if not decomposed:
-            continue  # pragma: no cover
-
-        # Get aggregation expression (handles both base and derived metrics)
-        combiner_ast = get_metric_aggregation_expr(base_metric_name, set())
-        if combiner_ast is None:
-            continue  # pragma: no cover
-
-        short_name = get_short_name(base_metric_name)
-        metric_alias = ast.Alias(child=combiner_ast, alias=ast.Name(short_name))
-        metric_alias.set_as(True)
-        projection.append(metric_alias)
-
-    # Build FROM clause
-    from_clause = ast.From(
-        relations=[
-            ast.Relation(primary=ast.Table(ast.Name(source_cte_alias))),
-        ],
-    )
-
-    return ast.Query(
-        select=ast.Select(
-            projection=projection,
-            from_=from_clause,
-            group_by=group_by if group_by else [],
-        ),
-    )
-
-
-def build_window_agg_cte_from_base_metrics(
-    window_grain_group: GrainGroupSQL,
-    base_metrics_cte_alias: str,
-    ctx: BuildContext,
-    source_dimension_aliases: dict[str, str],
-    precollapsed_reaggregate_metrics: set[str],
-    decomposed_metrics: dict[str, DecomposedMetricInfo],
-) -> ast.Query:
-    """
-    Build an aggregation CTE from the base_metrics CTE for cross-fact window metrics.
-
-    For cross-fact window metrics (metrics that reference base metrics from multiple
-    parent facts), we need to reaggregate from base_metrics (which already has the
-    FULL OUTER JOIN done) rather than from individual grain group CTEs.
-
-    The key difference from build_window_agg_cte_from_grain_group:
-    - Source is base_metrics CTE, not a specific grain group CTE
-    - Metrics are referenced by their column names (e.g., total_thumb_ups),
-      not by component aliases
-    - Dimension columns come from base_metrics directly
-
-    Args:
-        window_grain_group: Window grain group with metadata (dimensions, metrics served)
-        base_metrics_cte_alias: Alias of the base_metrics CTE (typically "base_metrics")
-        ctx: Build context
-        source_dimension_aliases: Semantic dimension refs mapped to the column
-            aliases actually projected by the base_metrics CTE
-        precollapsed_reaggregate_metrics: Semi-additive metrics whose protected
-            dimension was removed by an earlier collapse
-        decomposed_metrics: Decomposed metric info
-
-    Returns:
-        AST Query that reaggregates from base_metrics to the window grain
-    """
-    projection: list[Any] = []
-    group_by: list[ast.Expression] = []
-
-    # Collect dimension columns from the grain group (these are GROUP BY columns)
-    # Use base_metrics as the source
-    for col in window_grain_group.columns:
-        if col.semantic_type == "dimension":  # pragma: no branch
-            col_ref = make_column_ref(col.name, base_metrics_cte_alias)
-            aliased = col_ref.set_alias(ast.Name(col.name))
-            aliased.set_as(True)
-            projection.append(aliased)
-            group_by.append(make_column_ref(col.name, base_metrics_cte_alias))
-
-    # Find the base metrics that the window metrics reference
-    base_metrics_needed: set[str] = set()
-    for window_metric_name in window_grain_group.window_metrics_served:
-        base_metrics_needed.update(_metric_parent_refs(ctx, window_metric_name))
-
-    window_dimension_aliases = {
-        col.name
-        for col in window_grain_group.columns
-        if col.semantic_type == "dimension"
-    }
-
-    def build_base_metric_reaggregation_expr(
-        metric_name: str,
-        decomposed: DecomposedMetricInfo,
-    ) -> ast.Expression:
-        """
-        Build a reaggregation expression for a base metric from base_metrics.
-        """
-        short_name = get_short_name(metric_name)
-        metric_ref = make_column_ref(short_name, base_metrics_cte_alias)
-
-        if len(decomposed.components) == 1:
-            comp = decomposed.components[0]
-            if comp.rule.reaggregate:
-                protected_dim_alias = _source_dimension_alias(
-                    source_dimension_aliases,
-                    comp.rule.reaggregate.dimension,
+            output_expressions = {
+                metric: info.expr_ast for metric, info in expressions.items()
+            }
+        projection.extend(
+            expr.set_alias(ast.Name(get_short_name(metric))).set_as(True)
+            for metric, expr in output_expressions.items()
+        )
+        query = ast.Query(
+            select=ast.Select(
+                projection=projection,
+                from_=ast.From.Table(source_alias),
+                group_by=[
+                    make_column_ref(source_dimensions[col.semantic_name], source_alias)
+                    for col in dimensions
+                ],
+            ),
+        )
+        if len(sources) == 1:
+            return [], query
+        alias = names.allocate(f"{name_prefix}_input_{len(ctes)}")
+        query.to_cte(ast.Name(alias), None)
+        ctes.append(query)
+        aliases.append(alias)
+        for metric in metric_names:
+            if metric in coarse_values:
+                raise DJInvalidInputException(
+                    f"Metric '{metric}' spans multiple window input groups",
                 )
-                if (
-                    protected_dim_alias
-                    and protected_dim_alias not in window_dimension_aliases
-                ):
-                    return _build_reaggregate_collapse_expression(
-                        comp.rule.reaggregate.fn,
-                        ctx.dialect,
-                        metric_ref,
-                        make_column_ref(protected_dim_alias, base_metrics_cte_alias),
-                    )
-                if (
-                    protected_dim_alias is None
-                    and metric_name not in precollapsed_reaggregate_metrics
-                ):
-                    raise DJInvalidInputException(
-                        "Unsupported semi-additive metric shape: protected "
-                        f"dimension '{comp.rule.reaggregate.dimension}' is not "
-                        "projected by the base metrics CTE.",
-                    )
-
-        if decomposed.aggregability == Aggregability.LIMITED:
-            raise DJInvalidInputException(
-                "Unsupported distinct metric reaggregation: metric "
-                f"'{metric_name}' cannot be collapsed from the base metrics CTE "
-                "because it no longer retains the distinct grain key required "
-                "for correct reaggregation.",
+            coarse_values[metric] = MetricExprInfo(
+                make_column_ref(get_short_name(metric), alias),
+                get_short_name(metric),
+                alias,
             )
 
-        if decomposed.aggregability == Aggregability.NONE:  # pragma: no cover
-            # NONE: non-additive (like AVG), need to recompute.
-            # For AVG, we need the raw sum and count, but those are in components.
-            # For now, just use the column directly (window function will handle it).
-            return metric_ref
+    if not aliases:
+        raise DJInvalidInputException(
+            "No component inputs available for window aggregation",
+        )
 
-        # base_metrics exposes metric columns, not raw component/grain columns.
-        # Reaggregate leaf metrics from those projected metric values.
-        return ast.Function(ast.Name("SUM"), args=[metric_ref])
+    def dimension_value(column: str, inputs: list[str]) -> ast.Expression:
+        refs: list[ast.Expression] = [
+            make_column_ref(column, alias) for alias in inputs
+        ]
+        return (
+            refs[0] if len(refs) == 1 else ast.Function(ast.Name("COALESCE"), args=refs)
+        )
 
-    def build_metric_reaggregation_expr(
-        metric_name: str,
-        visited: set[str],
-    ) -> ast.Expression | None:
-        """
-        Build a reaggregation expression for base or derived metrics.
-        """
-        if metric_name in visited:
-            return None  # pragma: no cover
-        visited.add(metric_name)
-
-        parent_refs = _metric_parent_refs(ctx, metric_name)
-        if not parent_refs:
-            decomposed = decomposed_metrics.get(metric_name)
-            if not decomposed:
-                return None  # pragma: no cover
-            return build_base_metric_reaggregation_expr(metric_name, decomposed)
-
-        metric_node = ctx.nodes.get(metric_name)
-        if not metric_node:
-            return None  # pragma: no cover
-        if not metric_node.current or not metric_node.current.query:
-            return None  # pragma: no cover
-        original_query = ctx.get_parsed_query(metric_name)
-        expr_ast = deepcopy(original_query.select.projection[0])
-        if isinstance(expr_ast, ast.Alias):
-            expr_ast = expr_ast.child  # pragma: no cover
-
-        for col_node in list(expr_ast.find_all(ast.Column)):
-            parent_name = get_column_full_name(col_node)
-            if not parent_name and hasattr(col_node, "identifier"):
-                parent_name = col_node.identifier()
-            if not parent_name or parent_name not in parent_refs:
-                continue
-
-            parent_expr = build_metric_reaggregation_expr(
-                parent_name,
-                visited.copy(),
-            )
-            if parent_expr is not None:
-                col_node.swap(parenthesize_if_needed(parent_expr, col_node))
-
-        wrap_divisions_in_nullif(cast(ast.Expression, expr_ast))
-        return expr_ast  # type: ignore
-
-    # Build reaggregation expressions for each parent metric.
-    for base_metric_name in sorted(base_metrics_needed):
-        agg_expr = build_metric_reaggregation_expr(base_metric_name, set())
-        if agg_expr is None:
-            continue  # pragma: no cover
-
-        short_name = get_short_name(base_metric_name)
-        metric_alias = ast.Alias(child=agg_expr, alias=ast.Name(short_name))
-        metric_alias.set_as(True)
-        projection.append(metric_alias)
-
-    # Build FROM clause - just base_metrics
-    from_clause = ast.From(
-        relations=[
-            ast.Relation(primary=ast.Table(ast.Name(base_metrics_cte_alias))),
-        ],
-    )
-
-    return ast.Query(
+    joins = [
+        ast.Join(
+            join_type="FULL OUTER",
+            right=ast.Table(ast.Name(alias)),
+            criteria=ast.JoinCriteria(
+                on=ast.BinaryOp.And(
+                    *(
+                        null_safe_match(
+                            dimension_value(col.name, aliases[:index]),
+                            make_column_ref(col.name, alias),
+                        )
+                        for col in dimensions
+                    ),
+                )
+                if dimensions
+                else ast.Boolean(True),
+            ),
+        )
+        for index, alias in enumerate(aliases[1:], start=1)
+    ]
+    projection = [
+        dimension_value(col.name, aliases).set_alias(ast.Name(col.name)).set_as(True)
+        for col in dimensions
+    ]
+    for metric, expr in resolve_metric_expressions(ctx, parents, coarse_values).items():
+        wrap_divisions_in_nullif(expr)
+        projection.append(expr.set_alias(ast.Name(get_short_name(metric))).set_as(True))
+    return ctes, ast.Query(
         select=ast.Select(
             projection=projection,
-            from_=from_clause,
-            group_by=group_by if group_by else [],
+            from_=ast.From(
+                relations=[
+                    ast.Relation(
+                        primary=ast.Table(ast.Name(aliases[0])),
+                        extensions=joins,
+                    ),
+                ],
+            ),
         ),
     )
 
@@ -1697,7 +1524,7 @@ def build_window_cte_from_grain_group(
     """
     Build a CTE that applies window functions from a window grain group.
 
-    The source CTE should have aggregated metrics (from build_window_agg_cte_from_grain_group).
+    The source CTE should have aggregated metrics (from build_window_aggregation).
     This function creates a CTE that:
     1. SELECTs all dimension columns from the source
     2. Applies window function expressions for each window metric
@@ -2115,33 +1942,13 @@ def generate_metrics_sql(
             )
             parent_short_name = get_short_name(wgg.parent_name)
 
-            # Use the is_cross_fact_window flag set during measures phase
-            # Cross-fact window groups need base_metrics CTE as source
-            is_cross_fact = wgg.is_cross_fact_window
-
-            # Find the base grain group CTE alias for this window grain group
-            # For single-fact: use the matching base grain group CTE
-            # For cross-fact: use base_metrics CTE
-            base_grain_group: GrainGroupSQL | None = None
-            if is_cross_fact:
-                # Cross-fact: use base_metrics CTE (already has FULL OUTER JOIN)
-                source_cte_alias = window_metrics_cte_alias  # pragma: no cover
-            else:
-                # Single-fact: find the matching base grain group CTE
-                source_cte_alias = None
-                for i, gg in enumerate(base_grain_groups):
-                    if (
-                        i in wgg.source_group_indices
-                        if wgg.source_group_indices
-                        else gg.parent_name == wgg.parent_name
-                    ):  # pragma: no branch
-                        source_cte_alias = cte_aliases[i]
-                        base_grain_group = gg
-                        break
-                if not source_cte_alias:  # pragma: no cover
-                    # Fallback to base_metrics if parent not found
-                    source_cte_alias = window_metrics_cte_alias
-                    is_cross_fact = True  # Treat as cross-fact for building
+            sources = [
+                (group, cte_aliases[index])
+                for index, group in enumerate(base_grain_groups)
+                if index in wgg.source_group_indices
+            ]
+            if not sources:
+                raise DJInvalidInputException("Window grain group has no source scans")
 
             # Step 1: Build aggregation CTE that reaggregates to the coarser window grain
             # The first group on a column keeps the plain name; any other
@@ -2158,28 +1965,15 @@ def generate_metrics_sql(
                 with_wrapper=True,
             )
             agg_cte_alias = f"{window_cte_alias}_agg"
-            # source_cte_alias is guaranteed to be set by the branches above
-            assert source_cte_alias is not None
-            if is_cross_fact:
-                # Cross-fact: use base_metrics as source, reference metric columns
-                agg_cte = build_window_agg_cte_from_base_metrics(  # pragma: no cover
-                    wgg,
-                    source_cte_alias,  # base_metrics CTE
-                    ctx,
-                    dict(dim_info),
-                    base_metrics_result.precollapsed_reaggregate_metrics,
-                    decomposed_metrics,
-                )
-            else:
-                # Single-fact: use base grain group as source, reference components
-                assert base_grain_group is not None  # Guaranteed by loop above
-                agg_cte = build_window_agg_cte_from_grain_group(
-                    wgg,
-                    base_grain_group,
-                    source_cte_alias,  # Base grain group CTE
-                    ctx,
-                    decomposed_metrics,
-                )
+            input_ctes, agg_cte = build_window_aggregation(
+                wgg,
+                sources,
+                ctx,
+                decomposed_metrics,
+                window_names,
+                agg_cte_alias,
+            )
+            all_cte_asts.extend(input_ctes)
             agg_cte.to_cte(ast.Name(agg_cte_alias), None)
             all_cte_asts.append(agg_cte)
 
