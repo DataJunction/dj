@@ -68,6 +68,7 @@ async def prepare_metrics_query(
         matched_cube is not None
         and metrics
         and use_materialized
+        and not checked.metric_scopes
         and dialect in (None, Dialect.DRUID)
     ):
         # A pinned cube bypasses find_matching_cube's coverage check. When that

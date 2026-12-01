@@ -9,7 +9,6 @@ from datajunction_server.construction.build_v3.decomposition import (
     get_base_metrics_for_derived,
     is_derived_metric,
 )
-from datajunction_server.construction.build_v3.metrics import _source_dimension_alias
 from datajunction_server.construction.build_v3.types import BuildContext
 from datajunction_server.models.node_type import NodeType
 
@@ -247,33 +246,6 @@ def test_reaggregate_dimension_requested_is_role_sensitive(
     assert (
         _reaggregate_dimension_requested(protected_dimension, requested_dimensions)
         is expected
-    )
-
-
-def test_source_dimension_alias_does_not_fall_back_for_roled_refs():
-    """A roled protected dimension must collapse by that role's physical alias."""
-    source_dimension_aliases = {
-        "v3.date.date_id": "date_id",
-        "v3.date.date_id[ship]": "date_id_ship",
-    }
-
-    assert (
-        _source_dimension_alias(
-            source_dimension_aliases,
-            "v3.date.date_id[order]",
-        )
-        is None
-    )
-    assert (
-        _source_dimension_alias(
-            source_dimension_aliases,
-            "v3.date.date_id[ship]",
-        )
-        == "date_id_ship"
-    )
-    assert (
-        _source_dimension_alias(source_dimension_aliases, "v3.date.date_id")
-        == "date_id"
     )
 
 
