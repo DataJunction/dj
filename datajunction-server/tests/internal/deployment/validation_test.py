@@ -189,40 +189,64 @@ class TestValidateQuery:
         assert result.dependencies == []
 
     @pytest.mark.asyncio
-    async def test_metric_alias_only_built_without_parsed_tree(
+    async def test_metric_validation_aliases_a_copy_without_serializing_sql(
         self,
         validation_context: ValidationContext,
     ):
-        """The formatted metric query is built only when there is no parsed tree."""
+        """Both parsing paths supply an aliased AST without mutating the spec."""
         spec = MetricSpec(
             name="metric",
             query="SELECT COUNT(*) FROM test.parent",
             mode="published",
         )
+        original = spec.query_ast
+        original_sql = str(original)
+        validation_context.node_graph[spec.rendered_name] = ["test.parent"]
         validator = NodeSpecBulkValidator(validation_context)
         with (
             patch.object(
                 NodeRevision,
                 "format_metric_alias",
                 wraps=NodeRevision.format_metric_alias,
+            ) as serialize,
+            patch.object(
+                NodeRevision,
+                "metric_alias_ast",
+                wraps=NodeRevision.metric_alias_ast,
             ) as alias,
             patch(
                 "datajunction_server.internal.deployment.validation.validate_node_query",
                 wraps=validate_node_query,
             ) as infer,
         ):
-            validator.validate_query_node(spec)
-            alias.assert_not_called()
-            assert infer.call_args.args[0] == ""
-            assert infer.call_args.kwargs["pre_parsed"] is not None
-
-            with patch.object(MetricSpec, "query_ast", None):
-                validator.validate_query_node(spec)
-            alias.assert_called_once_with("SELECT COUNT(*) FROM test.parent", "metric")
-            assert infer.call_args.args[0] == (
-                "SELECT  COUNT(*) metric \n FROM test.parent\n\n"
+            result = validator.validate_query_node(spec)
+            alias.assert_called_once_with(
+                spec.rendered_query,
+                "metric",
+                pre_parsed=original,
             )
-            assert infer.call_args.kwargs["pre_parsed"] is None
+            assert infer.call_args.args[0] == spec.rendered_query
+            parsed = infer.call_args.kwargs["pre_parsed"]
+            assert parsed is not original
+            assert parsed.select.projection[0].alias.name == "metric"
+            assert result.inferred_columns[0].name == "metric"
+            assert str(original) == original_sql
+
+            alias.reset_mock()
+            with patch.object(MetricSpec, "query_ast", None):
+                result = validator.validate_query_node(spec)
+            alias.assert_called_once_with(
+                spec.rendered_query,
+                "metric",
+                pre_parsed=None,
+            )
+            assert infer.call_args.args[0] == spec.rendered_query
+            assert (
+                infer.call_args.kwargs["pre_parsed"].select.projection[0].alias.name
+                == "metric"
+            )
+            assert result.inferred_columns[0].name == "metric"
+            serialize.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_validate_query_node_later_exception(
