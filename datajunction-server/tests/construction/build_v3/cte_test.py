@@ -39,7 +39,9 @@ def test_window_grain_detection_uses_each_metrics_own_definition():
     ctx = MagicMock(spec=BuildContext)
     ctx.metrics = ["v3.scalar", "v3.rolling"]
     ctx.nodes = {name: parse(query) for name, query in definitions.items()}
-    ctx.get_parsed_query.side_effect = lambda node: node
+    ctx.get_parsed_query.side_effect = lambda node: (
+        ctx.nodes[node] if isinstance(node, str) else node
+    )
     # Expanded combiners can inherit a parent's LAG. Grain detection must
     # inspect the original definitions instead, including unselected parents.
     decomposed = dict.fromkeys(

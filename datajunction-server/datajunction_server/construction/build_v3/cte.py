@@ -472,7 +472,7 @@ def detect_window_metrics_requiring_grain_groups(
         if metric_name in base_grain_group_metrics:
             continue
         # A derived formula can inherit a window without owning its grain.
-        definition = ctx.get_parsed_query(ctx.nodes[metric_name])
+        definition = ctx.get_parsed_query(metric_name)
         order_by_cols = {
             col for _, cols in get_grain_level_window_info(definition) for col in cols
         }

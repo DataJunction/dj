@@ -170,7 +170,7 @@ def _metric_refs_from_query(ctx: BuildContext, metric_name: str) -> set[str]:
     if not metric_node.current or not metric_node.current.query:
         return set()  # pragma: no cover
 
-    query = parse(metric_node.current.query)
+    query = ctx.get_parsed_query(metric_name)
     refs: set[str] = set()
     for col in query.select.projection[0].find_all(ast.Column):
         full_name = get_column_full_name(col)
@@ -730,13 +730,15 @@ def collect_and_build_ctes(
     return all_cte_asts, cte_aliases
 
 
-def _validate_reaggregate_base_group_join_safety(
+def _validate_base_group_join_safety(
     grain_groups: list[GrainGroupSQL],
 ) -> None:
     """
     Fail closed for final joins that can duplicate non-idempotent aggregates.
 
-    Semi-additive groups retain the protected dimension as private grain, so a
+    Native-grain groups retain raw rows and cannot be joined to independent
+    aggregates before they are reduced. Semi-additive groups retain the protected
+    dimension as private grain, so a
     final join by only the requested output dimensions can fan out other CTEs.
     Groups containing only LIMITED components that were pre-aggregated to one
     row per output dimension use MAX passthrough and are safe. A mixed wrapper
@@ -746,6 +748,17 @@ def _validate_reaggregate_base_group_join_safety(
     Other separate groups must be rejected unless they were merged into the
     protected grain earlier.
     """
+    if len({group.filters for group in grain_groups}) > 1 and any(
+        group.aggregability == Aggregability.NONE
+        or (
+            group.aggregability == Aggregability.LIMITED and not group.is_pre_aggregated
+        )
+        for group in grain_groups
+    ):
+        raise DJInvalidInputException(
+            "Metrics that retain raw grain cannot be joined across independent "
+            "filter scopes without risking duplicated aggregates. Query these metrics separately.",
+        )
     if len(grain_groups) <= 1 or not any(
         gg.reaggregate_dimension_aliases for gg in grain_groups
     ):
@@ -935,18 +948,6 @@ def process_base_metrics(
             decomposed = decomposed_metrics.get(metric_name)
             short_name = get_short_name(metric_name)
 
-            if result_column := gg.metric_result_columns.get(metric_name):
-                # Each input already has one row per output dimension tuple.
-                metric_exprs[metric_name] = MetricExprInfo(
-                    expr_ast=ast.Function(
-                        ast.Name("MAX"),
-                        args=[make_column_ref(result_column, alias)],
-                    ),
-                    short_name=short_name,
-                    cte_alias=alias,
-                )
-                continue
-
             if not decomposed:  # pragma: no cover
                 # No decomposition info at all - skip this metric
                 continue
@@ -1025,7 +1026,7 @@ def resolve_metric_expressions(
                 f"Cannot resolve metric '{name}' at this SQL stage",
             )
         resolving.add(name)
-        query = ctx.get_parsed_query(ctx.nodes[name])
+        query = ctx.get_parsed_query(name)
         expr = cast(ast.Expression, deepcopy(query.select.projection[0]))
         if isinstance(expr, ast.Alias):
             expr = cast(ast.Expression, expr.child)
@@ -1637,7 +1638,7 @@ def build_window_agg_cte_from_base_metrics(
             return None  # pragma: no cover
         if not metric_node.current or not metric_node.current.query:
             return None  # pragma: no cover
-        original_query = parse(metric_node.current.query)
+        original_query = ctx.get_parsed_query(metric_name)
         expr_ast = deepcopy(original_query.select.projection[0])
         if isinstance(expr_ast, ast.Alias):
             expr_ast = expr_ast.child  # pragma: no cover
@@ -1759,7 +1760,7 @@ def build_window_cte_from_grain_group(
             continue  # pragma: no cover
 
         # Get the original window expression from the metric definition
-        original_query = ctx.get_parsed_query(metric_node)
+        original_query = ctx.get_parsed_query(window_metric_name)
         expr_ast = deepcopy(original_query.select.projection[0])
         if isinstance(expr_ast, ast.Alias):
             expr_ast = expr_ast.child  # pragma: no cover
@@ -1847,7 +1848,7 @@ def build_from_clause_with_grain_joins(
     if (
         len(cte_aliases) > 1
         and not dim_col_aliases
-        and not all(gg.metric_result_columns for gg in grain_groups)
+        and len({gg.parent_name for gg in grain_groups}) > 1
     ):
         parent_names = [gg.parent_name for gg in grain_groups]
         raise DJInvalidInputException(
@@ -1989,7 +1990,7 @@ def generate_metrics_sql(
         dimension_aliases=[alias for _, alias in dim_info],
         decomposed_metrics=decomposed_metrics,
     )
-    _validate_reaggregate_base_group_join_safety(base_grain_groups)
+    _validate_base_group_join_safety(base_grain_groups)
 
     # Build dimension info and projection
     # Filter out filter-only dimensions (they're needed for WHERE but not output)
@@ -2129,7 +2130,11 @@ def generate_metrics_sql(
                 # Single-fact: find the matching base grain group CTE
                 source_cte_alias = None
                 for i, gg in enumerate(base_grain_groups):
-                    if gg.parent_name == wgg.parent_name:  # pragma: no branch
+                    if (
+                        i in wgg.source_group_indices
+                        if wgg.source_group_indices
+                        else gg.parent_name == wgg.parent_name
+                    ):  # pragma: no branch
                         source_cte_alias = cte_aliases[i]
                         base_grain_group = gg
                         break

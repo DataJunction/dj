@@ -452,6 +452,11 @@ declared on C applies throughout C's calculation, without changing A or B when
 they are requested separately. Explicit query filters apply to every metric and
 override matching defaults.
 
+Different filter scopes require independent aggregation groups. Live queries
+that still retain raw grain, such as nondecomposable `MAX_BY` metrics or distinct
+metrics combined with windows, are rejected across those scopes because the
+join could duplicate aggregates. Query those metrics separately.
+
 ## Metric Metadata
 
 Beyond the SQL query, metrics support additional metadata to improve discoverability and usability.

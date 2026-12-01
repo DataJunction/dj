@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -37,6 +37,12 @@ from datajunction_server.sql.decompose import (
 from datajunction_server.sql.parsing import ast
 from datajunction_server.sql.parsing.backends.antlr4 import cached_parse, parse
 from datajunction_server.utils import SEPARATOR
+
+
+if TYPE_CHECKING:
+    from datajunction_server.construction.build_v3.filter_requirements import (
+        MetricFilterScope,
+    )
 
 
 async def decompose_and_group_metrics(
@@ -89,6 +95,73 @@ async def decompose_and_group_metrics(
         parent_groups.values(),
         key=lambda group: group.parent_node.name,
     ), all_decomposed
+
+
+def bind_metric_scopes(
+    ctx: BuildContext,
+    decomposed: dict[str, DecomposedMetricInfo],
+    scopes: dict[str, MetricFilterScope],
+) -> tuple[list[MetricGroup], dict[str, DecomposedMetricInfo]]:
+    """Bind metric dependencies by row scope and group compatible fact scans.
+
+    Public roots keep their names. A dependency evaluated under a different
+    default gets a private instance name; its components remain unchanged so
+    normal decomposition, pre-aggregation matching, and merging still apply.
+    """
+    from copy import deepcopy
+
+    from datajunction_server.construction.build_v3.cte import get_column_full_name
+
+    instances: dict[MetricFilterScope, str] = {
+        scope: name for name, scope in scopes.items()
+    }
+    original_parents = dict(ctx.parent_map)
+    original_queries = {
+        name: ctx.get_parsed_query(info.metric_node)
+        for name, info in decomposed.items()
+    }
+    bound: dict[str, DecomposedMetricInfo] = {}
+    groups: dict[tuple[str, tuple[str, ...]], MetricGroup] = {}
+
+    def bind(scope: MetricFilterScope) -> str:
+        if scope not in instances:
+            name = scope.metric
+            if name in instances.values():
+                index = len(instances)
+                name = f"{scope.metric}__scope_{index}"
+                while name in ctx.nodes or name in instances.values():
+                    index += 1
+                    name = f"{scope.metric}__scope_{index}"
+            instances[scope] = name
+        name = instances[scope]
+        if name in bound:
+            return name
+        bound[name] = decomposed[scope.metric]
+        dependencies = {child.metric: bind(child) for child in scope.children}
+        ctx.nodes[name] = ctx.nodes[scope.metric]
+        ctx.parent_map[name] = [
+            dependencies.get(parent, parent)
+            for parent in original_parents[scope.metric]
+        ]
+        query = deepcopy(original_queries[scope.metric])
+        for col in list(query.find_all(ast.Column)):
+            ref = get_column_full_name(col)
+            if ref in dependencies:
+                col.swap(ast.Column(name=ast.Name(dependencies[ref])))
+        ctx._parsed_query_cache[name] = query
+        if not scope.children:
+            parent = ctx.get_parent_node(ctx.nodes[scope.metric])
+            group = groups.setdefault(
+                (parent.name, scope.filters),
+                MetricGroup(parent, [], filters=scope.filters),
+            )
+            group.decomposed_metrics.append(decomposed[scope.metric])
+            group.metric_aliases[scope.metric] = name
+        return name
+
+    for scope in scopes.values():
+        bind(scope)
+    return list(groups.values()), bound
 
 
 async def decompose_metric(
