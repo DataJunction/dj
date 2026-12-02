@@ -4912,6 +4912,7 @@ async def test_sql_metrics_lean_node_load(
     assert response.json() == {
         "sql": EXPECTED_ROADS_METRIC_SQL,
         "dialect": "spark",
+        "druid_cluster": None,
         "columns": [
             {
                 "name": "default_DOT_num_repair_orders",

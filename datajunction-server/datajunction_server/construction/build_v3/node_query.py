@@ -113,6 +113,7 @@ def project_dimension_values_sql(
             columns=columns,
             dialect=generated.dialect,
             cube_name=generated.cube_name,
+            druid_cluster=generated.druid_cluster,
             scan_estimate=generated.scan_estimate,
             warnings=generated.warnings,
         ),

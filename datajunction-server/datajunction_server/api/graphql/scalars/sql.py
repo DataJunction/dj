@@ -75,6 +75,7 @@ class GeneratedSQL:
     sql: str
     columns: list[ColumnMetadata]
     dialect: Dialect  # type: ignore
+    druid_cluster: str | None
     upstream_tables: list[str]
     errors: list[DJError]
 
@@ -117,6 +118,7 @@ class GeneratedSQL:
                     for col in obj.columns  # type: ignore
                 ],
                 dialect=obj.dialect,
+                druid_cluster=obj.druid_cluster,
                 upstream_tables=obj.upstream_tables,
                 errors=obj.errors,
             )

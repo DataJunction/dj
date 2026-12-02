@@ -411,6 +411,7 @@ def bucket_dimension_rows(
         columns=columns,
         dialect=main.dialect,
         cube_name=main.cube_name,
+        druid_cluster=main.druid_cluster,
         scan_estimate=main.scan_estimate,
         warnings=main.warnings + ranked.warnings,
     )

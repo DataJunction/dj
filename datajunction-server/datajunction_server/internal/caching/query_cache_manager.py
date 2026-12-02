@@ -130,7 +130,8 @@ class QueryCacheManager(
     A generic manager for handling caching operations.
     """
 
-    _cache_key_prefix = "sql"
+    # Older cached responses lack cluster metadata and cannot safely route Druid SQL.
+    _cache_key_prefix = "sql:v2"
     default_timeout = settings.query_cache_timeout
 
     def __init__(self, cache: Cache, query_type: QueryBuildType):
@@ -723,6 +724,7 @@ class QueryCacheManager(
             sql=built_sql.sql,
             columns=built_sql.columns,
             dialect=built_sql.dialect,
+            druid_cluster=built_sql.druid_cluster,
             # Re-wrapping drops anything not named here. The stored warnings
             # replay on a hit; get_or_load swaps in fresh requirement warnings.
             warnings=built_sql.warnings,
@@ -753,4 +755,5 @@ class QueryCacheManager(
             sql=built_sql.sql,
             columns=built_sql.columns,
             dialect=built_sql.dialect,
+            druid_cluster=built_sql.druid_cluster,
         )

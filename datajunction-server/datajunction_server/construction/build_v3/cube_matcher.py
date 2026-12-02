@@ -929,6 +929,8 @@ def build_sql_from_cube_impl(
     # Set cube_name so /data/ endpoint knows to use Druid engine
     # cube is a NodeRevision, use its name directly
     result.cube_name = cube.name
+    if result.dialect == Dialect.DRUID:
+        result.druid_cluster = cube.druid_cluster
 
     return result
 

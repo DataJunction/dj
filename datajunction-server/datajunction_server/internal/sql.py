@@ -178,6 +178,7 @@ async def build_node_sql(
         columns=[_v3_to_model_column(col) for col in v3_result.columns],
         dialect=engine.dialect if engine else None,
         warnings=v3_result.warnings,
+        druid_cluster=v3_result.druid_cluster,
     )
 
 
@@ -419,6 +420,7 @@ def build_row_count_sql(
         ],
         dialect=generated.dialect,
         cube_name=generated.cube_name,
+        druid_cluster=generated.druid_cluster,
         scan_estimate=generated.scan_estimate,
         warnings=generated.warnings,
     )
@@ -556,6 +558,7 @@ async def build_sql_for_multiple_metrics(
                 sql=str(query_ast),
                 columns=query_metric_columns + query_dimension_columns,
                 dialect=materialized_cube_catalog.engines[0].dialect,
+                druid_cluster=cube.druid_cluster,
             ),
             engine,
             cube.catalog,

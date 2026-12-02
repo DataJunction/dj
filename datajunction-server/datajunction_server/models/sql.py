@@ -2,9 +2,12 @@
 Models for generated SQL
 """
 
-from pydantic import field_validator
+from typing import Self
+
+from pydantic import Field, field_validator, model_validator
 from pydantic.main import BaseModel
 
+from datajunction_server.constants import DEFAULT_DRUID_CLUSTER
 from datajunction_server.errors import DJQueryBuildError, DJWarning
 from datajunction_server.models.cube_materialization import MetricComponent
 from datajunction_server.models.engine import Dialect
@@ -55,7 +58,25 @@ class ScanEstimate(BaseModel):
     has_materialization: bool = False  # Whether materialized tables are being used
 
 
-class TranspiledSQL(BaseModel):
+class SQLExecutionInfo(BaseModel):
+    """Execution metadata shared by SQL responses."""
+
+    dialect: Dialect | str | None = None
+    druid_cluster: str | None = Field(
+        default=None,
+        description="Druid cluster to execute this SQL on; null for other dialects.",
+    )
+
+    @model_validator(mode="after")
+    def resolve_druid_cluster(self) -> Self:
+        if self.dialect == Dialect.DRUID:
+            self.druid_cluster = self.druid_cluster or DEFAULT_DRUID_CLUSTER
+        else:
+            self.druid_cluster = None
+        return self
+
+
+class TranspiledSQL(SQLExecutionInfo):
     """
     Generated SQL for a given node, the output of a QueryBuilder(...).build() call.
     """
@@ -133,7 +154,7 @@ class GrainGroupResponse(BaseModel):
     scan_estimate: ScanEstimate | None = None  # Per-query scan estimate
 
 
-class MeasuresSQLResponse(BaseModel):
+class MeasuresSQLResponse(SQLExecutionInfo):
     """Response model for V3 measures SQL with multiple grain groups."""
 
     grain_groups: list[GrainGroupResponse]
@@ -143,7 +164,7 @@ class MeasuresSQLResponse(BaseModel):
     warnings: list[DJWarning] = []
 
 
-class CombinedMeasuresSQLResponse(BaseModel):
+class CombinedMeasuresSQLResponse(SQLExecutionInfo):
     """
     Response model for combined measures SQL.
 

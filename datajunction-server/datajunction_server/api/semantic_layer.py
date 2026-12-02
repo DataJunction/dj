@@ -82,6 +82,7 @@ from datajunction_server.construction.build_v3.utils import (
     as_subquery,
     make_column_ref,
 )
+from datajunction_server.models.sql import SQLExecutionInfo
 from datajunction_server.models.dialect import Dialect
 from datajunction_server.models.access import ResourceAction, ResourceType
 from datajunction_server.models.node_type import NodeType
@@ -1090,7 +1091,7 @@ class ColumnInfo(BaseModel):
     type: str
 
 
-class GeneratedSQLResponse(BaseModel):
+class GeneratedSQLResponse(SQLExecutionInfo):
     """Physical SQL + metadata returned by ``/views/{view}/sql``."""
 
     sql: str
@@ -1697,6 +1698,7 @@ def _limit_to_ranked_groups(
         columns=main.columns,
         dialect=main.dialect,
         cube_name=main.cube_name,
+        druid_cluster=main.druid_cluster,
         scan_estimate=main.scan_estimate,
         warnings=main.warnings + ranked.warnings,
     )
@@ -1878,6 +1880,7 @@ async def _generate_sql(
                 for col in columns
             ],
             cube_name=generated_sql.cube_name,
+            druid_cluster=generated_sql.druid_cluster,
         ),
         physical_catalogs,
         execution,

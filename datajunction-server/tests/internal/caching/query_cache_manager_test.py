@@ -50,7 +50,7 @@ async def test_cache_key_prefix_uses_query_type():
     """
     cache = CachelibCache()
     manager = QueryCacheManager(cache, QueryBuildType.MEASURES)
-    assert manager.cache_key_prefix == "sql:measures"
+    assert manager.cache_key_prefix == "sql:v2:measures"
 
 
 def test_measures_metric_tags_query_version_is_v2():
@@ -100,7 +100,7 @@ async def test_build_cache_key_calls_versioning():
         key = await manager.build_cache_key(request, params)
 
         version_query_request_mock.assert_called_once()
-        assert key.startswith("sql:measures:")
+        assert key.startswith("sql:v2:measures:")
 
 
 @pytest.mark.asyncio
@@ -236,8 +236,8 @@ async def test_build_cache_key(
         request = DummyRequest()
         key1 = await manager.build_cache_key(request, params1)
         key2 = await manager.build_cache_key(request, params2)
-        assert key1.startswith("sql:measures:")
-        assert key2.startswith("sql:measures:")
+        assert key1.startswith("sql:v2:measures:")
+        assert key2.startswith("sql:v2:measures:")
         assert key1 == key2
 
 
@@ -273,7 +273,7 @@ async def test_measures_get_or_load(
 
         # Validate building the cache key
         key = await manager.build_cache_key(DummyRequest(), params)
-        assert key.startswith("sql:measures:")
+        assert key.startswith("sql:v2:measures:")
 
         background = BackgroundTasks()
 
