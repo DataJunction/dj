@@ -47,6 +47,7 @@ from sqlalchemy.orm import (
 from sqlalchemy.sql.base import ExecutableOption
 from sqlalchemy.sql.operators import is_, or_
 
+from datajunction_server.constants import DEFAULT_DRUID_CLUSTER
 from datajunction_server.database.attributetype import ColumnAttribute
 from datajunction_server.database.availabilitystate import AvailabilityState
 from datajunction_server.database.base import Base
@@ -2029,6 +2030,20 @@ class NodeRevision(
         back_populates="node_revision",
         cascade="all, delete-orphan",
     )
+
+    @property
+    def druid_cluster(self) -> str:
+        """Cluster configured on an active materialization of this revision."""
+        for materialization in sorted(
+            self.materializations or [],
+            key=lambda mat: mat.name,
+        ):
+            if materialization.deactivated_at is not None:
+                continue
+            platform = (materialization.config or {}).get("platform") or {}
+            if platform.get("druid_cluster"):
+                return platform["druid_cluster"]
+        return DEFAULT_DRUID_CLUSTER
 
     lineage: Mapped[list[dict] | None] = mapped_column(
         JSON,

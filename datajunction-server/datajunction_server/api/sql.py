@@ -634,6 +634,7 @@ async def get_dimensions_sql_v3(
         ],
         dialect=result.dialect,
         cube_name=result.cube_name,
+        druid_cluster=result.druid_cluster,
         scan_estimate=result.scan_estimate,
         warnings=result.warnings,
     )
@@ -749,6 +750,7 @@ async def get_metrics_sql_v3(
         ],
         dialect=result.dialect,
         cube_name=result.cube_name,
+        druid_cluster=result.druid_cluster,
         scan_estimate=result.scan_estimate,
         warnings=result.warnings,
     )

@@ -26,7 +26,7 @@ from datajunction_server.models.reaggregate import (
     ReaggregateSpec,
     parse_reaggregate_spec,
 )
-from datajunction_server.models.sql import ScanEstimate, TranspiledSQL
+from datajunction_server.models.sql import SQLExecutionInfo, ScanEstimate, TranspiledSQL
 from datajunction_server.models.unit import unit_to_dict
 from datajunction_server.naming import SEPARATOR
 from datajunction_server.sql.decompose import (
@@ -220,7 +220,7 @@ class TranslatedSQL(TranspiledSQL):
         )
 
 
-class V3TranslatedSQL(BaseModel):
+class V3TranslatedSQL(SQLExecutionInfo):
     """
     SQL response model for V3 SQL generation endpoints.
 

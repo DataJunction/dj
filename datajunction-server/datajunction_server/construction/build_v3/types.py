@@ -441,6 +441,7 @@ class GeneratedSQL:
     # If a cube was used to generate this SQL, contains the cube name
     # This is used by the /data/ endpoint to select the correct engine (e.g., Druid)
     cube_name: str | None = None
+    druid_cluster: str | None = None
 
     # Scan estimate aggregated from all grain groups
     scan_estimate: ScanEstimate | None = None

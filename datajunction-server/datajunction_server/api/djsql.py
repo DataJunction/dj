@@ -17,6 +17,7 @@ from datajunction_server.construction.build_v3.prepare import prepare_metrics_qu
 from datajunction_server.errors import DJInvalidInputException, DJWarning
 from datajunction_server.internal.access.authentication.http import SecureAPIRouter
 from datajunction_server.models.dialect import Dialect
+from datajunction_server.models.sql import SQLExecutionInfo
 from datajunction_server.models.query import QueryCreate, QueryWithResults
 from datajunction_server.service_clients import QueryServiceClient
 from datajunction_server.sql.parsing import ast
@@ -41,7 +42,7 @@ class DJSQLColumn(BaseModel):
     semantic_type: str | None = None  # "dimension", "metric", etc.
 
 
-class TranslatedDJSQL(BaseModel):
+class TranslatedDJSQL(SQLExecutionInfo):
     """Response model for translated DJ SQL."""
 
     sql: str
@@ -242,6 +243,7 @@ async def get_sql_for_djsql(
             for col in result.columns
         ],
         dialect=result.dialect.value,
+        druid_cluster=result.druid_cluster,
         warnings=result.warnings,
     )
 
