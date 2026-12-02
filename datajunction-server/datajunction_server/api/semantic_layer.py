@@ -42,6 +42,7 @@ from datajunction_server.database.column import Column
 from datajunction_server.database.node import Node, NodeRevision
 from datajunction_server.database.namespace import NodeNamespace
 from datajunction_server.database.user import User
+from datajunction_server.construction.build_v3.prepare import prepare_metrics_query
 from datajunction_server.construction.build_v3.cube_matcher import (
     ResolvedExecutionContext,
     resolve_dialect_and_engine_for_metrics,
@@ -1774,14 +1775,28 @@ async def _generate_sql(
 
     request_filters = [_filter_to_sql(f) for f in payload.filters]
     group_limit = payload.group_limit
-    execution = await resolve_dialect_and_engine_for_metrics(
-        session=session,
-        metrics=payload.metrics or cube_rev.cube_node_metrics,
-        dimensions=payload.dimensions,
-        filters=request_filters,
-        matched_cube=cube_rev,
-        use_materialized=group_limit is None,
-    )
+    prepared = None
+    if payload.metrics:
+        prepared = await prepare_metrics_query(
+            session,
+            payload.metrics,
+            payload.dimensions,
+            list(cube_rev.cube_filters or []) + request_filters,
+            matched_cube=cube_rev,
+            use_materialized=group_limit is None,
+            resolve_execution=True,
+        )
+        assert prepared.execution is not None
+        execution = prepared.execution
+    else:
+        execution = await resolve_dialect_and_engine_for_metrics(
+            session=session,
+            metrics=payload.metrics or cube_rev.cube_node_metrics,
+            dimensions=payload.dimensions,
+            filters=request_filters,
+            matched_cube=cube_rev,
+            use_materialized=group_limit is None,
+        )
     ranked_sql: V3GeneratedSQL | None = None
     if group_limit and group_limit.group_others and payload.metrics:
         ranked_sql = await _build_ranked_groups_sql(
@@ -1798,6 +1813,7 @@ async def _generate_sql(
             metrics=payload.metrics,
             dimensions=payload.dimensions,
             filters=request_filters,
+            prepared=prepared,
             matched_cube=cube_rev,
             # A group limit adds a subquery join with null-safe tuple matching.
             # Build both sides from live sources so an available Druid cube

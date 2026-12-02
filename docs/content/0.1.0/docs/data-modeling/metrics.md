@@ -445,6 +445,18 @@ A required filter has to be passed in with the query. If it is missing, DJ fails
 
 A derived metric inherits the filters of the metrics it is built from, and its effective filters (`effectiveRequiredFilters` and `effectiveRecommendedFilters` in GraphQL) list those along with its own. The applied defaults and any missing recommended filters appear in the `warnings` of the generated SQL response.
 
+Defaults apply only to the metric that declares them. For `C = A + B`, a default
+of `country.name = 'US'` on A filters A's input rows while B keeps its own filter
+scope. A and B may declare different defaults for the same attribute. A default
+declared on C applies throughout C's calculation, without changing A or B when
+they are requested separately. Explicit query filters apply to every metric and
+override matching defaults.
+
+Different filter scopes require independent aggregation groups. Live queries
+that still retain raw grain, such as nondecomposable `MAX_BY` metrics or distinct
+metrics combined with windows, are rejected across those scopes because the
+join could duplicate aggregates. Query those metrics separately.
+
 ## Metric Metadata
 
 Beyond the SQL query, metrics support additional metadata to improve discoverability and usability.

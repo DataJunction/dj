@@ -21,6 +21,7 @@ from datajunction_server.construction.build_v3.cube_matcher import (
     find_matching_cube,
 )
 from datajunction_server.construction.build_v3.decomposition import (
+    bind_metric_scopes,
     decompose_and_group_metrics,
     missing_fixed_grain_dimensions,
     missing_reaggregate_dimensions,
@@ -28,6 +29,7 @@ from datajunction_server.construction.build_v3.decomposition import (
 from datajunction_server.construction.build_v3.dimensions import parse_dimension_ref
 from datajunction_server.construction.build_v3.filter_requirements import (
     CheckedFilters,
+    MetricFilterScope,
     check_filter_requirements,
 )
 from datajunction_server.construction.build_v3.filters import (
@@ -260,6 +262,7 @@ async def setup_build_context(
     matched_cube: NodeRevision | None = None,
     materialization_target: MaterializationTarget | None = None,
     combiner_dialect: Dialect | None = None,
+    metric_scopes: dict[str, MetricFilterScope] | None = None,
 ) -> BuildContext:
     """
     Create and initialize a BuildContext with all setup done.
@@ -312,6 +315,18 @@ async def setup_build_context(
     # needs no DB data, so we do it before load_nodes to include those dimension
     # nodes in the first (and ideally only) load.
     add_dimensions_from_filters(ctx)
+
+    # Load join paths for every row scope, without making its defaults global.
+    def add_scope_dimensions(scope: MetricFilterScope) -> None:
+        original_filters = ctx.filters
+        ctx.filters = list(scope.filters)
+        add_dimensions_from_filters(ctx)
+        ctx.filters = original_filters
+        for child in scope.children:
+            add_scope_dimensions(child)
+
+    for scope in (metric_scopes or {}).values():
+        add_scope_dimensions(scope)
 
     # Snapshot dimension node names before load_nodes so we can detect any roots
     # that load_nodes adds internally via metrics' required dimensions.
@@ -373,6 +388,12 @@ async def setup_build_context(
     # Classify filters into dimension filters (WHERE) and metric filters (HAVING)
     # This MUST happen AFTER all nodes are loaded so we can correctly identify
     # whether a filter references a dimension or a metric
+    if metric_scopes:
+        ctx.metric_groups, ctx.decomposed_metrics = bind_metric_scopes(
+            ctx,
+            ctx.decomposed_metrics,
+            metric_scopes,
+        )
     ctx.dimension_filters, ctx.metric_filters = classify_filters(ctx.filters, ctx)
 
     return ctx
@@ -575,6 +596,7 @@ async def build_metrics_sql(
         query_parameters=query_parameters,
         lookback_window=lookback_window,
         group_others=group_others,
+        metric_scopes=checked.metric_scopes,
     )
     result.warnings = [*checked.warnings, *(result.warnings or [])]
     return result
@@ -593,6 +615,7 @@ async def _build_metrics_sql(
     query_parameters: dict[str, Any] | None = None,
     lookback_window: str | None = None,
     group_others: GroupOthers | None = None,
+    metric_scopes: dict[str, MetricFilterScope] | None = None,
 ) -> GeneratedSQL:
     """
     Build metrics SQL for a set of metrics and dimensions.
@@ -618,7 +641,7 @@ async def _build_metrics_sql(
     # fall back to Trino. Callers (resolve_dialect_and_engine_for_metrics) are
     # expected to pass an already-resolved dialect, so this path is a safety net.
     if dialect is None:
-        if use_materialized:
+        if use_materialized and not metric_scopes:
             probe_cube = (
                 matched_cube
                 if matched_cube is not None
@@ -658,6 +681,7 @@ async def _build_metrics_sql(
         dialect=dialect,
         use_materialized=use_materialized,
         lookback_window=lookback_window,
+        metric_scopes=metric_scopes,
     )
 
     if group_others is not None:
@@ -684,7 +708,7 @@ async def _build_metrics_sql(
 
     # Use materialized cube when dialect is DRUID (explicit or auto-detected above).
     # Use pre-resolved cube if available (avoids duplicate find_matching_cube call).
-    if use_materialized and dialect == Dialect.DRUID:
+    if use_materialized and dialect == Dialect.DRUID and not metric_scopes:
         cube = (
             matched_cube
             if matched_cube is not None

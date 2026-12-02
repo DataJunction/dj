@@ -21,6 +21,7 @@ from datajunction_server.construction.build_v3 import (
 from datajunction_server.construction.build_v3 import builder as builder_module
 from datajunction_server.construction.build_v3 import metrics as metrics_module
 from datajunction_server.construction.build_v3.builder import setup_build_context
+from datajunction_server.construction.build_v3.cte_identity import CTENameRegistry
 from datajunction_server.construction.build_v3.measures import (
     _build_group_by,
     build_grain_group_sql,
@@ -32,7 +33,7 @@ from datajunction_server.construction.build_v3.metrics import (
     _references_component,
     _replace_reaggregate_merge_expression,
     _metric_parent_refs,
-    build_window_agg_cte_from_base_metrics,
+    build_window_aggregation,
     generate_metrics_sql,
 )
 from datajunction_server.construction.build_v3.types import (
@@ -252,142 +253,93 @@ def test_metric_parent_refs_adds_metric_refs_discovered_from_query():
         "extra_metric": extra,
         "derived": derived,
     }
-    ctx.parent_map = {"derived": ["balance"]}
+    ctx.parent_map = {"derived": ["raw_source", "missing", "balance"]}
+    ctx.nodes["raw_source"] = _source_node()
 
     assert _metric_parent_refs(ctx, "derived") == ["balance", "extra_metric"]
 
 
-def test_window_agg_from_base_metrics_collapses_semi_additive_derived_parent(
-    monkeypatch,
-):
-    """Cross-fact window reaggregation replaces derived metric parents recursively."""
-    monkeypatch.setattr(metrics_module, "get_column_full_name", lambda _col: "")
-    balance = _metric_node("balance")
-    extra = _metric_node("extra_metric")
-    derived = _metric_node(
-        "derived",
-        "SELECT balance + extra_metric + raw_col FROM test.parent",
+def test_window_aggregation_collapses_semi_additive_components_before_formula():
+    balance = _decomposed_metric(
+        "balance",
+        _semi_additive_component(),
+        query="SELECT SUM(balance_sum)",
     )
-    window = _metric_node("window_metric")
+    balance.components[0].merge = "SUM"
+    balance.combiner = "SUM(balance_sum)"
+    derived = _metric_node("derived", "SELECT balance * 2")
+    window = _metric_node("window_metric", "SELECT LAG(derived) OVER (ORDER BY week)")
     ctx = BuildContext(
         session=SimpleNamespace(),
         metrics=["window_metric"],
         dimensions=["category"],
     )
     ctx.nodes = {
-        "balance": balance,
-        "extra_metric": extra,
+        "balance": balance.metric_node,
         "derived": derived,
         "window_metric": window,
     }
-    ctx.parent_map = {
-        "window_metric": ["derived"],
-        "derived": ["balance"],
-    }
-    window_group = GrainGroupSQL(
-        query=parse("SELECT category FROM base_metrics"),
-        columns=[
-            ColumnMetadata(
-                name="category",
-                semantic_name="category",
-                type="string",
-                semantic_type="dimension",
-            ),
-        ],
+    ctx.parent_map = {"window_metric": ["derived"], "derived": ["balance"]}
+    category = ColumnMetadata("category", "category", "string", "dimension")
+    source = GrainGroupSQL(
+        query=parse("SELECT category, balance_sum, date_id FROM fact"),
+        columns=[category],
+        grain=["category", "date_id"],
+        aggregability=Aggregability.FULL,
+        metrics=["balance"],
+        parent_name="fact",
+        reaggregate_dimension_aliases={"balance_sum": "date_id"},
+    )
+    target = GrainGroupSQL(
+        query=parse("SELECT category FROM fact"),
+        columns=[category],
         grain=["category"],
         aggregability=Aggregability.FULL,
-        metrics=[],
-        parent_name="cross_fact",
-        is_window_grain_group=True,
+        metrics=["window_metric"],
+        parent_name="fact",
         window_metrics_served=["window_metric"],
     )
-    decomposed_metrics = {
-        "balance": _decomposed_metric(
-            "balance",
-            _semi_additive_component(dimension="v3.date.date_id[order]"),
-        ),
-    }
-    query = build_window_agg_cte_from_base_metrics(
-        window_group,
-        "base_metrics",
+    ctes, query = build_window_aggregation(
+        target,
+        [(source, "daily")],
         ctx,
-        {"v3.date.date_id[order]": "date_id_order"},
-        set(),
-        decomposed_metrics,
+        {"balance": balance},
+        CTENameRegistry([], dialect=Dialect.SPARK),
+        "weekly",
     )
-
-    rendered = str(query)
-    assert "MAX_BY(base_metrics.balance, base_metrics.date_id_order)" in rendered
-    assert "extra_metric" in rendered
-    assert "raw_col" in rendered
-
-    with pytest.raises(
-        DJInvalidInputException,
-        match="protected dimension 'v3.date.date_id\\[order\\]' is not projected",
-    ):
-        build_window_agg_cte_from_base_metrics(
-            window_group,
-            "base_metrics",
-            ctx,
-            {},
-            set(),
-            decomposed_metrics,
-        )
-
-    collapsed_query = build_window_agg_cte_from_base_metrics(
-        window_group,
-        "base_metrics",
-        ctx,
-        {},
-        {"balance"},
-        decomposed_metrics,
-    )
-    assert "SUM(base_metrics.balance)" in str(collapsed_query)
+    assert ctes == []
+    assert "MAX_BY(daily.balance_sum, daily.date_id) * 2" in str(query)
 
 
 @pytest.mark.parametrize("component_count", [1, 2])
-def test_window_agg_from_base_metrics_rejects_limited_leaf_metric(
-    component_count: int,
-):
-    """Distinct metrics cannot be summed after their grain key is discarded."""
+def test_window_aggregation_preserves_cross_scan_distinct_restriction(component_count):
     visitor_count = _decomposed_metric(
         "visitor_count",
         MetricComponent(
-            name="visitor_count",
+            name="visitors",
             expression="customer_id",
             aggregation="COUNT",
-            rule=AggregationRule(
-                type=Aggregability.LIMITED,
-                level=["customer_id"],
-            ),
+            rule=AggregationRule(type=Aggregability.LIMITED, level=["customer_id"]),
         ),
     )
     if component_count == 2:
         visitor_count.components.append(
             MetricComponent(
-                name="order_total",
-                expression="order_amount",
+                name="total",
+                expression="amount",
                 aggregation="SUM",
                 rule=AggregationRule(type=Aggregability.FULL),
             ),
         )
     visitor_count.aggregability = Aggregability.LIMITED
-    window_group = GrainGroupSQL(
-        query=parse("SELECT category FROM base_metrics"),
-        columns=[
-            ColumnMetadata(
-                name="category",
-                semantic_name="category",
-                type="string",
-                semantic_type="dimension",
-            ),
-        ],
-        grain=["category"],
-        aggregability=Aggregability.FULL,
-        metrics=[],
-        parent_name="cross_fact",
-        is_window_grain_group=True,
-        window_metrics_served=["window_metric"],
+    total = _decomposed_metric(
+        "total",
+        MetricComponent(
+            name="total",
+            expression="amount",
+            aggregation="SUM",
+            rule=AggregationRule(type=Aggregability.FULL),
+        ),
     )
     ctx = BuildContext(
         session=SimpleNamespace(),
@@ -396,21 +348,45 @@ def test_window_agg_from_base_metrics_rejects_limited_leaf_metric(
     )
     ctx.nodes = {
         "visitor_count": visitor_count.metric_node,
-        "window_metric": _metric_node("window_metric"),
+        "total": total.metric_node,
+        "window_metric": _metric_node(
+            "window_metric",
+            "SELECT LAG(visitor_count + total) OVER (ORDER BY week)",
+        ),
     }
-    ctx.parent_map = {"window_metric": ["visitor_count"]}
-
+    ctx.parent_map = {"window_metric": ["visitor_count", "total"]}
+    category = ColumnMetadata("category", "category", "string", "dimension")
+    groups = [
+        GrainGroupSQL(
+            query=parse("SELECT category FROM fact"),
+            columns=[category],
+            grain=["category"],
+            aggregability=Aggregability.FULL,
+            metrics=[name],
+            parent_name=name,
+        )
+        for name in ("visitor_count", "total")
+    ]
+    target = GrainGroupSQL(
+        query=parse("SELECT category FROM fact"),
+        columns=[category],
+        grain=["category"],
+        aggregability=Aggregability.FULL,
+        metrics=[],
+        parent_name="fact",
+        window_metrics_served=["window_metric"],
+    )
     with pytest.raises(
         DJInvalidInputException,
-        match="no longer retains the distinct grain key",
+        match="Unsupported distinct metric reaggregation",
     ):
-        build_window_agg_cte_from_base_metrics(
-            window_group,
-            "base_metrics",
+        build_window_aggregation(
+            target,
+            [(groups[0], "a"), (groups[1], "b")],
             ctx,
-            {},
-            set(),
-            {"visitor_count": visitor_count},
+            {"visitor_count": visitor_count, "total": total},
+            CTENameRegistry([], dialect=Dialect.SPARK),
+            "weekly",
         )
 
 
@@ -1133,3 +1109,240 @@ async def test_setup_build_context_skips_duplicate_internal_reaggregate_dimensio
 
     assert ctx.dimensions == ["v3.date.date_id"]
     assert load_calls == [["v3.date.date_id"], ["v3.date.date_id"]]
+
+
+@pytest.mark.parametrize("grouped", [True, False])
+def test_window_aggregation_joins_three_scopes_with_missing_and_null_keys(grouped):
+    """Each scan owns its components; later joins use all preceding cohort keys."""
+    import duckdb
+    import sqlglot
+
+    ctx = BuildContext(
+        session=SimpleNamespace(),
+        metrics=["window_metric"],
+        dimensions=["category"],
+    )
+    columns = (
+        [ColumnMetadata("category", "category", "string", "dimension")]
+        if grouped
+        else []
+    )
+    decomposed = {}
+    sources = []
+    for name in ("a", "b", "c"):
+        component = MetricComponent(
+            name="shared_sum",
+            expression="amount",
+            aggregation="SUM",
+            merge="SUM",
+            rule=AggregationRule(type=Aggregability.FULL),
+        )
+        info = _decomposed_metric(name, component)
+        info.combiner = "SUM(shared_sum)"
+        info.derived_ast = parse("SELECT SUM(shared_sum)")
+        decomposed[name] = info
+        ctx.nodes[name] = info.metric_node
+        sources.append(
+            (
+                GrainGroupSQL(
+                    query=parse("SELECT category, shared_sum FROM fact"),
+                    columns=columns,
+                    grain=["category"],
+                    aggregability=Aggregability.FULL,
+                    metrics=[name],
+                    parent_name="fact",
+                ),
+                name,
+            ),
+        )
+    # COALESCE exposes cohorts present in just one input, including a NULL key.
+    ctx.nodes["formula"] = _metric_node(
+        "formula",
+        "SELECT left_formula + right_formula",
+    )
+    ctx.nodes["left_formula"] = _metric_node(
+        "left_formula",
+        "SELECT COALESCE(a, 0) + COALESCE(b, 0)",
+    )
+    ctx.nodes["right_formula"] = _metric_node(
+        "right_formula",
+        "SELECT COALESCE(a, 0) + COALESCE(c, 0)",
+    )
+    ctx.nodes["window_metric"] = _metric_node(
+        "window_metric",
+        "SELECT LAG(formula) OVER (ORDER BY category)",
+    )
+    ctx.parent_map = {
+        "window_metric": ["formula"],
+        "formula": ["left_formula", "right_formula"],
+        "left_formula": ["a", "b"],
+        "right_formula": ["a", "c"],
+    }
+    sources.append(
+        (
+            GrainGroupSQL(
+                query=parse("SELECT unrelated FROM fact"),
+                columns=[],
+                grain=[],
+                aggregability=Aggregability.FULL,
+                metrics=["unrelated"],
+                parent_name="other",
+            ),
+            "unused",
+        ),
+    )
+    target = GrainGroupSQL(
+        query=parse("SELECT category FROM fact"),
+        columns=columns,
+        grain=["category"],
+        aggregability=Aggregability.FULL,
+        metrics=[],
+        parent_name="fact",
+        window_metrics_served=["window_metric"],
+    )
+    ctes, query = build_window_aggregation(
+        target,
+        sources,
+        ctx,
+        decomposed,
+        CTENameRegistry([], dialect=Dialect.SPARK),
+        "coarse",
+    )
+    query.ctes = ctes
+    sql = sqlglot.transpile(str(query), read="spark", write="duckdb")[0]
+    with duckdb.connect() as conn:
+        conn.execute("CREATE TABLE a(category VARCHAR, shared_sum DOUBLE)")
+        conn.execute("INSERT INTO a VALUES ('first', 1), (NULL, 2)")
+        conn.execute("CREATE TABLE b(category VARCHAR, shared_sum DOUBLE)")
+        conn.execute("INSERT INTO b VALUES ('later', 3), (NULL, 4)")
+        conn.execute("CREATE TABLE c(category VARCHAR, shared_sum DOUBLE)")
+        conn.execute("INSERT INTO c VALUES ('later', 5), (NULL, 6)")
+        result = conn.execute(sql).fetchall()
+    if grouped:
+        assert dict(result) == {"first": 2, "later": 8, None: 14}
+    else:
+        assert result == [(24,)]
+
+
+@pytest.fixture
+def window_inputs():
+    """A valid single-scan plan that invalid-plan tests can vary independently."""
+    component = MetricComponent(
+        name="amount_sum",
+        expression="amount",
+        aggregation="SUM",
+        merge="SUM",
+        rule=AggregationRule(type=Aggregability.FULL),
+    )
+    total = _decomposed_metric("total", component, query="SELECT SUM(amount_sum)")
+    total.combiner = "SUM(amount_sum)"
+    window = _metric_node("window_metric", "SELECT LAG(total) OVER (ORDER BY category)")
+    ctx = BuildContext(
+        session=SimpleNamespace(),
+        metrics=["window_metric"],
+        dimensions=["category"],
+        nodes={"total": total.metric_node, "window_metric": window},
+        parent_map={"window_metric": ["total"]},
+    )
+    columns = [ColumnMetadata("category", "category", "string", "dimension")]
+    source = GrainGroupSQL(
+        query=parse("SELECT category, amount_sum FROM fact"),
+        columns=columns,
+        grain=["category"],
+        aggregability=Aggregability.FULL,
+        metrics=["total"],
+        parent_name="fact",
+        components=[component],
+    )
+    target = GrainGroupSQL(
+        query=parse("SELECT category FROM fact"),
+        columns=columns,
+        grain=["category"],
+        aggregability=Aggregability.FULL,
+        metrics=[],
+        parent_name="fact",
+        is_window_grain_group=True,
+        window_metrics_served=["window_metric"],
+    )
+    return ctx, source, target, {"total": total}
+
+
+def test_window_aggregation_rejects_metric_in_multiple_inputs(window_inputs):
+    """An ambiguous binding must fail instead of choosing one scan's value."""
+    ctx, source, target, decomposed = window_inputs
+    with pytest.raises(
+        DJInvalidInputException,
+        match="Metric 'total' spans multiple window input groups",
+    ):
+        build_window_aggregation(
+            target,
+            [(source, "a"), (source, "b")],
+            ctx,
+            decomposed,
+            CTENameRegistry([], dialect=Dialect.SPARK),
+            "coarse",
+        )
+
+
+@pytest.mark.parametrize("unrelated_input", [True, False])
+def test_window_aggregation_rejects_missing_component_inputs(
+    window_inputs,
+    unrelated_input,
+):
+    """An empty plan and a plan containing only unrelated scans both fail."""
+    ctx, source, target, decomposed = window_inputs
+    source.metrics = ["unrelated"]
+    sources = [(source, "a")] if unrelated_input else []
+    with pytest.raises(DJInvalidInputException, match="No component inputs available"):
+        build_window_aggregation(
+            target,
+            sources,
+            ctx,
+            decomposed,
+            CTENameRegistry([], dialect=Dialect.SPARK),
+            "coarse",
+        )
+
+
+def test_window_aggregation_preserves_native_grain_restriction(window_inputs):
+    """Raw metrics cannot use the merge step for independent scan groups."""
+    ctx, source, target, decomposed = window_inputs
+    decomposed["total"].aggregability = Aggregability.NONE
+    with pytest.raises(
+        DJInvalidInputException,
+        match="Unsupported native-grain metric reaggregation",
+    ):
+        build_window_aggregation(
+            target,
+            [(source, "a"), (source, "b")],
+            ctx,
+            decomposed,
+            CTENameRegistry([], dialect=Dialect.SPARK),
+            "coarse",
+        )
+
+
+@pytest.mark.parametrize("indices", [(), (7,)])
+def test_generate_metrics_sql_rejects_unbound_window_scans(window_inputs, indices):
+    """Missing and invalid source indices cannot fall back to another scan."""
+    ctx, source, target, decomposed = window_inputs
+    target.source_group_indices = indices
+    window = ctx.nodes["window_metric"]
+    decomposed["window_metric"] = DecomposedMetricInfo(
+        metric_node=window,
+        components=[],
+        aggregability=Aggregability.FULL,
+        combiner=window.current.query,
+        derived_ast=parse(window.current.query),
+    )
+    measures = GeneratedMeasuresSQL(
+        grain_groups=[source, target],
+        dialect=Dialect.SPARK,
+        requested_dimensions=["category"],
+        ctx=ctx,
+    )
+    with pytest.raises(
+        DJInvalidInputException,
+        match="Window grain group has no source scans",
+    ):
+        generate_metrics_sql(ctx, measures, decomposed)

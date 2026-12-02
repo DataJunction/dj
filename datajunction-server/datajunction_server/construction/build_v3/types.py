@@ -187,22 +187,72 @@ class BuildContext:
         # Use short alias like t1, t2, etc.
         return f"t{self._table_alias_counter}"
 
-    def get_parsed_query(self, node: Node) -> ast.Query:
+    def get_parsed_query(self, node: Node | str) -> ast.Query:
         """
-        Get the parsed query AST for a node, using cache if available.
+        Get the parsed query AST for a node or a bound metric instance name.
+
+        Instance names can identify differently filtered uses of the same node.
 
         Important: Returns a reference to the cached AST. If you need to modify
         it, make a copy first to avoid corrupting the cache.
         """
-        if node.name in self._parsed_query_cache:
-            return self._parsed_query_cache[node.name]
+        name = node if isinstance(node, str) else node.name
+        if name in self._parsed_query_cache:
+            return self._parsed_query_cache[name]
+        if isinstance(node, str):
+            node = self.nodes[node]
 
         if not node.current or not node.current.query:  # pragma: no cover
             raise DJInvalidInputException(f"Node {node.name} has no query")
 
         query_ast = parse(node.current.query)
-        self._parsed_query_cache[node.name] = query_ast
+        self._parsed_query_cache[name] = query_ast
         return query_ast
+
+    def for_filters(self, filters: tuple[str, ...]) -> BuildContext:
+        """Use loaded catalog data with fresh state for an independent row scope."""
+        from copy import deepcopy
+
+        from datajunction_server.construction.build_v3.metrics import classify_filters
+        from datajunction_server.construction.build_v3.utils import (
+            add_dimensions_from_filters,
+        )
+
+        scoped = BuildContext(
+            session=self.session,
+            metrics=self.metrics,
+            dimensions=[d for d in self.dimensions if d not in self.filter_dimensions],
+            filters=list(filters),
+            dialect=self.dialect,
+            combiner_dialect=self.combiner_dialect,
+            materialization_target=self.materialization_target,
+            use_materialized=self.use_materialized,
+            temporal_partition_columns=self.temporal_partition_columns,
+            lookback_window=self.lookback_window,
+            nodes=self.nodes,
+            join_paths=self.join_paths,
+            parent_map=self.parent_map,
+            reference_dimension_names=self.reference_dimension_names,
+            available_preaggs=self.available_preaggs,
+            decomposed_metrics=self.decomposed_metrics,
+            metric_groups=self.metric_groups,
+            _parsed_query_cache=self._parsed_query_cache,
+            build_timestamp=self.build_timestamp,
+            upstream_pushdown_filters=deepcopy(self.upstream_pushdown_filters),
+            pushdown_consumed_filters=set(self.pushdown_consumed_filters),
+            warnings=self.warnings,
+        )
+        add_dimensions_from_filters(scoped)
+        scoped.dimension_filters, scoped.metric_filters = classify_filters(
+            scoped.filters,
+            scoped,
+        )
+        scoped.dimension_filters = [
+            predicate
+            for predicate in scoped.dimension_filters
+            if predicate not in scoped.pushdown_consumed_filters
+        ]
+        return scoped
 
     def get_parent_node(self, metric_node: Node) -> Node:
         """Get the parent node of a metric (the node it's defined on)."""
@@ -319,6 +369,9 @@ class GrainGroupSQL:
     aggregability: Aggregability
     metrics: list[str]  # Metric names covered by this grain group
     parent_name: str  # Name of the parent node (fact/transform) for this grain group
+    # Scan scope and underlying metric instances used to match window inputs.
+    filters: tuple[str, ...] | None = None
+    source_group_indices: tuple[int, ...] = ()
     # Semantic dimension ref -> position in the query's GROUP BY. Built alongside
     # the grain; positions remain distinct when two dimensions use the same SQL.
     dimension_group_by_positions: dict[str, int] = field(default_factory=dict)
@@ -363,11 +416,6 @@ class GrainGroupSQL:
 
     # For window grain groups: the ORDER BY dimension ref (e.g., "v3.date.week")
     window_order_by_dim: str | None = None
-
-    # For window grain groups: True if window metrics reference base metrics from
-    # multiple facts (cross-fact). This requires using base_metrics CTE as source
-    # instead of individual grain group CTEs.
-    is_cross_fact_window: bool = False
 
     # Pre-aggregation: True when collect_and_build_ctes() added a wrapper CTE that
     # applies COUNT(DISTINCT grain_key) per requested dimension combination.
@@ -545,8 +593,6 @@ class BaseMetricsResult:
     all_metrics: set[str]  # All metric names in grain groups
     metric_exprs: dict[str, MetricExprInfo]  # metric_name -> expression info
     component_refs: dict[str, ColumnRef]  # component_name -> column reference
-    # Semi-additive base metrics collapsed before being projected by base_metrics.
-    precollapsed_reaggregate_metrics: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -617,6 +663,8 @@ class MetricGroup:
 
     parent_node: Node
     decomposed_metrics: list[DecomposedMetricInfo]  # Decomposed metrics with components
+    filters: tuple[str, ...] | None = None
+    metric_aliases: dict[str, str] = field(default_factory=dict)
 
     @property
     def overall_aggregability(self) -> Aggregability:

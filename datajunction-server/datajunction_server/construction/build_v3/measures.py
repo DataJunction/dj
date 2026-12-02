@@ -2687,6 +2687,8 @@ def process_metric_group(
     Returns:
         List of GrainGroupSQL, one per aggregability level
     """
+    if metric_group.filters is not None:
+        ctx = ctx.for_filters(metric_group.filters)
     parent_node = metric_group.parent_node
 
     # Count components per metric to determine naming strategy
@@ -2710,7 +2712,10 @@ def process_metric_group(
     # Merge compatible grain groups from same parent into single CTEs
     # This optimization reduces duplicate JOINs by outputting raw values
     # at finest grain, with aggregations applied in final SELECT
-    grain_groups = merge_grain_groups(grain_groups)
+    # Independent row scopes cannot share the raw-row merge optimization:
+    # rows retained in one scope can fan out aggregates in another.
+    if len({group.filters for group in ctx.metric_groups}) <= 1:
+        grain_groups = merge_grain_groups(grain_groups)
 
     # Build SQL for each grain group. Fan-out risk is flagged inside
     # build_grain_group_sql, where the full set of emitted join paths is known.
@@ -2741,6 +2746,11 @@ def process_metric_group(
             )
         finally:
             ctx.dimensions = original_dimensions
+        grain_group_sql.metrics = [
+            metric_group.metric_aliases.get(name, name)
+            for name in grain_group_sql.metrics
+        ]
+        grain_group_sql.filters = metric_group.filters
         grain_group_sqls.append(grain_group_sql)
     return grain_group_sqls
 
@@ -2778,82 +2788,6 @@ def build_window_metric_grain_groups(
     if not window_metric_grains:
         return []  # pragma: no cover
 
-    # First, determine the parent fact for each window metric
-    # This is based on which grain group the base metric(s) belong to
-    def find_grain_group_parent(metric_name: str, visited: set[str]) -> set[str]:
-        """
-        Recursively find the grain group parent(s) for a metric.
-
-        For base metrics: returns the grain group parent directly
-        For derived metrics: traces through to find the underlying base metrics
-
-        Returns set of grain group parent names (e.g., {"thumb_rating"})
-        """
-        if metric_name in visited:
-            return set()  # pragma: no cover
-        visited.add(metric_name)
-
-        # Check if this metric is directly in a grain group
-        for gg in existing_grain_groups:
-            if metric_name in gg.metrics:
-                return {gg.parent_name}
-
-        # Not in a grain group - might be a derived metric
-        # Check parent_map for dependencies
-        parent_names = ctx.parent_map.get(metric_name, [])
-        grain_group_parents: set[str] = set()
-        for parent_name in parent_names:
-            metric_parent = ctx.nodes.get(parent_name)
-            if (  # pragma: no branch
-                metric_parent and metric_parent.type.value == "metric"
-            ):
-                # Recursively find grain group parents
-                grain_group_parents.update(
-                    find_grain_group_parent(parent_name, visited),
-                )
-
-        return grain_group_parents
-
-    def find_parent_for_window_metric(
-        metric_name: str,
-    ) -> tuple[str | None, set[str]]:
-        """
-        Find the parent fact name and base metrics for a window metric.
-
-        Returns:
-            Tuple of (parent_name, base_metrics_set)
-            parent_name is None if base metrics span multiple facts (cross-fact)
-        """
-        decomposed = decomposed_metrics.get(metric_name)
-        if not decomposed or not isinstance(decomposed, DecomposedMetricInfo):
-            return None, set()  # pragma: no cover
-
-        base_metrics: set[str] = set()
-
-        # Find parent metrics from parent_map
-        metric_parent_names = ctx.parent_map.get(metric_name, [])
-        for parent_name in metric_parent_names:
-            metric_parent = ctx.nodes.get(parent_name)
-            if (
-                metric_parent and metric_parent.type.value == "metric"
-            ):  # pragma: no branch
-                base_metrics.add(parent_name)
-
-        # Trace through to find the grain group parents (handles derived metrics)
-        all_grain_group_parents: set[str] = set()
-        for base_metric in base_metrics:
-            all_grain_group_parents.update(
-                find_grain_group_parent(base_metric, set()),
-            )
-
-        if len(all_grain_group_parents) == 1:
-            return next(iter(all_grain_group_parents)), base_metrics
-        elif len(all_grain_group_parents) > 1:
-            # Cross-fact window metric
-            return None, base_metrics
-        else:
-            return None, base_metrics  # pragma: no cover
-
     def find_base_metrics_for_window_parent(
         metric_name: str,
         visited: set[str],
@@ -2881,33 +2815,34 @@ def build_window_metric_grain_groups(
                 )
         return grain_group_metrics
 
-    # Group window metrics by (ORDER BY grain, parent fact)
-    # This ensures window metrics from different facts are processed separately
-    # Key: (frozenset of grain cols, parent_name or "cross_fact")
-    grain_parent_to_metrics: dict[tuple[frozenset[str], str], list[str]] = {}
-    grain_parent_to_base_metrics: dict[tuple[frozenset[str], str], set[str]] = {}
+    # A window reads particular scan groups, not just a fact name. This also
+    # distinguishes different row scopes and aggregation grains on one fact.
+    grain_scan_to_metrics: dict[tuple[frozenset[str], tuple[int, ...]], list[str]] = {}
+    grain_scan_to_base_metrics: dict[
+        tuple[frozenset[str], tuple[int, ...]],
+        set[str],
+    ] = {}
 
     for metric_name, grains in window_metric_grains.items():
-        grain_key = frozenset(grains)
-        parent_name, base_metrics = find_parent_for_window_metric(metric_name)
-        # Use "cross_fact" as a marker for cross-fact window metrics
-        parent_key = parent_name if parent_name else "cross_fact"
-        component_metrics = set()
-        for base_metric in base_metrics:
-            component_metrics.update(
-                find_base_metrics_for_window_parent(base_metric, set()),
-            )
-
-        group_key = (grain_key, parent_key)
-        if group_key not in grain_parent_to_metrics:
-            grain_parent_to_metrics[group_key] = []
-            grain_parent_to_base_metrics[group_key] = set()
-        grain_parent_to_metrics[group_key].append(metric_name)
-        grain_parent_to_base_metrics[group_key].update(component_metrics)
+        component_metrics: set[str] = set()
+        for parent in ctx.parent_map.get(metric_name, []):
+            node = ctx.nodes.get(parent)
+            if node and node.type == NodeType.METRIC:
+                component_metrics.update(
+                    find_base_metrics_for_window_parent(parent, set()),
+                )
+        scan_ids = tuple(
+            index
+            for index, group in enumerate(existing_grain_groups)
+            if component_metrics.intersection(group.metrics)
+        )
+        key = (frozenset(grains), scan_ids)
+        grain_scan_to_metrics.setdefault(key, []).append(metric_name)
+        grain_scan_to_base_metrics.setdefault(key, set()).update(component_metrics)
 
     additional_grain_groups: list[GrainGroupSQL] = []
 
-    for (grain_cols, parent_key), metric_names in grain_parent_to_metrics.items():
+    for (grain_cols, scan_ids), metric_names in grain_scan_to_metrics.items():
         # Build dimension node mapping for this grain
         # grain_cols contains full refs like "v3.date.week" or "v3.date.week[order]"
         grain_dim_nodes: set[str] = set()
@@ -2920,7 +2855,7 @@ def build_window_metric_grain_groups(
             grain_col_names.add(col_name)
 
         # Get the base metrics needed for this group
-        base_metrics_needed = grain_parent_to_base_metrics[(grain_cols, parent_key)]
+        base_metrics_needed = grain_scan_to_base_metrics[(grain_cols, scan_ids)]
 
         if not base_metrics_needed:
             continue  # pragma: no cover
@@ -2930,7 +2865,15 @@ def build_window_metric_grain_groups(
         components_for_grain: list[tuple[Node, MetricComponent]] = []
         parent_node: Node | None = None
         component_aggregabilities: dict[str, Aggregability] = {}
-        is_cross_fact = parent_key == "cross_fact"
+        source_groups = [existing_grain_groups[index] for index in scan_ids]
+        is_cross_fact = len(source_groups) > 1
+        scan_ctx = (
+            ctx.for_filters(source_groups[0].filters)
+            if source_groups
+            and source_groups[0].filters is not None
+            and not is_cross_fact
+            else ctx
+        )
 
         for gg in existing_grain_groups:
             for base_metric_name in base_metrics_needed:
@@ -2959,7 +2902,7 @@ def build_window_metric_grain_groups(
         # Exclude all dimensions from the same dimension node as the ORDER BY columns
         # (except the ORDER BY columns themselves)
         filtered_dimensions: list[str] = []
-        for dim_ref in ctx.dimensions:
+        for dim_ref in scan_ctx.dimensions:
             clean_ref = strip_role_suffix(dim_ref)
             dim_node = extract_dimension_node(clean_ref)
             col_name = clean_ref.rsplit(SEPARATOR, 1)[-1]
@@ -2974,18 +2917,18 @@ def build_window_metric_grain_groups(
 
         # Skip creating a window grain group if the grain matches the user-requested grain
         # In this case, the window function can be applied directly to base_metrics
-        if set(filtered_dimensions) == set(ctx.dimensions):
+        if set(filtered_dimensions) == set(scan_ctx.dimensions):
             continue
 
         # Save original dimensions and temporarily set filtered dimensions
         # We can't deepcopy ctx because it contains AsyncSession
-        original_dimensions = ctx.dimensions
-        ctx.dimensions = filtered_dimensions
-        ctx.alias_registry = AliasRegistry()
-        ctx._table_alias_counter = 0
+        original_dimensions = scan_ctx.dimensions
+        scan_ctx.dimensions = filtered_dimensions
+        scan_ctx.alias_registry = AliasRegistry()
+        scan_ctx._table_alias_counter = 0
 
         # Resolve dimensions for this grain
-        resolved_dimensions = resolve_dimensions(ctx, parent_node)
+        resolved_dimensions = resolve_dimensions(scan_ctx, parent_node)
 
         # Create GrainGroup for the window metrics
         # Use FULL aggregability since we're aggregating to a specific grain
@@ -3009,14 +2952,14 @@ def build_window_metric_grain_groups(
                 components_per_metric[metric_name] = len(base_decomposed.components)
 
         grain_group_sql = build_grain_group_sql(
-            ctx,
+            scan_ctx,
             grain_group,
             resolved_dimensions,
             components_per_metric,
         )
 
         # Restore original dimensions
-        ctx.dimensions = original_dimensions
+        scan_ctx.dimensions = original_dimensions
 
         # Tag this grain group with the window metrics it serves
         # This helps metrics SQL identify which grain group to use
@@ -3029,8 +2972,7 @@ def build_window_metric_grain_groups(
         grain_group_sql.window_order_by_dim = (
             next(iter(grain_cols)) if grain_cols else None
         )
-        # Mark if this is a cross-fact window group (needs base_metrics as source)
-        grain_group_sql.is_cross_fact_window = is_cross_fact
+        grain_group_sql.source_group_indices = scan_ids
 
         additional_grain_groups.append(grain_group_sql)
 
