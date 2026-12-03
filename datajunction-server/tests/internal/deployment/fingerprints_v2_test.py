@@ -96,6 +96,49 @@ def test_where_edit_changes_rows_and_aggregate_consumers():
     assert compare(before, after, "ns.count") == "changed"
 
 
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "CONCAT(*)",
+        "CONCAT(s.*)",
+        "COUNT(s.*)",
+        "COUNT(DISTINCT *)",
+        "COUNT(ALL *)",
+        "COUNT(*, amount)",
+        "COUNT(CONCAT(*))",
+        "COALESCE(COUNT(s.*), 0)",
+    ],
+)
+def test_function_wildcards_other_than_row_counts_are_indeterminate(expression):
+    projection = project(f"SELECT {expression} AS amount FROM ns.source s")
+    before = evaluate(source(), projection, metric())
+    after = evaluate(source(amount_type="bigint"), projection, metric())
+
+    assert before.nodes["ns.project"].precision == "unknown"
+    assert "unsupported_function_wildcard" in before.nodes["ns.project"].reasons
+    assert compare(before, after, "ns.total") == "indeterminate"
+
+
+@pytest.mark.parametrize(
+    ("expression", "value_change"),
+    [
+        ("COUNT(*)", "unchanged"),
+        ("COALESCE(COUNT(*), 0)", "unchanged"),
+        ("SUM(amount * debug)", "changed"),
+        ("CONCAT('*', amount)", "changed"),
+    ],
+)
+def test_wildcard_guard_preserves_supported_dependencies(expression, value_change):
+    projection = project(f"SELECT {expression} AS amount FROM ns.source")
+    before = evaluate(source(), projection, metric())
+    values = evaluate(source(amount_type="bigint"), projection, metric())
+    rows = evaluate(source(table="replacement"), projection, metric())
+
+    assert before.nodes["ns.project"].precision == "precise"
+    assert compare(before, values, "ns.total") == value_change
+    assert compare(before, rows, "ns.total") == "changed"
+
+
 def test_used_source_type_and_source_grain_remain_semantic():
     total = metric()
     before = evaluate(source(), project(), total)

@@ -461,6 +461,7 @@ def _bind_expression(
     dependencies: dict[str, ComponentKey] = {}
     aggregate = False
     numeric_literals = []
+    row_count_wildcards: set[int] = set()
     for node in expression.flatten():
         if isinstance(
             node,
@@ -471,7 +472,17 @@ def _bind_expression(
             function_name = node.name.name.upper()
             if node.name.namespace or function_name not in _SUPPORTED_FUNCTIONS:
                 raise _Unsupported("unsupported_function")
+            if (
+                function_name == "COUNT"
+                and not node.quantifier
+                and len(node.args) == 1
+                and isinstance(node.args[0], ast.Wildcard)
+                and not node.args[0].name.namespace
+            ):
+                row_count_wildcards.add(id(node.args[0]))
             aggregate = aggregate or function_name in _AGGREGATE_FUNCTIONS
+        if isinstance(node, ast.Wildcard) and id(node) not in row_count_wildcards:
+            raise _Unsupported("unsupported_function_wildcard")
         if isinstance(node, ast.Number):
             numeric_literals.append(source.numeric_literals[id(node)])
         if isinstance(node, ast.Column):
