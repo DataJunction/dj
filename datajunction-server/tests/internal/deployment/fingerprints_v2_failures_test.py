@@ -98,6 +98,9 @@ def test_query_definition_rejects_inconsistent_output_names(query, output_names)
             snapshot._specs,
             output_names,
             {"ns.source": tuple(source_spec.columns or ())},
+            relation_cache={},
+            ancestry_cache={},
+            join_column_cache={},
         )
 
 
