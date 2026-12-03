@@ -10,6 +10,7 @@ from datajunction_server.semantic_fingerprints.v2 import (
     compare_components,
     compute_v2_fingerprints,
 )
+from datajunction_server.sql.parsing import ast
 
 
 def _source(table="orders"):
@@ -44,6 +45,10 @@ def _evaluate(source, query):
         "SELECT unsupported_fn(amount) AS amount FROM ns.source",
         "SELECT SUM(amount) OVER (ORDER BY id) AS amount FROM ns.source",
         "SELECT amount FROM ns.source GROUP BY 1",
+        "SELECT 1 AS value",
+        "SELECT amount FROM ns.source, ns.other",
+        "SELECT amount FROM (SELECT amount FROM ns.source) s",
+        "SELECT other.amount FROM ns.source s",
     ],
 )
 def test_unsupported_construct_is_unknown(query):
@@ -128,6 +133,10 @@ def test_duplicate_provider_output_is_unknown():
             "SELECT CAST(amount AS DOUBLE) AS value FROM ns.source",
             "SELECT CAST(amount AS BIGINT) AS value FROM ns.source",
         ),
+        (
+            "SELECT TRIM(CAST(id AS STRING)) AS value FROM ns.source",
+            "SELECT TRIM(CAST(amount AS STRING)) AS value FROM ns.source",
+        ),
     ],
 )
 def test_case_and_cast_remain_precise(query, changed_query):
@@ -143,6 +152,22 @@ def test_case_and_cast_remain_precise(query, changed_query):
         )
         == "changed"
     )
+
+
+@pytest.mark.parametrize("attribute", ["role", "dimension_ref"])
+def test_resolved_dimension_columns_require_dependency_context(attribute):
+    transform = TransformSpec(name="ns.project", query="SELECT amount FROM ns.source")
+    column = next(transform.query_ast.find_all(ast.Column))
+    setattr(column, attribute, "owner")
+    specs = [_source(), transform]
+    result = asyncio.run(
+        compute_v2_fingerprints(
+            SemanticGraphSnapshot({spec.rendered_name: spec for spec in specs}),
+        ),
+    )
+
+    assert result.nodes["ns.project"].precision == "unknown"
+    assert "unsupported_expression_shape" in result.nodes["ns.project"].reasons
 
 
 @pytest.mark.parametrize(
