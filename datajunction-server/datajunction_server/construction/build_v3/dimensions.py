@@ -42,9 +42,9 @@ from datajunction_server.errors import (
     ErrorCode,
 )
 from datajunction_server.models.dimensionlink import JoinCardinality
-from datajunction_server.sql.decompose import (
+from datajunction_server.sql.aggregation_capabilities import (
+    AggregationCapabilities,
     is_metric_duplication_sensitive,
-    merge_inflates,
 )
 from datajunction_server.sql.parsing import ast
 from datajunction_server.sql.parsing.backends.antlr4 import parse
@@ -1194,7 +1194,7 @@ def check_fanout_safety(
     inflated_metrics: set[str] = {
         metric_node.name
         for metric_node, component in grain_group.components
-        if merge_inflates(component.merge)
+        if AggregationCapabilities.from_component(component).raw_duplication_sensitive
     }
 
     # Non-decomposable metrics have no component merge to read; their derived_ast is
