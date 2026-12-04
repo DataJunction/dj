@@ -732,11 +732,11 @@ async def _build_metrics_sql(
             limit,
         )
 
-    # Densify the per-date grain relation the window reads (base_metrics) over
+    # Densify the per-date grain relation the window reads over
     # the sequence dimension's complete date domain, 0-filling additive measures,
     # so ROWS BETWEEN N PRECEDING counts calendar positions even when the fact is
     # sparse. Also prepends the offset CTE(s) so the ranked subquery is shared.
-    densify_window_base_metrics(result.query, window_plan)
+    densify_window_base_metrics(result, window_plan)
 
     # Move the windowed SELECT into a __windowed CTE and apply the output
     # restriction in the outer query so seed rows don't leak into the result.

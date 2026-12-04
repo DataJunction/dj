@@ -24,11 +24,19 @@ from datajunction_server.construction.build_v3.cte import (
     replace_component_refs_in_ast,
     replace_dimension_refs_in_ast,
 )
+from datajunction_server.construction.build_v3.cte_identity import (
+    CTENameRegistry,
+    collect_shared_ctes,
+)
+from datajunction_server.construction.build_v3.decomposition import build_merge_call
 from datajunction_server.construction.build_v3.filters import (
     combine_filters,
     get_filter_column_references,
     parse_and_resolve_filters,
     parse_filter,
+)
+from datajunction_server.construction.build_v3.projection import (
+    bind_metric_inputs,
 )
 from datajunction_server.construction.build_v3.types import (
     BaseMetricsResult,
@@ -47,7 +55,7 @@ from datajunction_server.construction.build_v3.utils import (
     make_column_ref,
 )
 from datajunction_server.errors import DJInvalidInputException
-from datajunction_server.models.decompose import Aggregability
+from datajunction_server.models.decompose import Aggregability, MetricComponent
 from datajunction_server.models.dialect import Dialect
 from datajunction_server.models.node_type import NodeType
 from datajunction_server.models.reaggregate import ReaggregationFunction
@@ -261,6 +269,9 @@ def build_base_metric_expression(
     - If CTE is at requested grain: re-aggregation is a no-op (SUM of one = that one)
     - If CTE is at finer grain: re-aggregation does actual work
 
+    Cross-fact inputs must collapse extra grain before joining; this final
+    aggregation cannot repair an additive value already multiplied by a join.
+
     Args:
         decomposed: Decomposed metric info with components and combiner
         cte_alias: Alias of the grain group CTE
@@ -314,8 +325,8 @@ def _build_metric_aggregation(
     complex combiners like HLL (which needs hll_sketch_estimate wrapped around
     hll_union_agg), not just the bare merge function.
 
-    Special case: LIMITED aggregability (COUNT DISTINCT) is handled separately
-    since it can't be pre-aggregated.
+    Exact DISTINCT operators use raw membership unless a wrapper has already
+    evaluated them at the output grain; wrapped values use MAX passthrough.
 
     This works whether the CTE is at exact grain or finer grain:
     - Exact grain: re-aggregation is a no-op (SUM of one value = that value)
@@ -334,12 +345,8 @@ def _build_metric_aggregation(
             return gg.component_aggregabilities.get(comp_name, Aggregability.FULL)
         return decomposed.aggregability
 
-    # Handle LIMITED aggregability (COUNT DISTINCT).
-    # If the grain group was pre-aggregated (is_pre_aggregated=True), the wrapper CTE
-    # already computed COUNT(DISTINCT grain_key) and stored it as a named column.
-    # Emit SUM(pre_agg_col) — a no-op re-aggregation since the wrapper produces
-    # exactly 1 row per dimension combination.
-    # Otherwise fall through to COUNT(DISTINCT grain_col) against the raw CTE.
+    # Semi-additive components have a dedicated collapse. Exact DISTINCT
+    # normally uses the combiner below, with a fallback for legacy helpers.
     if len(decomposed.components) == 1:
         comp = decomposed.components[0]
         orig_agg = get_comp_aggregability(comp.name)
@@ -369,20 +376,18 @@ def _build_metric_aggregation(
                 collapse_expr,
             )
 
-        if orig_agg == Aggregability.LIMITED:
+        if orig_agg == Aggregability.LIMITED and not any(
+            func.quantifier == ast.SetQuantifier.Distinct
+            for func in decomposed.combiner_ast.find_all(ast.Function)
+        ):
+            # Legacy direct callers may supply only the component's operator.
             _, col_name = comp_mappings[comp.name]
-            col_ref = make_column_ref(col_name, cte_alias)
-            if gg.is_pre_aggregated:
-                # Wrapper CTE already computed COUNT(DISTINCT) as a named integer column.
-                # Use MAX() as a no-op passthrough — there is exactly 1 row per dimension
-                # group so MAX = the value itself. MAX is semantically cleaner than SUM
-                # (which implies addition) and more widely supported than ANY_VALUE.
-                return ast.Function(ast.Name("MAX"), args=[col_ref])
-            agg_name = comp.aggregation or "COUNT"
             return ast.Function(
-                ast.Name(agg_name),
-                args=[col_ref],
-                quantifier=ast.SetQuantifier.Distinct,
+                ast.Name(
+                    "MAX" if gg.is_pre_aggregated else comp.aggregation or "COUNT",
+                ),
+                args=[make_column_ref(col_name, cte_alias)],
+                quantifier=None if gg.is_pre_aggregated else ast.SetQuantifier.Distinct,
             )
 
     # For all other cases (single-component like HLL, or multi-component),
@@ -390,6 +395,26 @@ def _build_metric_aggregation(
     # This ensures complex combiners like hll_sketch_estimate(hll_union_agg(...))
     # are handled correctly, not just the bare merge function.
     expr_ast = deepcopy(decomposed.combiner_ast)
+    if gg.is_pre_aggregated:
+        # Exact DISTINCT was evaluated before the join, at the output grain.
+        # Preserve the rest of the formula, including decomposed AVG operands.
+        limited_names = {
+            comp.name
+            for comp in decomposed.components
+            if get_comp_aggregability(comp.name) == Aggregability.LIMITED
+        }
+        for func in list(expr_ast.find_all(ast.Function)):
+            if func.quantifier != ast.SetQuantifier.Distinct:
+                continue
+            if any(_references_component(func, name) for name in limited_names):
+                passthrough = ast.Function(
+                    ast.Name("MAX"),
+                    args=deepcopy(func.args),
+                )
+                if func is expr_ast:
+                    expr_ast = passthrough
+                else:
+                    cast(ast.Node, func.parent).replace(from_=func, to=passthrough)
     replace_component_refs_in_ast(expr_ast, comp_mappings)
     return expr_ast
 
@@ -436,183 +461,267 @@ def validate_fixed_grain_query_shape(
         )
 
 
+def _decomposed_metrics_for_group(
+    gg: GrainGroupSQL,
+    decomposed_metrics: dict[str, DecomposedMetricInfo] | None,
+) -> dict[str, DecomposedMetricInfo]:
+    """Use this group's base owners, including implicit parents of derived metrics.
+
+    Bare DISTINCT component names can coincide across unrelated facts. Expanded
+    derived combiners can also contain components from more than one fact.
+    """
+    metrics = decomposed_metrics or {}
+    return {name: metrics[name] for name in gg.metrics if name in metrics}
+
+
+def _distinct_component_operator(
+    component: MetricComponent,
+    decomposed_metrics: dict[str, DecomposedMetricInfo] | None,
+) -> str:
+    """
+    Recover an exact DISTINCT operator from its authoritative combiner.
+
+    The extractor deliberately leaves aggregation/merge unset for DISTINCT.
+    One wrapper column cannot hold both COUNT(DISTINCT x) and SUM(DISTINCT x).
+    The supplied metrics must belong to the current grain group.
+    """
+    operators = {
+        func.name.name.upper()
+        for metric in (decomposed_metrics or {}).values()
+        if any(comp.name == component.name for comp in metric.components)
+        for func in metric.combiner_ast.find_all(ast.Function)
+        if func.quantifier == ast.SetQuantifier.Distinct
+        and _references_component(func, component.name)
+    }
+    if len(operators) > 1:
+        raise DJInvalidInputException(
+            f"Conflicting DISTINCT operators for component `{component.name}`: "
+            f"{sorted(operators)} cannot share a pre-aggregated output. "
+            "Query these metrics separately.",
+        )
+    # Preserve the direct-helper contract for callers without decomposition.
+    return next(iter(operators), component.aggregation or "COUNT")
+
+
 def _build_pre_agg_wrapper_cte(
     alias: str,
     gg: GrainGroupSQL,
+    dimension_aliases: list[str] | None = None,
+    decomposed_metrics: dict[str, DecomposedMetricInfo] | None = None,
 ) -> tuple[ast.Query, str]:
     """
-    Build a pre-aggregation wrapper CTE for a LIMITED grain group.
+    Collapse a safely aggregatable grain group before joining other facts.
 
-    A LIMITED grain group CTE outputs N rows per dimension combination (one per distinct
-    grain key, e.g. customer_id).  When FULL OUTER JOINed with other CTEs that have 1
-    row per dimension combination, those rows fan out 1:N, causing SUM() to overcount.
-
-    This wrapper collapses the N rows into 1 by applying COUNT(DISTINCT grain_key) inside
-    the CTE instead of in the outer SELECT.  The outer SELECT can then use SUM() on the
-    already-computed count, which is a no-op when there's exactly 1 row per group.
-
-    Args:
-        alias: The raw grain group CTE alias (e.g., "page_views_enriched_0")
-        gg: The LIMITED grain group
-
-    Returns:
-        (wrapper_cte_ast, wrapper_alias) where wrapper_alias is e.g.
-        "page_views_enriched_0_agg"
+    Exact membership is aggregated once at the requested output grain. FULL
+    components retain their merge operators and arguments, so sums, counts,
+    AVG operands and sketch states are combined according to decomposition.
     """
     wrapper_alias = f"{alias}_agg"
-
-    # Dimension columns for the GROUP BY: all grain columns except the LIMITED grain keys.
-    # gg.grain = [dim_col_aliases..., grain_key, ...]
-    # We want only the user-requested dimension columns (e.g., "category"), not the
-    # extra grain keys (e.g., "customer_id") that are being collapsed by COUNT DISTINCT.
-    # Bucketing may preserve a selected distinct key under a private alias.
+    decomposed_metrics = _decomposed_metrics_for_group(gg, decomposed_metrics)
     limited_grain_keys = {
         gg.component_aliases.get(comp.name) or comp.rule.level[0]
         for comp in gg.components
-        if comp.rule and comp.rule.type == Aggregability.LIMITED and comp.rule.level
+        if comp.rule.type == Aggregability.LIMITED and comp.rule.level
     }
-    dim_col_names = [col for col in gg.grain if col not in limited_grain_keys]
-
-    # Build SELECT projection: dim cols + COUNT(DISTINCT grain_key) per component
-    projection: list[Any] = [
-        ast.Column(name=ast.Name(col_name)) for col_name in dim_col_names
-    ]
-    for comp in gg.components:
-        if comp.rule and comp.rule.type == Aggregability.LIMITED:  # pragma: no branch
-            grain_col = gg.component_aliases.get(comp.name) or (
-                comp.rule.level[0] if comp.rule.level else None
-            )
-            if not grain_col:
-                continue  # pragma: no cover
-            grain_col_ref = ast.Column(name=ast.Name(grain_col))
-            count_expr = ast.Function(
-                ast.Name("COUNT"),
-                args=[grain_col_ref],
+    dim_col_names = (
+        dimension_aliases
+        if dimension_aliases is not None
+        else [col for col in gg.grain if col not in limited_grain_keys]
+    )
+    original_components = {
+        comp.name: comp
+        for metric in decomposed_metrics.values()
+        for comp in metric.components
+    }
+    projection: list[Any] = [make_column_ref(name) for name in dim_col_names]
+    # Reserve later component names too: a private alias must not steal an
+    # output from another component or shadow a selected distinct key.
+    dimension_names = {name.lower() for name in dim_col_names}
+    reserved_names = dimension_names | {comp.name.lower() for comp in gg.components}
+    output_aliases: dict[str, str] = {}
+    seen: set[str] = set()
+    for component in gg.components:
+        if component.name in seen:
+            continue
+        seen.add(component.name)
+        comp = original_components.get(component.name, component)
+        aggregability = gg.component_aggregabilities.get(
+            component.name,
+            comp.rule.type,
+        )
+        column = gg.component_aliases.get(comp.name)
+        if aggregability == Aggregability.LIMITED:
+            column = column or (comp.rule.level[0] if comp.rule.level else None)
+            if column is None:
+                raise DJInvalidInputException(
+                    f"Missing DISTINCT input for component `{comp.name}`.",
+                )
+            expression = ast.Function(
+                ast.Name(_distinct_component_operator(comp, decomposed_metrics)),
+                args=[make_column_ref(column)],
                 quantifier=ast.SetQuantifier.Distinct,
             )
-            projection.append(ast.Alias(child=count_expr, alias=ast.Name(comp.name)))
-
-    # GROUP BY the dimension columns only (not the grain key)
-    group_by: list[ast.Expression] = [
-        ast.Column(name=ast.Name(col_name)) for col_name in dim_col_names
-    ]
-
-    from_clause = ast.From(
-        relations=[
-            ast.Relation(primary=ast.Table(name=ast.Name(alias))),
-        ],
-    )
+        else:
+            if aggregability != Aggregability.FULL or not comp.merge:
+                raise DJInvalidInputException(
+                    f"Cannot pre-aggregate component `{comp.name}`: "
+                    "a fully aggregatable component with a merge function is required.",
+                )
+            expression = build_merge_call(
+                comp.merge,
+                comp.merge_args,
+                make_column_ref(column or comp.name),
+            )
+        output_name = comp.name
+        if output_name.lower() in dimension_names:
+            suffix = 0
+            output_name = f"{comp.name}_agg"
+            while output_name.lower() in reserved_names:
+                suffix += 1
+                output_name = f"{comp.name}_agg_{suffix}"
+            reserved_names.add(output_name.lower())
+        output_aliases[comp.name] = output_name
+        projection.append(ast.Alias(child=expression, alias=ast.Name(output_name)))
 
     wrapper_query = ast.Query(
         select=ast.Select(
             projection=projection,
-            from_=from_clause,
-            group_by=group_by if group_by else [],
+            from_=ast.From(
+                relations=[ast.Relation(primary=ast.Table(name=ast.Name(alias)))],
+            ),
+            group_by=[make_column_ref(name) for name in dim_col_names],
         ),
     )
     wrapper_query.to_cte(ast.Name(wrapper_alias), None)
+    gg.component_aliases.update(output_aliases)
     return wrapper_query, wrapper_alias
 
 
 def collect_and_build_ctes(
     grain_groups: list[GrainGroupSQL],
     skip_pre_agg: bool = False,
+    dimension_aliases: list[str] | None = None,
+    decomposed_metrics: dict[str, DecomposedMetricInfo] | None = None,
 ) -> tuple[list[ast.Query], list[str]]:
     """
     Collect shared CTEs and convert grain groups to CTEs.
 
-    For LIMITED grain groups (COUNT DISTINCT), also emits a pre-aggregation wrapper
-    CTE that collapses the N-rows-per-dimension output to 1 row per dimension by
-    computing COUNT(DISTINCT grain_key) inside the CTE.  This prevents fan-out when
-    FULL OUTER JOINing with FULL grain groups.
+    Share same-name definitions only when their bodies match after resolving
+    dependencies in their original WITH scopes. Conflicting variants and their
+    readers receive distinct names before the group scopes are combined.
 
-    When skip_pre_agg=True (window function case), the wrapper CTEs are skipped.
-    The base_metrics CTE will use COUNT(DISTINCT ...) in its own GROUP BY, which
-    correctly handles fan-out from the FULL OUTER JOIN without the extra wrappers.
+    Before joining facts, collapse extra grain to the requested dimensions.
+    Merged FULL and LIMITED components keep their own merge/DISTINCT operators.
+
+    Window callers may require private keys later. When skip_pre_agg=True,
+    reject joins where a finer-grained input can duplicate another input's
+    sensitive components, without dropping keys needed by the window stage.
 
     Returns (all_cte_asts, cte_aliases).
     """
-    # Collect all inner CTEs, dedupe by original name
-    # CTEs with the same name are shared (e.g., v3_product dimension used by multiple grain groups)
-    shared_ctes: dict[str, ast.Query] = {}  # original_name -> CTE AST
-
-    for gg in grain_groups:
-        gg_query = gg.query
-        if gg_query.ctes:  # pragma: no branch
-            for inner_cte in gg_query.ctes:
-                cte_name = str(inner_cte.alias) if inner_cte.alias else "unnamed_cte"
-                if cte_name not in shared_ctes:
-                    # First time seeing this CTE - add it
-                    shared_ctes[cte_name] = deepcopy(inner_cte)
-
-    # Build grain group aliases and CTEs
-    all_cte_asts: list[ast.Query] = []
+    group_components = [
+        {
+            comp.name: comp
+            for metric in _decomposed_metrics_for_group(gg, decomposed_metrics).values()
+            for comp in metric.components
+        }
+        for gg in grain_groups
+    ]
+    # Raw DISTINCT and MIN/MAX ignore duplicated inputs. Other merges (SUM,
+    # AVG operands, sketch states, or non-decomposable metrics) may change.
+    duplication_sensitive_groups = {
+        index
+        for index, (gg, original_components) in enumerate(
+            zip(grain_groups, group_components),
+        )
+        if gg.aggregability == Aggregability.NONE
+        or any(
+            gg.component_aggregabilities.get(comp.name, comp.rule.type)
+            == Aggregability.FULL
+            and (original_components.get(comp.name, comp).merge or "").upper()
+            not in {"MIN", "MAX"}
+            for comp in gg.components
+        )
+    }
+    queries = [gg.query for gg in grain_groups]
+    names = CTENameRegistry(
+        queries,
+        dialect=grain_groups[0].dialect if grain_groups else Dialect.SPARK,
+    )
+    all_cte_asts, main_queries = collect_shared_ctes(queries, names)
     cte_aliases: list[str] = []
-
-    # Add shared CTEs first (no prefix - they keep original names)
-    for cte_ast in shared_ctes.values():
-        all_cte_asts.append(cte_ast)
 
     # Track index per parent for naming: {parent}_{index}
     parent_index_counter: dict[str, int] = {}
 
-    for gg in grain_groups:
+    for group_index, (gg, gg_main) in enumerate(zip(grain_groups, main_queries)):
         # Get short parent name (last part after separator)
         parent_short = get_short_name(gg.parent_name)
         # Get next index for this parent
         idx = parent_index_counter.get(parent_short, 0)
         parent_index_counter[parent_short] = idx + 1
-        alias = f"{parent_short}_{idx}"
-
-        # gg.query is already an AST - no need to parse!
-        gg_query = gg.query
-
-        # Build the grain group CTE (main SELECT, no inner CTEs)
-        # Table references already use original CTE names (which are now shared)
-        gg_main = deepcopy(gg_query)
-        gg_main.ctes = []  # Clear inner CTEs - they're now in shared layer
+        alias = names.allocate(f"{parent_short}_{idx}", with_wrapper=True)
 
         # Convert to CTE with the grain group alias
         gg_main.to_cte(ast.Name(alias), None)
         all_cte_asts.append(gg_main)
 
-        # For non-merged LIMITED grain groups, add a pre-aggregation wrapper CTE.
-        # This collapses N rows per dimension (one per distinct grain key) into 1 row
-        # by computing COUNT(DISTINCT grain_key) inside the CTE, preventing fan-out
-        # in the FULL OUTER JOIN step.
-        # Skip when skip_pre_agg=True (window function case): the base_metrics CTE
-        # uses GROUP BY + COUNT(DISTINCT ...) directly, handling fan-out correctly.
-        # Also skip when there's only one grain group: no FULL OUTER JOIN means no
-        # fan-out, so COUNT(DISTINCT ...) in the final GROUP BY is sufficient.
-        # Also skip when the grain key IS the dimension (dim_col_names would be empty):
-        # the grain group already has 1 row per dimension so there's no fan-out.
-        # A wrapper with no GROUP BY would produce a scalar aggregate, which is wrong.
-        # Use the emitted key name; GROUP_OTHERS may have moved it to a private alias.
+        # Join inputs must have one row per output dimension combination.
+        # An explicitly selected distinct key stays a dimension; filter-only
+        # dimensions and private distinct keys must collapse before the join.
         limited_grain_keys = {
             gg.component_aliases.get(comp.name) or comp.rule.level[0]
             for comp in gg.components
-            if comp.rule and comp.rule.type == Aggregability.LIMITED and comp.rule.level
+            if comp.rule.type == Aggregability.LIMITED and comp.rule.level
         }
-        has_non_grain_dims = any(col not in limited_grain_keys for col in gg.grain)
-        needs_pre_agg = (
-            not skip_pre_agg
-            and len(grain_groups) > 1
-            and not gg.is_merged
-            and gg.aggregability == Aggregability.LIMITED
-            and gg.components
-            and has_non_grain_dims
+        has_extra_grain = (
+            bool(set(gg.grain) - set(dimension_aliases))
+            if dimension_aliases is not None
+            else bool(limited_grain_keys)
+            and any(col not in limited_grain_keys for col in gg.grain)
         )
+        can_collapse = (
+            gg.aggregability != Aggregability.NONE
+            and not gg.reaggregate_dimension_aliases
+            and all(
+                comp.rule.type in (Aggregability.FULL, Aggregability.LIMITED)
+                and comp.rule.fixed_grain is None
+                for comp in gg.components
+            )
+        )
+        needs_pre_agg = (
+            len(grain_groups) > 1
+            and bool(gg.components)
+            and can_collapse
+            and has_extra_grain
+        )
+        # Retained extra grain can cause fanout even if this input cannot use
+        # a wrapper (for example, a mixed global fixed-grain/DISTINCT input).
+        # Semi-additive joins retain their existing dedicated validation below.
+        if (
+            skip_pre_agg
+            and len(grain_groups) > 1
+            and has_extra_grain
+            and not gg.reaggregate_dimension_aliases
+        ):
+            # This input's extra grain can repeat OTHER inputs, not itself.
+            # Its own SUM is safe if every other input is unique at join grain.
+            if duplication_sensitive_groups - {group_index}:
+                raise DJInvalidInputException(
+                    "SQL window metrics with cross-fact fanout at a finer grain "
+                    "are not supported: an input must collapse private keys before "
+                    "the join, but the window stage can still require those keys. "
+                    "Query the window metric separately.",
+                )
+            needs_pre_agg = False
         if needs_pre_agg:
-            wrapper_cte, wrapper_alias = _build_pre_agg_wrapper_cte(alias, gg)
+            wrapper_cte, wrapper_alias = _build_pre_agg_wrapper_cte(
+                alias,
+                gg,
+                dimension_aliases,
+                decomposed_metrics,
+            )
             all_cte_asts.append(wrapper_cte)
-            # Record the pre-aggregated column name for each LIMITED component so that
-            # _build_metric_aggregation() can reference it by name instead of re-applying
-            # COUNT(DISTINCT).
-            for comp in gg.components:
-                if (
-                    comp.rule and comp.rule.type == Aggregability.LIMITED
-                ):  # pragma: no branch
-                    gg.component_aliases[comp.name] = comp.name
             gg.is_pre_aggregated = True
             cte_aliases.append(wrapper_alias)
         else:
@@ -629,9 +738,11 @@ def _validate_reaggregate_base_group_join_safety(
 
     Semi-additive groups retain the protected dimension as private grain, so a
     final join by only the requested output dimensions can fan out other CTEs.
-    LIMITED groups that were pre-aggregated to one row per output dimension use
-    MAX passthrough in the final select and are safe. Reaggregate groups are
-    idempotent under duplicate protected-dimension rows for their collapse.
+    Groups containing only LIMITED components that were pre-aggregated to one
+    row per output dimension use MAX passthrough and are safe. A mixed wrapper
+    can still contain additive merges that this join would multiply.
+    Reaggregate groups are idempotent under duplicate protected-dimension rows
+    for their collapse.
     Other separate groups must be rejected unless they were merged into the
     protected grain earlier.
     """
@@ -644,7 +755,15 @@ def _validate_reaggregate_base_group_join_safety(
         gg.parent_name
         for gg in grain_groups
         if not gg.reaggregate_dimension_aliases
-        and not (gg.aggregability == Aggregability.LIMITED and gg.is_pre_aggregated)
+        and not (
+            gg.aggregability == Aggregability.LIMITED
+            and gg.is_pre_aggregated
+            and all(
+                gg.component_aggregabilities.get(comp.name, comp.rule.type)
+                == Aggregability.LIMITED
+                for comp in gg.components
+            )
+        )
     ]
     if not unsafe_groups:
         return
@@ -823,17 +942,7 @@ def process_base_metrics(
             if not decomposed.components:
                 # Non-decomposable metric (like MAX_BY) - use original expression
                 # with column references rewritten to point to grain group CTE
-                expr_ast: ast.Expression = deepcopy(decomposed.combiner_ast)
-
-                # Rewrite column references in the expression to use the CTE alias
-                # _table must be an ast.Table (not ast.Name) for proper stringification
-                cte_table = ast.Table(name=ast.Name(alias))
-                for col in expr_ast.find_all(ast.Column):  # type: ignore
-                    if col.name and not col._table:  # type: ignore  # pragma: no branch
-                        raw_alias = gg.raw_metric_input_aliases.get(col.name.name)
-                        if raw_alias:
-                            col.name = ast.Name(raw_alias)
-                        col._table = cte_table  # type: ignore
+                expr_ast = bind_metric_inputs(decomposed.combiner_ast, gg, alias)
 
                 metric_exprs[metric_name] = MetricExprInfo(
                     expr_ast=expr_ast,
@@ -1812,7 +1921,7 @@ def generate_metrics_sql(
     The takes grain groups (pre-aggregated data at specific grains) and
     combines them with metric combiner expressions to produce final SQL.
 
-    Works entirely with AST objects - no string parsing needed.
+    Combines measure ASTs with decomposed metric expressions.
     Returns a GeneratedSQL with the query as an AST.
     """
     grain_groups = measures_result.grain_groups
@@ -1824,13 +1933,18 @@ def generate_metrics_sql(
     window_grain_groups = [gg for gg in grain_groups if gg.is_window_grain_group]
 
     # Pre-detect whether there will be a base_metrics CTE (any window function metrics).
-    # When a base_metrics CTE is built, it uses GROUP BY + COUNT(DISTINCT ...) which
-    # correctly handles fan-out from FULL OUTER JOIN — so _agg wrapper CTEs are unnecessary.
-    # _agg wrappers are only needed when cross-grain CTEs are joined directly in the
-    # final SELECT without a GROUP BY that can apply COUNT(DISTINCT).
+    # Windows may need private grain in the later base_metrics stage. Reject
+    # unsafe cross-fact fanout if collapsing that grain would remove those keys.
     all_base_metrics_precheck: set[str] = {
         m for gg in base_grain_groups for m in gg.metrics
     }
+    # Keep fixed-grain validation ahead of any join planning errors.
+    # Count base groups only: a window group may be a second view of one fact.
+    for metric_name in sorted(all_base_metrics_precheck & decomposed_metrics.keys()):
+        validate_fixed_grain_query_shape(
+            decomposed_metrics[metric_name],
+            len(base_grain_groups),
+        )
     window_metrics = {
         name
         for name, metric in decomposed_metrics.items()
@@ -1840,24 +1954,30 @@ def generate_metrics_sql(
     window_metrics.update(measures_result.window_metric_grains)
     for group in window_grain_groups:
         window_metrics.update(group.window_metrics_served)
+    # Inspect the original definition: decomposition also inserts OVER for
+    # fixed-grain broadcasts, including broadcasts inside derived arithmetic.
+    # Those consume wrapped inputs and do not need private DISTINCT keys later.
+    sql_window_metrics = {
+        name
+        for name in window_metrics
+        if name not in decomposed_metrics
+        or has_window_function(
+            parse(decomposed_metrics[name].metric_node.current.query),
+        )
+    }
+    output_dimensions = [d for d in dimensions if d not in ctx.filter_dimensions]
+    dim_info = parse_dimension_refs(ctx, output_dimensions)
     all_cte_asts, cte_aliases = collect_and_build_ctes(
         base_grain_groups,
-        skip_pre_agg=bool(window_metrics),
+        skip_pre_agg=bool(sql_window_metrics),
+        dimension_aliases=[alias for _, alias in dim_info],
+        decomposed_metrics=decomposed_metrics,
     )
-    # Counted over base groups only: a window grain group is a second group for
-    # the SAME fact table, which is not the cross-fact case this refuses.
-    for metric_name in sorted(all_base_metrics_precheck & decomposed_metrics.keys()):
-        validate_fixed_grain_query_shape(
-            decomposed_metrics[metric_name],
-            len(base_grain_groups),
-        )
     _validate_reaggregate_base_group_join_safety(base_grain_groups)
 
     # Build dimension info and projection
     # Filter out filter-only dimensions (they're needed for WHERE but not output)
-    output_dimensions = [d for d in dimensions if d not in ctx.filter_dimensions]
     dim_types = get_dimension_types(grain_groups)
-    dim_info = parse_dimension_refs(ctx, output_dimensions)
     dimension_aliases = build_dimension_alias_map(dim_info)
     # Build mapping from alias to dimension node for window function PARTITION BY logic
     # Use ALL dimensions from grain groups (not just user-requested dim_info) to ensure
@@ -1892,13 +2012,17 @@ def generate_metrics_sql(
 
     # Track window metrics and their CTEs
     window_metrics_cte_alias: str | None = None
+    base_metrics_query: ast.Query | None = None
     grain_window_ctes: dict[str, str] = {}  # metric_name -> window CTE alias
     grain_levels: dict[str, GrainLevelInfo] = {}  # For FROM clause building
 
     # If there are ANY window metrics, build the base_metrics CTE
     # (either for joining with window grain groups, or for same-grain window functions)
     if window_metrics:
-        window_metrics_cte_alias = "base_metrics"
+        window_metrics_cte_alias = CTENameRegistry.for_combined_ctes(
+            all_cte_asts,
+            measures_result.dialect,
+        ).allocate("base_metrics")
 
         # Walk the dependency graph once. Windows stay above the aggregation
         # boundary; their non-window ancestors are computed in base_metrics.
@@ -1962,6 +2086,7 @@ def generate_metrics_sql(
         # We REAGGREGATE from the base grain group CTE, not from source tables
         # This is more efficient and enables pre-agg matching at the base grain
         window_cte_names = AliasRegistry()
+        window_names = CTENameRegistry(all_cte_asts, dialect=measures_result.dialect)
         window_cte_owners: dict[str, str] = {}
         for idx, wgg in enumerate(window_grain_groups):
             # Get the ORDER BY dimension for naming (e.g., "week" from "v3.date.week")
@@ -2007,8 +2132,11 @@ def generate_metrics_sql(
             ):
                 order_by_role = order_by_dim.partition("[")[2].rstrip("]")
                 window_cte_key += f"[{order_by_role or 'no_role'}]"
-            window_cte_alias = window_cte_names.register(window_cte_key)
-            agg_cte_alias = window_cte_names.register(f"{window_cte_alias}_agg")
+            window_cte_alias = window_names.allocate(
+                window_cte_names.register(window_cte_key),
+                with_wrapper=True,
+            )
+            agg_cte_alias = f"{window_cte_alias}_agg"
             # source_cte_alias is guaranteed to be set by the branches above
             assert source_cte_alias is not None
             if is_cross_fact:
@@ -2091,6 +2219,15 @@ def generate_metrics_sql(
         ),
     )
 
+    # Keep the dimension expressions before appending metric projections. Final
+    # predicates must see the same dimension values as the result, including
+    # values supplied only by a later side of a FULL OUTER JOIN.
+    output_dimension_exprs = {
+        col.alias.name: col.child
+        for col in projection
+        if isinstance(col, ast.Alias) and col.alias is not None
+    }
+
     # Build metric projection in requested order
     metric_projection, metric_columns = build_metric_projection(ctx, metric_expr_asts)
     projection.extend(metric_projection)
@@ -2143,6 +2280,19 @@ def generate_metrics_sql(
                 cte_alias=filter_cte,
                 nodes=ctx.nodes,
             )
+            # base_metrics already exposes coalesced dimensions to the window stage.
+            if where_clause is not None and not window_metrics_cte_alias:
+                for col in list(where_clause.find_all(ast.Column)):
+                    if col.name.name in output_dimension_exprs:
+                        replacement = deepcopy(output_dimension_exprs[col.name.name])
+                        if col is where_clause:
+                            where_clause = replacement
+                        else:
+                            where_clause.replace(
+                                from_=col,
+                                to=replacement,
+                                copy=False,
+                            )
 
     # Metric predicates run after their values are computed: HAVING in the
     # aggregation stage, or WHERE over output columns after the window stage.
@@ -2151,7 +2301,14 @@ def generate_metrics_sql(
     # we reach this block, every Column is either a known metric (replaced
     # below) or a known dimension (passes through to engine-side resolution).
     metric_filter: ast.Expression | None = None
-    filtered_cte_alias = "__metric_filtered"
+    filtered_cte_alias = (
+        CTENameRegistry.for_combined_ctes(
+            all_cte_asts,
+            measures_result.dialect,
+        ).allocate("__metric_filtered")
+        if window_metrics_cte_alias and metric_filters_raw
+        else "__metric_filtered"
+    )
     if metric_filters_raw:
         parsed_metric_filters = []
         for f in metric_filters_raw:
@@ -2243,4 +2400,5 @@ def generate_metrics_sql(
         columns=columns_metadata,
         dialect=measures_result.dialect,
         scan_estimate=scan_estimate,
+        window_base_metrics_cte=base_metrics_query,
     )

@@ -290,7 +290,7 @@ class UpsertCubeMaterialization(BaseModel):
     # Spark config for this materialization's stages.
     spark: SparkSpec | None = None
 
-    # Carried to the query service verbatim. DJ reads no key out of it.
+    # Carried to the query service; druid_cluster also routes generated SQL.
     platform: dict[str, Any] | None = None
 
     @field_validator("job")
@@ -516,7 +516,7 @@ class DruidCubeConfig(BaseModel):
     # Spark config for this materialization's stages.
     spark: SparkSpec | None = None
 
-    # Carried to the query service verbatim. DJ reads no key out of it.
+    # Carried to the query service; druid_cluster also routes generated SQL.
     platform: dict[str, Any] | None = None
 
 

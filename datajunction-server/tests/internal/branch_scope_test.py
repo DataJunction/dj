@@ -880,7 +880,12 @@ class TestSqlInherits:
         The dialect ``build_node_sql`` built with for the branch node.
         """
         build = AsyncMock(
-            return_value=SimpleNamespace(sql="SELECT 1", columns=[], warnings=[]),
+            return_value=SimpleNamespace(
+                sql="SELECT 1",
+                columns=[],
+                warnings=[],
+                druid_cluster=None,
+            ),
         )
         with patch(
             "datajunction_server.construction.build_v3.node_query.build_node_sql_v3",

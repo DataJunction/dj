@@ -19,6 +19,7 @@ from datajunction_server.construction.build_v3 import (
 from datajunction_server.construction.build_v3.combiners import (
     build_combiner_sql_from_preaggs,
 )
+from datajunction_server.construction.build_v3.projection import bind_metric_inputs
 from datajunction_server.database import Node
 from datajunction_server.database.queryrequest import QueryBuildType
 from datajunction_server.database.user import User
@@ -327,26 +328,29 @@ def _build_measures_response(result) -> MeasuresSQLResponse:
     # Build metric formulas from decomposed metrics
     metric_formulas = []
     for metric_name, decomposed in result.decomposed_metrics.items():
+        grain_group = next(
+            (gg for gg in result.grain_groups if metric_name in gg.metrics),
+            None,
+        )
         # Get the combiner expression and rewrite component names to actual SQL aliases
         from copy import deepcopy
 
         combiner_ast = deepcopy(decomposed.derived_ast.select.projection[0])
 
-        # Replace component hash names with actual SQL aliases in the combiner
-        for col in combiner_ast.find_all(ast.Column):
-            col_name = col.name.name if col.name else None
-            if col_name and col_name in all_component_aliases:
-                col.name = ast.Name(all_component_aliases[col_name])
-                col._table = None
+        if not decomposed.components and grain_group is not None:
+            combiner_ast = bind_metric_inputs(combiner_ast, grain_group)
+        else:
+            # Decomposable formulas refer to components rather than source inputs.
+            for col in combiner_ast.find_all(ast.Column):
+                col_name = col.name.name if col.name else None
+                if col_name and col_name in all_component_aliases:
+                    col.name = ast.Name(all_component_aliases[col_name])
+                    col._table = None
 
         combiner_str = str(combiner_ast)
 
         # Determine parent node name from the first grain group that contains this metric
-        parent_name = None
-        for gg in result.grain_groups:
-            if metric_name in gg.metrics:
-                parent_name = gg.parent_name
-                break
+        parent_name = grain_group.parent_name if grain_group is not None else None
 
         # Check if this is a derived metric (references other metrics)
         parent_names = result.ctx.parent_map.get(metric_name, [])
@@ -630,6 +634,7 @@ async def get_dimensions_sql_v3(
         ],
         dialect=result.dialect,
         cube_name=result.cube_name,
+        druid_cluster=result.druid_cluster,
         scan_estimate=result.scan_estimate,
         warnings=result.warnings,
     )
@@ -745,6 +750,7 @@ async def get_metrics_sql_v3(
         ],
         dialect=result.dialect,
         cube_name=result.cube_name,
+        druid_cluster=result.druid_cluster,
         scan_estimate=result.scan_estimate,
         warnings=result.warnings,
     )
