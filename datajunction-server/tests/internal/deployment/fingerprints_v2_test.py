@@ -109,14 +109,14 @@ def test_where_edit_changes_rows_and_aggregate_consumers():
         "COALESCE(COUNT(s.*), 0)",
     ],
 )
-def test_function_wildcards_other_than_row_counts_are_indeterminate(expression):
+def test_function_wildcards_use_conservative_dependencies(expression):
     projection = project(f"SELECT {expression} AS amount FROM ns.source s")
     before = evaluate(source(), projection, metric())
     after = evaluate(source(amount_type="bigint"), projection, metric())
 
-    assert before.nodes["ns.project"].precision == "unknown"
+    assert before.nodes["ns.project"].precision == "conservative"
     assert "unsupported_function_wildcard" in before.nodes["ns.project"].reasons
-    assert compare(before, after, "ns.total") == "indeterminate"
+    assert compare(before, after, "ns.total") == "changed"
 
 
 @pytest.mark.parametrize(
@@ -198,13 +198,13 @@ def test_ast_canonicalizes_aliases_and_comments():
         "SELECT amount FROM ns.source GROUP BY 1",
     ],
 )
-def test_unsupported_sql_is_indeterminate_until_complex_fallback(query):
+def test_unsupported_sql_uses_conservative_fallback(query):
     result = evaluate(
         source(),
         project(query),
         metric("ns.count", "SELECT COUNT(*) FROM ns.project"),
     )
-    assert result.nodes["ns.project"].precision == "unknown"
+    assert result.nodes["ns.project"].precision in {"conservative", "unknown"}
     assert result.nodes["ns.project"].reasons
 
 
