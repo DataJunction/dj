@@ -1023,15 +1023,13 @@ def _opaque_dimension_output_dependencies(
         if not matching_dimensions:
             continue
         dimension = max(matching_dimensions, key=lambda name: (len(name), name))
-        attribute_path = reference[len(dimension) + 1 :].split(".")
-        if attribute_path:
-            attribute = attribute_path[0]
-            dependencies.add(
-                (
-                    f"opaque_dimension_output:{dimension}:{attribute}",
-                    ComponentKey(dimension, "output", attribute),
-                ),
-            )
+        attribute = reference[len(dimension) + 1 :].split(".", 1)[0]
+        dependencies.add(
+            (
+                f"opaque_dimension_output:{dimension}:{attribute}",
+                ComponentKey(dimension, "output", attribute),
+            ),
+        )
     return sorted(dependencies)
 
 
@@ -1735,8 +1733,6 @@ def _resolve_join_column(
     else:
         provider = _bound_join_column(column, source)
         path = parts[1:]
-    if not path:
-        raise _Unsupported("unresolved_or_ambiguous_column")
     matching_columns = [
         value
         for name, value in provider.schema.items()
