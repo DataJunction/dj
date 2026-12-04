@@ -12,6 +12,7 @@ from datajunction_server.construction.build_v3.filter_requirements import (
     RequirementEntry,
     apply_requirements,
 )
+from datajunction_server.construction.build_v3.filters import extract_subscript_role
 from datajunction_server.errors import DJException
 from datajunction_server.models.deployment import (
     CubeSpec,
@@ -132,22 +133,35 @@ def _filter_columns(
         if parsed is None:
             try:
                 query = parse(f"SELECT 1 WHERE ({text})")
-            except _PARSE_ERRORS:
-                parsed = (frozenset(), False)
-            else:
+                if any(item is not query.select for item in query.find_all(ast.Select)):
+                    raise ValueError("unsupported_filter_subquery")
+                role_references: dict[int, str] = {}
+                role_markers: set[int] = set()
+                for subscript in query.find_all(ast.Subscript):
+                    index_columns = list(subscript.index.find_all(ast.Column))
+                    if any(column.namespace for column in index_columns):
+                        continue
+                    if isinstance(subscript.expr, ast.Column) and (
+                        role := extract_subscript_role(subscript)
+                    ):
+                        role_references[id(subscript.expr)] = (
+                            f"{subscript.expr.identifier(quotes=False)}[{role}]"
+                        )
+                        role_markers.update(id(column) for column in index_columns)
                 parsed = (
                     frozenset(
-                        ".".join(
-                            [
-                                *(part.name for part in column.namespace or ()),
-                                column.name.name,
-                            ],
+                        role_references.get(
+                            id(column),
+                            column.identifier(quotes=False)
+                            + (f"[{column.role}]" if column.role else ""),
                         )
-                        + (f"[{column.role}]" if column.role else "")
                         for column in query.find_all(ast.Column)
+                        if id(column) not in role_markers
                     ),
                     True,
                 )
+            except _PARSE_ERRORS:
+                parsed = (frozenset(), False)
             cache[text] = parsed
         references.update(parsed[0])
         if not parsed[1]:
