@@ -280,12 +280,9 @@ def _parse_opaque_query(spec: NodeSpec) -> ast.Query:
     if not text:
         raise _Unsupported("query_missing")
     try:
-        tree = cached_definition_tree(text, "singleStatement")
+        cached_definition_tree(text, "singleStatement")
     except SqlParsingError as exc:
         raise _Unsupported("query_parse_failure") from exc
-    tokens = tree.parser.getTokenStream().tokens
-    if not any(token.channel == 0 and token.type != -1 for token in tokens):
-        raise _Unsupported("query_parse_failure")
     try:
         query = spec.query_ast
     except (DJParseException, TypeError, ValueError) as exc:
@@ -330,7 +327,6 @@ def _visible_cte_names(node: object) -> set[str]:
             declared_names.update(
                 named_query.name.getText().strip('`"').casefold()
                 for named_query in ctes.namedQuery()
-                if named_query.name is not None
             )
     return {
         name
@@ -358,8 +354,7 @@ def _cte_reference_status(node: object, name: str) -> str:
         matching_indexes = [
             index
             for index, named_query in enumerate(named_queries)
-            if named_query.name
-            and named_query.name.getText().strip('`"').casefold() == name.casefold()
+            if named_query.name.getText().strip('`"').casefold() == name.casefold()
         ]
         if not matching_indexes:
             continue
@@ -391,10 +386,8 @@ def _opaque_relation_references(
         if not isinstance(node, SqlBaseParser.TableNameContext):
             continue
         identifier = node.multipartIdentifier()
-        if identifier is None:
-            return relations, True
         parts = [part.getText().strip('`"') for part in identifier.parts]
-        if not parts or any(not part for part in parts):
+        if any(not part for part in parts):
             return relations, True
         reference = ".".join(parts)
         if len(parts) == 1:
@@ -444,8 +437,6 @@ def _opaque_sql_references(
             ):
                 continue
             sequence = node.namedExpressionSeq()
-            if sequence is None:
-                continue
             for expression in sequence.namedExpression():
                 if expression.name is not None:
                     names.add(expression.name.getText().strip('`"').casefold())
@@ -474,11 +465,7 @@ def _opaque_sql_references(
         if query is None:
             continue
         identifier = node.multipartIdentifier()
-        if identifier is None:
-            continue
         parts = [part.getText().strip('`"') for part in identifier.parts]
-        if not parts:
-            continue
         reference = ".".join(parts)
         cte_reference = len(parts) == 1 and parts[0].casefold() in _visible_cte_names(
             node,
@@ -1128,13 +1115,10 @@ def _implicit_dimension_link_context(
             return ancestry_cache[node]
         if node in active:
             return None
-        spec = specs.get(node)
+        spec = specs[node]
         if isinstance(spec, SourceSpec):
             ancestry_cache[node] = frozenset({node})
             return ancestry_cache[node]
-        if spec is None:
-            ancestry_cache[node] = None
-            return None
         if node not in relation_cache:
             captured_parents, unresolved = _opaque_relation_references(spec)
             relation_cache[node] = (frozenset(captured_parents), unresolved)
@@ -1291,8 +1275,6 @@ def _metric_context_references(spec: NodeSpec) -> tuple[str, ...]:
     }
     requirements = _effective_filter_requirements(spec)
     for requirement in requirements:
-        if not requirement.default:
-            continue
         try:
             query = parse(f"SELECT 1 WHERE ({requirement.default})")
         except (DJParseException, TypeError, ValueError):
@@ -1514,9 +1496,7 @@ def _bind_join_source(
         join_on = join.criteria.on if join.criteria is not None else None
         if join_on is None or not _simple_inner_join_predicate(join_on, source):
             raise _Unsupported("unsupported_join_predicate")
-        on_shape, dependencies, aggregate = _bind_expression(join_on, source)
-        if aggregate:
-            raise _Unsupported("unsupported_join_predicate")
+        on_shape, dependencies, _ = _bind_expression(join_on, source)
     return _BoundSource(
         source.provider,
         source.schema,

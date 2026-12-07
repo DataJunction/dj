@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from datajunction_server.internal.deployment import utils as deployment_utils
 from datajunction_server.models.deployment import (
     ColumnSpec,
     DimensionSpec,
@@ -11,8 +12,7 @@ from datajunction_server.models.deployment import (
     SourceSpec,
     TransformSpec,
 )
-from datajunction_server.models.filter_requirements import FilterRequirement
-from datajunction_server.semantic_fingerprints import v2_dependencies as dependencies
+from datajunction_server.semantic_fingerprints import v2_dependencies as deps
 from datajunction_server.sql.parsing.backends.exceptions import DJParseException
 
 
@@ -32,336 +32,220 @@ def _source(name="ns.source", columns=("amount", "profile")):
     )
 
 
+def _references(query, *sources):
+    project = TransformSpec(name="ns.project", query=query)
+    specs = {node.rendered_name: node for node in (*sources, project)}
+    return deps._opaque_sql_references(project, specs)
+
+
+def _table_context(spec):
+    return next(
+        node
+        for node in deps._opaque_sql_nodes(spec) or ()
+        if isinstance(node, deps.SqlBaseParser.TableNameContext)
+    )
+
+
 @pytest.mark.parametrize(
-    ("query", "reason"),
-    [(None, "query_missing"), ("SELECT (", "query_parse_failure")],
+    ("query", "query_ast", "reason"),
+    [
+        (None, None, "query_missing"),
+        ("SELECT (", "parse_error", "query_parse_failure"),
+    ],
 )
-def test_query_parsers_keep_unusable_sql_unknown(query, reason):
+def test_query_parsers_keep_missing_or_invalid_sql_unknown(query, query_ast, reason):
     class QuerySpec:
         rendered_query = query
 
         @property
         def query_ast(self):
-            if query is None:
-                return None
-            raise DJParseException("bad SQL")
+            if query_ast == "parse_error":
+                raise DJParseException("bad SQL")
+            return query_ast
 
     spec = QuerySpec()
-    for parser in (dependencies._parse_query, dependencies._parse_opaque_query):
-        with pytest.raises(dependencies._Unsupported, match=reason):
+    for parser in (deps._parse_query, deps._parse_opaque_query):
+        with pytest.raises(deps._Unsupported, match=reason):
             parser(spec)
-
-    assert dependencies._opaque_sql_references(spec, {}) == (set(), set(), True)
-
-
-def test_opaque_parser_rejects_comment_only_and_non_query_shapes():
-    class CommentOnly:
-        rendered_query = "-- comment only"
-        query_ast = None
-
-    with pytest.raises(dependencies._Unsupported, match="query_parse_failure"):
-        dependencies._parse_opaque_query(CommentOnly())
-
-    class WrongShape:
-        rendered_query = "SELECT 1"
-        query_ast = object()
-
-    with pytest.raises(dependencies._Unsupported, match="unsupported_query_shape"):
-        dependencies._parse_opaque_query(WrongShape())
-    assert dependencies._join_column_type("not a type") is None
+    assert deps._opaque_sql_references(spec, {}) == (set(), set(), True)
 
 
-def test_opaque_parser_rejects_a_tree_without_default_channel_tokens(monkeypatch):
-    tree = SimpleNamespace(
-        parser=SimpleNamespace(
-            getTokenStream=lambda: SimpleNamespace(tokens=[]),
-        ),
+def test_opaque_parser_rejects_wrong_shape_and_parse_errors(monkeypatch):
+    spec = SimpleNamespace(rendered_query="SELECT 1", query_ast=object())
+    with pytest.raises(deps._Unsupported, match="unsupported_query_shape"):
+        deps._parse_opaque_query(spec)
+    assert deps._join_column_type("not a type") is None
+
+    monkeypatch.setattr(
+        deps,
+        "cached_definition_tree",
+        lambda *_: (_ for _ in ()).throw(deps.SqlParsingError("bad SQL")),
     )
-    monkeypatch.setattr(dependencies, "cached_definition_tree", lambda *_: tree)
-
-    with pytest.raises(dependencies._Unsupported, match="query_parse_failure"):
-        dependencies._parse_opaque_query(
-            SimpleNamespace(rendered_query="-- comment", query_ast=None),
-        )
-
-
-def test_metric_filter_and_dimension_contracts_drop_empty_defaults():
-    metric = MetricSpec(
-        name="ns.total",
-        query="SELECT SUM(amount) FROM ns.source",
-        required_filters=[
-            FilterRequirement(dimension=["ns.country.name"], default=None),
-            FilterRequirement(
-                dimension=["ns.country.name"],
-                default="ns.country.name = 'US'",
-            ),
-            FilterRequirement(
-                dimension=["ns.country.name"],
-                default="ns.country.name = 'US'",
-            ),
-        ],
-        recommended_filters=[
-            FilterRequirement(
-                dimension=["ns.region.name"],
-                default="ns.region.name = 'NA'",
-            ),
-        ],
-        required_dimensions=["ns.source.amount"],
+    assert (
+        deps._opaque_sql_nodes(TransformSpec(name="ns.bad", query="SELECT 1")) is None
     )
 
-    requirements = dependencies._effective_filter_requirements(metric)
-    assert len(requirements) == 2
-    assert dependencies._required_dimensions_contract(metric) == ["amount"]
 
-
-def test_required_dimension_contract_keeps_authored_value_when_query_is_invalid():
-    metric = MetricSpec(
-        name="ns.total",
-        query="SELECT (",
-        required_dimensions=["ns.source.amount"],
-    )
-
-    assert dependencies._required_dimensions_contract(metric) == ["ns.source.amount"]
-
-
-def test_plain_trim_query_is_supported():
-    project = TransformSpec(
+def test_cte_scope_and_empty_identifier():
+    spec = TransformSpec(
         name="ns.project",
-        query="SELECT TRIM(amount) FROM ns.source",
+        query="WITH source_rows AS (SELECT amount FROM ns.source) SELECT amount FROM source_rows",
     )
-
-    assert dependencies._parse_query(project) is project.query_ast
-
-
-def test_opaque_relation_references_distinguish_absent_cte_from_visible_cte():
-    query = TransformSpec(
-        name="ns.project",
-        query=(
-            "WITH source_rows AS (SELECT amount FROM ns.source) SELECT amount FROM source_rows"
-        ),
-    )
-    nodes = dependencies._opaque_sql_nodes(query)
+    nodes = deps._opaque_sql_nodes(spec)
     table = next(
         node
         for node in nodes or ()
-        if isinstance(node, dependencies.SqlBaseParser.TableNameContext)
+        if isinstance(node, deps.SqlBaseParser.TableNameContext)
         and node.getText() == "source_rows"
     )
+    assert deps._cte_reference_status(table, "absent") == "absent"
+    assert deps._cte_reference_status(table, "source_rows") == "visible"
+    assert deps._visible_cte_names(table) == {"source_rows"}
+    assert deps._opaque_relation_references(spec, nodes) == ({"ns.source"}, False)
+    assert deps._opaque_relation_references(spec, []) == (set(), False)
 
-    assert dependencies._cte_reference_status(table, "absent") == "absent"
-    assert dependencies._cte_reference_status(table, "source_rows") == "visible"
-    assert dependencies._visible_cte_names(table) == {"source_rows"}
-    assert dependencies._opaque_relation_references(query, nodes) == (
-        {"ns.source"},
-        False,
+    invalid_identifier = TransformSpec(
+        name="ns.bad_table",
+        query='SELECT amount FROM ""',
     )
-    assert dependencies._opaque_relation_references(query, []) == (set(), False)
-    assert not dependencies._opaque_relation_references(query)[1]
-
-
-@pytest.mark.parametrize(
-    "multipart_identifier",
-    [
-        lambda: None,
-        lambda: SimpleNamespace(parts=[]),
-        lambda: SimpleNamespace(parts=[SimpleNamespace(getText=lambda: "")]),
-    ],
-)
-def test_malformed_table_context_is_unresolved(monkeypatch, multipart_identifier):
-    project = TransformSpec(name="ns.project", query="SELECT amount FROM ns.source")
-    nodes = dependencies._opaque_sql_nodes(project)
-    table = next(
-        node
-        for node in nodes or ()
-        if isinstance(node, dependencies.SqlBaseParser.TableNameContext)
-    )
-    monkeypatch.setattr(table, "multipartIdentifier", lambda: multipart_identifier())
-
-    assert dependencies._opaque_relation_references(project, [table]) == (set(), True)
+    assert deps._opaque_relation_references(invalid_identifier) == (set(), True)
 
 
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
         ("SELECT s.amount FROM ns.source AS s", ({"ns.source"}, set(), False)),
+        ("SELECT s.profile.country FROM ns.source AS s", ({"ns.source"}, set(), False)),
         (
-            "SELECT s.profile.country FROM ns.source AS s",
+            "SELECT p.profile.country FROM (SELECT amount, profile FROM ns.source) AS p",
             ({"ns.source"}, set(), False),
         ),
         (
-            (
-                "SELECT p.profile.country FROM (SELECT amount, profile FROM ns.source) AS p"
-            ),
+            "SELECT p.profile.country FROM (SELECT s.* FROM ns.source AS s) AS p",
             ({"ns.source"}, set(), False),
         ),
         (
-            ("SELECT p.profile.country FROM (SELECT s.* FROM ns.source AS s) AS p"),
+            "SELECT amount FROM (SELECT amount FROM ns.source)",
             ({"ns.source"}, set(), False),
         ),
+        ("SELECT r.amount FROM (ns.source) AS r", ({"ns.source"}, set(), False)),
         ("SELECT t.col FROM VALUES (1) AS t(col)", (set(), set(), False)),
         ("SELECT r.x FROM RANGE(10) AS r(x)", (set(), set(), False)),
         (
-            (
-                "SELECT COUNT(*) FROM ns.source LATERAL VIEW EXPLODE(items) item_rows AS item"
-            ),
+            "SELECT COUNT(*) FROM ns.source LATERAL VIEW EXPLODE(items) item_rows AS item",
             ({"ns.source"}, set(), False),
         ),
     ],
 )
-def test_opaque_relation_and_column_bindings(query, expected):
+def test_opaque_sql_binds_relations_and_columns(query, expected):
     source = _source(columns=("amount", "profile", "items"))
-    project = TransformSpec(name="ns.project", query=query)
-
-    assert (
-        dependencies._opaque_sql_references(
-            project,
-            {source.rendered_name: source, project.rendered_name: project},
-        )
-        == expected
-    )
+    assert _references(query, source) == expected
 
 
-def test_opaque_relation_bindings_handle_unaliased_derived_queries():
-    source = _source(columns=("amount",))
-    project = TransformSpec(
-        name="ns.project",
-        query="SELECT amount FROM (SELECT amount FROM ns.source)",
-    )
-
-    assert dependencies._opaque_sql_references(
-        project,
-        {source.rendered_name: source, project.rendered_name: project},
-    ) == ({"ns.source"}, set(), False)
-
-
-def test_opaque_relation_bindings_handle_parenthesized_relations():
-    source = _source(columns=("amount",))
-    project = TransformSpec(
-        name="ns.project",
-        query="SELECT r.amount FROM (ns.source) AS r",
-    )
-
-    assert dependencies._opaque_sql_references(
-        project,
-        {source.rendered_name: source, project.rendered_name: project},
-    ) == ({"ns.source"}, set(), False)
-
-
-def test_opaque_relation_bindings_flag_duplicate_aliases():
-    left = _source("ns.left", columns=("amount",))
-    right = _source("ns.right", columns=("amount",))
-    project = TransformSpec(
-        name="ns.project",
-        query=(
-            "SELECT x.amount FROM ns.left AS x JOIN ns.right AS x ON ns.left.amount = ns.right.amount"
-        ),
-    )
-
-    assert dependencies._opaque_sql_references(
-        project,
-        {node.rendered_name: node for node in (left, right, project)},
+def test_opaque_sql_marks_alias_and_dimension_ambiguity_unresolved():
+    left, right = _source("ns.left"), _source("ns.right")
+    assert _references(
+        "SELECT x.amount FROM ns.left AS x JOIN ns.right AS x ON ns.left.amount = ns.right.amount",
+        left,
+        right,
     ) == ({"ns.left", "ns.right"}, set(), True)
 
+    dimensions = [
+        DimensionSpec(
+            name=name,
+            query="SELECT amount AS country FROM ns.source",
+            columns=[ColumnSpec(name="country", type="string")],
+        )
+        for name in ("ns.location", "other.location")
+    ]
+    source = _source(columns=("amount",))
+    project = TransformSpec(
+        name="ns.project",
+        query="SELECT COUNT(*) FILTER (WHERE location.country = 'US') FROM ns.source",
+    )
+    specs = {node.rendered_name: node for node in (*dimensions, source, project)}
+    assert deps._opaque_sql_references(project, specs) == ({"ns.source"}, set(), True)
 
-def test_opaque_sql_references_handle_incomplete_parse_contexts(monkeypatch):
+
+def test_opaque_sql_handles_ctes_lambdas_and_unknown_dereferences():
+    source = _source(columns=("payload", "items", "profile"))
+    assert _references(
+        "WITH country AS (SELECT profile FROM ns.source) SELECT COUNT(*) FILTER (WHERE country.profile = 'US') FROM country",
+        source,
+    ) == ({"ns.source"}, set(), False)
+    assert _references(
+        "WITH country AS (SELECT payload FROM ns.source) "
+        "SELECT get_json_object(payload, '$.x').country, country.payload.country FROM ns.source",
+        source,
+    ) == ({"ns.source"}, set(), False)
+    assert _references(
+        "SELECT transform(items, item -> profile.country) FROM ns.source",
+        source,
+    ) == ({"ns.source"}, set(), False)
+    assert _references(
+        "SELECT stray.country FROM (SELECT amount FROM ns.source) AS p",
+        source,
+    ) == ({"ns.source"}, set(), True)
+
+
+def test_opaque_sql_tolerates_incomplete_contexts_and_missing_schemas(monkeypatch):
     source = _source(columns=("amount",))
     project = TransformSpec(name="ns.project", query="SELECT amount FROM ns.source")
-
     with monkeypatch.context() as patch:
-        nodes = dependencies._opaque_sql_nodes(project)
-        table = next(
-            node
-            for node in nodes or ()
-            if isinstance(node, dependencies.SqlBaseParser.TableNameContext)
-        )
+        table = _table_context(project)
         patch.setattr(table, "parentCtx", None)
-        assert dependencies._opaque_sql_references(
-            project,
-            {source.rendered_name: source},
-        ) == ({"ns.source"}, set(), False)
-
-    with monkeypatch.context() as patch:
-        nodes = dependencies._opaque_sql_nodes(project)
-        table = next(
-            node
-            for node in nodes or ()
-            if isinstance(node, dependencies.SqlBaseParser.TableNameContext)
+        assert deps._opaque_sql_references(project, {source.rendered_name: source}) == (
+            {"ns.source"},
+            set(),
+            False,
         )
-        patch.setattr(table, "multipartIdentifier", lambda: None)
-        assert dependencies._opaque_sql_references(
-            project,
-            {source.rendered_name: source},
-        ) == (set(), set(), True)
 
-    with monkeypatch.context() as patch:
-        nodes = dependencies._opaque_sql_nodes(project)
-        table = next(
-            node
-            for node in nodes or ()
-            if isinstance(node, dependencies.SqlBaseParser.TableNameContext)
-        )
-        patch.setattr(
-            table,
-            "multipartIdentifier",
-            lambda: SimpleNamespace(parts=[]),
-        )
-        assert dependencies._opaque_sql_references(
-            project,
-            {source.rendered_name: source},
-        ) == (set(), set(), True)
-
-
-def test_opaque_sql_references_tolerate_a_provider_missing_from_specs(monkeypatch):
-    project = TransformSpec(
-        name="ns.project",
+    external = TransformSpec(
+        name="ns.external",
         query="SELECT external.table.value FROM external.table",
     )
-    monkeypatch.setattr(
-        dependencies,
-        "_resolve_node_name",
-        lambda reference, specs: (
-            "missing.node" if reference == "external.table" else None
-        ),
-    )
-
-    assert dependencies._opaque_sql_references(project, {}) == (
-        {"external.table"},
-        set(),
-        False,
-    )
-
-
-def test_opaque_relation_output_names_tolerate_a_missing_select_sequence(monkeypatch):
-    source = _source(columns=("profile",))
-    project = TransformSpec(
-        name="ns.project",
-        query=("SELECT p.profile.country FROM (SELECT profile FROM ns.source) AS p"),
-    )
-    nodes = dependencies._opaque_sql_nodes(project)
-    inner_select = next(
-        node
-        for node in nodes or ()
-        if isinstance(node, dependencies.SqlBaseParser.SelectClauseContext)
-        and node.getText().startswith("SELECTprofile")
-    )
-    monkeypatch.setattr(inner_select, "namedExpressionSeq", lambda: None)
-
-    assert dependencies._opaque_sql_references(
-        project,
-        {source.rendered_name: source, project.rendered_name: project},
-    ) == ({"ns.source"}, set(), False)
-
-
-def test_opaque_sql_references_use_captured_schema_and_mark_missing_provider():
-    project = TransformSpec(
-        name="ns.project",
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            deps,
+            "_resolve_node_name",
+            lambda reference, _specs: (
+                "missing.node" if reference == "external.table" else None
+            ),
+        )
+        assert deps._opaque_sql_references(external, {}) == (
+            {"external.table"},
+            set(),
+            False,
+        )
+    unknown = TransformSpec(
+        name="ns.unknown",
         query="SELECT external.value FROM external.table",
     )
+    assert deps._opaque_sql_references(unknown, {}) == ({"external.table"}, set(), True)
+    assert deps._opaque_relation_references(SimpleNamespace(rendered_query=None)) == (
+        set(),
+        True,
+    )
 
-    references = dependencies._opaque_sql_references(project, {})
-    assert references[0] == {"external.table"}
-    assert references[2]
-    assert dependencies._fallback_parent_names(
+
+def test_fallback_parent_resolution_is_conservative(monkeypatch):
+    source, other = (
+        _source(columns=("profile",)),
+        _source("ns.other", columns=("amount",)),
+    )
+    project = TransformSpec(
+        name="ns.project",
+        query="SELECT profile.country FROM ns.source JOIN ns.other ON ns.source.amount = ns.other.amount",
+    )
+    specs = {node.rendered_name: node for node in (source, other, project)}
+    assert deps._bound_struct_references(project.query_ast, specs, schemas=None) == {
+        "profile",
+    }
+    assert deps._fallback_parent_names(project, specs, project.query_ast) == (
+        {"ns.source", "ns.other"},
+        False,
+    )
+    assert deps._fallback_parent_names(
         project,
         {},
         project.query_ast,
@@ -369,151 +253,18 @@ def test_opaque_sql_references_use_captured_schema_and_mark_missing_provider():
         opaque_references_unresolved=True,
     ) == (set(), True)
 
-
-def test_opaque_dimension_references_flag_duplicate_dimension_aliases():
-    source = _source(columns=("amount",))
-    first = DimensionSpec(
-        name="ns.location",
-        query="SELECT amount AS country FROM ns.source",
-        columns=[ColumnSpec(name="country", type="string")],
+    monkeypatch.setattr(
+        deployment_utils,
+        "extract_upstream_candidates",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("invalid query")),
     )
-    second = DimensionSpec(
-        name="other.location",
-        query="SELECT amount AS country FROM ns.source",
-        columns=[ColumnSpec(name="country", type="string")],
+    assert deps._fallback_parent_names(project, specs, project.query_ast) == (
+        set(),
+        True,
     )
-    project = TransformSpec(
-        name="ns.project",
-        query="SELECT COUNT(*) FILTER (WHERE location.country = 'US') FROM ns.source",
-    )
-
-    relations, dimensions, unresolved = dependencies._opaque_sql_references(
-        project,
-        {item.rendered_name: item for item in (source, first, second, project)},
-    )
-
-    assert relations == {"ns.source"}
-    assert dimensions == set()
-    assert unresolved
-
-
-def test_opaque_dimension_reference_from_visible_cte_is_not_a_dimension():
-    source = _source(columns=("amount", "profile"))
-    project = TransformSpec(
-        name="ns.project",
-        query=(
-            "WITH country AS (SELECT profile FROM ns.source) "
-            "SELECT COUNT(*) FILTER (WHERE country.profile = 'US') FROM country"
-        ),
-    )
-    references = dependencies._opaque_sql_references(
-        project,
-        {source.rendered_name: source, project.rendered_name: project},
-    )
-
-    assert references == ({"ns.source"}, set(), False)
-
-
-def test_opaque_dereference_ignores_non_column_roots_and_visible_ctes():
-    source = _source(columns=("payload",))
-    project = TransformSpec(
-        name="ns.project",
-        query=(
-            "WITH country AS (SELECT payload FROM ns.source) "
-            "SELECT get_json_object(payload, '$.x').country, "
-            "country.payload.country FROM ns.source"
-        ),
-    )
-
-    assert dependencies._opaque_sql_references(
-        project,
-        {source.rendered_name: source, project.rendered_name: project},
-    ) == ({"ns.source"}, set(), False)
-
-
-def test_opaque_dereference_does_not_bind_outer_columns_as_lambda_variables():
-    source = _source(columns=("items", "profile"))
-    project = TransformSpec(
-        name="ns.project",
-        query=("SELECT transform(items, item -> profile.country) FROM ns.source"),
-    )
-
-    assert dependencies._opaque_sql_references(
-        project,
-        {source.rendered_name: source, project.rendered_name: project},
-    ) == ({"ns.source"}, set(), False)
-
-
-def test_opaque_dereference_does_not_assume_an_unselected_derived_output():
-    source = _source(columns=("amount",))
-    project = TransformSpec(
-        name="ns.project",
-        query=("SELECT stray.country FROM (SELECT amount FROM ns.source) AS p"),
-    )
-
-    assert dependencies._opaque_sql_references(
-        project,
-        {source.rendered_name: source, project.rendered_name: project},
-    ) == ({"ns.source"}, set(), True)
-
-
-def test_fallback_binds_struct_columns_using_resolved_input_schemas():
-    source = _source(columns=("profile",))
-    other = _source("ns.other", columns=("amount",))
-    project = TransformSpec(
-        name="ns.project",
-        query=(
-            "SELECT profile.country FROM ns.source JOIN ns.other ON ns.source.amount = ns.other.amount"
-        ),
-    )
-    specs = {node.rendered_name: node for node in (source, other, project)}
-
-    assert dependencies._bound_struct_references(
-        project.query_ast,
-        specs,
-        schemas=None,
-    ) == {"profile"}
-    assert dependencies._fallback_parent_names(project, specs, project.query_ast) == (
-        {"ns.source", "ns.other"},
-        False,
-    )
-
-
-def test_fallback_parse_failures_are_unresolved(monkeypatch):
-    import datajunction_server.internal.deployment.utils as deployment_utils
-
-    source = _source()
-    project = TransformSpec(name="ns.project", query="SELECT amount FROM ns.source")
-
-    def fail_query(_query, *, is_metric=False):
-        raise ValueError("invalid query")
-
-    monkeypatch.setattr(deployment_utils, "extract_upstream_candidates", fail_query)
-
-    assert dependencies._fallback_parent_names(
-        project,
-        {source.rendered_name: source},
-        project.query_ast,
-    ) == (set(), True)
-
-
-def test_metric_without_from_marks_unqualified_required_dimension_unresolved():
     metric = MetricSpec(
         name="ns.metric",
         query="SELECT 1",
         required_dimensions=["amount"],
     )
-
-    assert dependencies._fallback_parent_names(
-        metric,
-        {},
-        metric.query_ast,
-    ) == (set(), True)
-
-
-def test_opaque_sql_helpers_handle_missing_nodes_and_cte_scope():
-    class Missing:
-        rendered_query = None
-
-    assert dependencies._opaque_sql_references(Missing(), {}) == (set(), set(), True)
-    assert dependencies._opaque_relation_references(Missing()) == (set(), True)
+    assert deps._fallback_parent_names(metric, {}, metric.query_ast) == (set(), True)

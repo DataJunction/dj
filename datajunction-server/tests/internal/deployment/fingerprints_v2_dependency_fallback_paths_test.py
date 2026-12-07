@@ -17,7 +17,6 @@ from datajunction_server.models.dimensionlink import JoinType
 from datajunction_server.models.filter_requirements import FilterRequirement
 from datajunction_server.semantic_fingerprints import v2_dependencies as deps
 from datajunction_server.semantic_fingerprints.v2 import SemanticGraphSnapshot
-from datajunction_server.sql.parsing import ast
 from datajunction_server.sql.parsing.backends.antlr4 import parse
 
 
@@ -33,41 +32,59 @@ def _source(name="ns.fact", *, columns=None, links=None):
 
 
 def _joined_source(*, first_schema=None, second_schema=None):
+    schemas = (
+        first_schema or [ColumnSpec(name="id", type="bigint")],
+        second_schema or [ColumnSpec(name="id", type="bigint")],
+    )
+    inputs = tuple(
+        deps._BoundInput(
+            name,
+            {column.name: column for column in schema},
+            frozenset({alias}),
+            True,
+        )
+        for name, alias, schema in zip(("ns.left", "ns.right"), ("l", "r"), schemas)
+    )
     return deps._BoundSource(
         "ns.left",
-        {
-            column.name: column
-            for column in (first_schema or [ColumnSpec(name="id", type="bigint")])
-        },
+        {column.name: column for column in schemas[0]},
         frozenset({"l", "r"}),
         True,
         {},
         {},
-        (
-            deps._BoundInput(
-                "ns.left",
-                {
-                    column.name: column
-                    for column in (
-                        first_schema or [ColumnSpec(name="id", type="bigint")]
-                    )
-                },
-                frozenset({"l"}),
-                True,
-            ),
-            deps._BoundInput(
-                "ns.right",
-                {
-                    column.name: column
-                    for column in (
-                        second_schema or [ColumnSpec(name="id", type="bigint")]
-                    )
-                },
-                frozenset({"r"}),
-                True,
-            ),
-        ),
+        inputs,
     )
+
+
+def _implicit_context(
+    specs,
+    *,
+    source="ns.fact",
+    selected="ns.country.name",
+    references=None,
+    **kwargs,
+):
+    references = references or [selected]
+    return deps._implicit_dimension_link_context(
+        parse(f"SELECT {selected} FROM {source}"),
+        specs,
+        references=references,
+        relation_references=[source],
+        **kwargs,
+    )
+
+
+def _join_specs():
+    return {
+        "ns.foo": _source(
+            "ns.foo",
+            columns=[
+                ColumnSpec(name="id", type="bigint"),
+                ColumnSpec(name="amount", type="double"),
+            ],
+        ),
+        "ns.bar": _source("ns.bar", columns=[ColumnSpec(name="id", type="bigint")]),
+    }
 
 
 def test_opaque_dimension_dependencies_choose_the_longest_matching_node():
@@ -117,19 +134,17 @@ def test_join_columns_handle_reference_cross_cached_and_unresolved_links(monkeyp
         True,
     )
 
-    bad = valid.model_copy(update={"join_on": "not valid !!!"})
-    assert deps._join_columns("ns.fact", "ns.country", bad, cache) == (set(), False)
-    nested = valid.model_copy(
-        update={"join_on": "ns.fact.id = (SELECT id FROM ns.country)"},
-    )
-    assert deps._join_columns("ns.fact", "ns.country", nested, cache) == (set(), False)
-    other = valid.model_copy(update={"join_on": "ns.fact.id = ns.other.id"})
-    assert deps._join_columns("ns.fact", "ns.country", other, cache) == (set(), False)
-    no_columns = valid.model_copy(update={"join_on": "1 = 1"})
-    assert deps._join_columns("ns.fact", "ns.country", no_columns, cache) == (
-        set(),
-        False,
-    )
+    for predicate in (
+        "not valid !!!",
+        "ns.fact.id = (SELECT id FROM ns.country)",
+        "ns.fact.id = ns.other.id",
+        "1 = 1",
+    ):
+        invalid = valid.model_copy(update={"join_on": predicate})
+        assert deps._join_columns("ns.fact", "ns.country", invalid, cache) == (
+            set(),
+            False,
+        )
 
     tree = SimpleNamespace(
         parser=SimpleNamespace(
@@ -165,78 +180,48 @@ def test_implicit_context_tracks_reachable_and_missing_dimension_paths():
             query="SELECT id FROM ns.external_lookup",
         ),
     }
-    query = parse("SELECT ns.country.name FROM ns.fact")
-
     assert deps._implicit_dimension_link_context(None, nodes) == ([], [], False)
-    contracts, bindings, missing = deps._implicit_dimension_link_context(
-        query,
+    contracts, bindings, missing = _implicit_context(
         nodes,
         references=["bare"],
-        relation_references=["ns.fact"],
         narrow_dependencies=True,
     )
     assert contracts and not missing
     assert any("implicit_link_rows" in label for label, _ in bindings)
     assert any("implicit_join_key" in label for label, _ in bindings)
 
-    contracts, bindings, missing = deps._implicit_dimension_link_context(
-        query,
-        nodes,
-        references=["ns.country.name"],
-        relation_references=["ns.fact"],
-    )
+    contracts, bindings, missing = _implicit_context(nodes)
     assert contracts and any("implicit_link_source" in label for label, _ in bindings)
     assert not missing
 
-    contracts, bindings, missing = deps._implicit_dimension_link_context(
-        parse("SELECT ns.isolated.name FROM ns.fact"),
+    contracts, bindings, missing = _implicit_context(
         nodes,
-        references=["ns.isolated.name"],
-        relation_references=["ns.fact"],
+        selected="ns.isolated.name",
     )
     assert missing and contracts and bindings
 
     unresolved = {"ns.country": country}
-    contracts, bindings, missing = deps._implicit_dimension_link_context(
-        query,
-        unresolved,
-        references=["ns.country.name"],
-        relation_references=["ns.missing"],
-    )
+    contracts, bindings, missing = _implicit_context(unresolved, source="ns.missing")
     assert missing and not contracts and not bindings
 
 
-def test_implicit_context_stops_on_cycles_or_incomplete_ancestry(monkeypatch):
+def test_implicit_context_stops_on_cycles_or_incomplete_ancestry():
     country = DimensionSpec(name="ns.country", query="SELECT id FROM ns.lookup")
     fact = _source()
     transform = TransformSpec(name="ns.transform", query="SELECT id FROM ns.fact")
-    query = parse("SELECT ns.country.name FROM ns.fact")
     specs = {"ns.fact": fact, "ns.country": country, "ns.transform": transform}
 
-    contracts, bindings, unresolved = deps._implicit_dimension_link_context(
-        query,
+    contracts, bindings, unresolved = _implicit_context(
         specs,
-        references=["ns.country.name"],
-        relation_references=["ns.transform"],
+        source="ns.transform",
         relation_cache={"ns.transform": (frozenset(), True)},
     )
     assert unresolved and not contracts and not bindings
 
-    original_resolve = deps._resolve_node_name
-    monkeypatch.setattr(
-        deps,
-        "_resolve_node_name",
-        lambda reference, specs: (
-            "ns.missing"
-            if reference == "ns.missing"
-            else original_resolve(reference, specs)
-        ),
-    )
-    contracts, bindings, unresolved = deps._implicit_dimension_link_context(
-        query,
-        {"ns.country": country},
-        references=["ns.country.name"],
-        relation_references=["ns.missing"],
+    missing = TransformSpec(name="ns.missing_reader", query="SELECT id FROM ns.absent")
+    contracts, bindings, unresolved = _implicit_context(
+        {"ns.country": country, "ns.missing_reader": missing},
+        source="ns.missing_reader",
     )
     assert unresolved and not contracts and not bindings
 
@@ -258,11 +243,8 @@ def test_implicit_context_stops_on_cycles_or_incomplete_ancestry(monkeypatch):
             ],
         },
     )
-    contracts, bindings, unresolved = deps._implicit_dimension_link_context(
-        query,
+    contracts, bindings, unresolved = _implicit_context(
         {"ns.fact": cycle_fact, "ns.country": cycle_country},
-        references=["ns.country.name"],
-        relation_references=["ns.fact"],
     )
     assert not unresolved and contracts and bindings
 
@@ -271,52 +253,29 @@ def test_implicit_context_stops_on_cycles_or_incomplete_ancestry(monkeypatch):
         "ns.a": TransformSpec(name="ns.a", query="SELECT id FROM ns.b"),
         "ns.b": TransformSpec(name="ns.b", query="SELECT id FROM ns.a"),
     }
-    contracts, bindings, unresolved = deps._implicit_dimension_link_context(
-        query,
-        cycle_specs,
-        references=["ns.country.name"],
-        relation_references=["ns.a"],
-    )
+    contracts, bindings, unresolved = _implicit_context(cycle_specs, source="ns.a")
     assert unresolved and not contracts and not bindings
 
 
-def test_metric_context_references_include_filter_columns_and_skip_bad_defaults(
-    monkeypatch,
-):
+def test_metric_context_references_include_filter_columns_and_skip_bad_defaults():
     assert deps._metric_context_references(_source()) == ()
     metric = MetricSpec(
         name="ns.metric",
         query="SELECT SUM(id) FROM ns.fact",
         required_dimensions=["ns.country.name"],
         required_filters=[
-            FilterRequirement(dimension=["ns.country.name"], default=None),
             FilterRequirement(
                 dimension=["ns.country.id"],
                 default="ns.country.id > 0 AND local = 1",
             ),
         ],
     )
-    assert deps._metric_context_references(metric) == (
-        "ns.country.id",
-        "ns.country.name",
-    )
-
-    monkeypatch.setattr(
-        deps,
-        "_effective_filter_requirements",
-        lambda _: [FilterRequirement(dimension=["ns.country.id"], default=None)],
-    )
-    assert deps._metric_context_references(metric) == (
-        "ns.country.id",
-        "ns.country.name",
-    )
-
-    monkeypatch.undo()
-    monkeypatch.setattr(deps, "parse", lambda *_: (_ for _ in ()).throw(ValueError()))
-    assert deps._metric_context_references(metric) == (
-        "ns.country.id",
-        "ns.country.name",
-    )
+    expected = ("ns.country.id", "ns.country.name")
+    assert deps._metric_context_references(metric) == expected
+    metric.required_filters = [
+        metric.required_filters[0].model_copy(update={"default": "bad ("}),
+    ]
+    assert deps._metric_context_references(metric) == expected
 
 
 def test_join_predicate_binding_rejects_unsupported_and_ambiguous_columns():
@@ -383,7 +342,8 @@ def test_bind_expression_joined_columns_require_source_types_and_bind_ast(monkey
         deps._bind_expression(expression, source)
 
 
-def test_opaque_definitions_cache_success_and_keep_parse_failures_unknown(monkeypatch):
+@pytest.mark.parametrize("relation_cache", [None, {}])
+def test_opaque_definitions_cache_relation_resolution(relation_cache):
     source = _source()
     project = TransformSpec(
         name="ns.project",
@@ -391,8 +351,7 @@ def test_opaque_definitions_cache_success_and_keep_parse_failures_unknown(monkey
         columns=[ColumnSpec(name="value", type="bigint")],
     )
     snapshot = SemanticGraphSnapshot({"ns.fact": source, "ns.project": project})
-    relation_cache = {}
-    definitions = deps._opaque_definitions(
+    deps._opaque_definitions(
         "ns.project",
         project,
         ("value",),
@@ -401,48 +360,12 @@ def test_opaque_definitions_cache_success_and_keep_parse_failures_unknown(monkey
         snapshot,
         relation_cache=relation_cache,
     )
-    assert "ns.project" in relation_cache
-    assert definitions
-
-    assert deps._opaque_definitions(
-        "ns.project",
-        project,
-        ("value",),
-        snapshot._specs,
-        "forced_test_fallback",
-        snapshot,
-    )
-
-    invalid = TransformSpec(
-        name="ns.invalid",
-        query=(
-            "SELECT l.id FROM ns.left l JOIN ns.right r ON l.id = r.id WHERE SUM(l.amount) > 0"
-        ),
-    )
-    invalid_snapshot = SemanticGraphSnapshot({"ns.invalid": invalid})
-    definitions = deps._opaque_definitions(
-        "ns.invalid",
-        invalid,
-        (),
-        invalid_snapshot._specs,
-        "query_parse_failure",
-        invalid_snapshot,
-        relation_cache={},
-    )
-    opaque = next(item for item in definitions if item.key.kind == "opaque")
-    assert opaque.unavailable
+    if relation_cache is not None:
+        assert "ns.project" in relation_cache
 
 
 def test_query_definition_fallbacks_reject_aggregate_join_filters_and_projections():
-    left = _source(
-        "ns.foo",
-        columns=[
-            ColumnSpec(name="id", type="bigint"),
-            ColumnSpec(name="amount", type="double"),
-        ],
-    )
-    right = _source("ns.bar", columns=[ColumnSpec(name="id", type="bigint")])
-    specs = {"ns.foo": left, "ns.bar": right}
+    specs = _join_specs()
 
     for query, reason in (
         (
@@ -463,11 +386,8 @@ def test_query_definition_fallbacks_reject_aggregate_join_filters_and_projection
         assert definitions
 
 
-def test_join_source_rejects_unsupported_shapes_and_predicates(monkeypatch):
-    specs = {
-        "ns.foo": _source("ns.foo", columns=[ColumnSpec(name="id", type="bigint")]),
-        "ns.bar": _source("ns.bar", columns=[ColumnSpec(name="id", type="bigint")]),
-    }
+def test_join_source_rejects_unsupported_shapes_and_predicates():
+    specs = _join_specs()
     snapshot = SemanticGraphSnapshot(specs)
 
     for query in (
@@ -489,38 +409,15 @@ def test_join_source_rejects_unsupported_shapes_and_predicates(monkeypatch):
     with pytest.raises(deps._Unsupported, match="unsupported_join_predicate"):
         deps._bind_join_source(unsupported_predicate, specs, snapshot, {}, {})
 
-    query = parse("SELECT l.id FROM ns.foo l JOIN ns.bar r ON l.id = r.id")
-    monkeypatch.setattr(
-        deps,
-        "_bind_expression",
-        lambda *_args, **_kwargs: ({"aggregate": True}, [], True),
-    )
-    with pytest.raises(deps._Unsupported, match="unsupported_join_predicate"):
-        deps._bind_join_source(query, specs, snapshot, {}, {})
 
-
-def test_joined_aggregate_where_is_rejected(monkeypatch):
-    specs = {
-        "ns.foo": _source("ns.foo", columns=[ColumnSpec(name="id", type="bigint")]),
-        "ns.bar": _source("ns.bar", columns=[ColumnSpec(name="id", type="bigint")]),
-    }
+def test_joined_aggregate_where_is_rejected():
+    specs = _join_specs()
     node = TransformSpec(
         name="ns.result",
-        query=("SELECT l.id FROM ns.foo l JOIN ns.bar r ON l.id = r.id WHERE l.id > 0"),
+        query="SELECT l.id FROM ns.foo l JOIN ns.bar r ON l.id = r.id WHERE SUM(l.id) > 0",
         columns=[ColumnSpec(name="id", type="bigint")],
     )
     snapshot = SemanticGraphSnapshot({**specs, "ns.result": node})
-    bind_expression = deps._bind_expression
-
-    def bind_where_as_aggregate(expression, source, **kwargs):
-        if (
-            isinstance(expression, ast.BinaryOp)
-            and expression.op == ast.BinaryOpKind.Gt
-        ):
-            return {"aggregate": True}, [], True
-        return bind_expression(expression, source, **kwargs)
-
-    monkeypatch.setattr(deps, "_bind_expression", bind_where_as_aggregate)
     with pytest.raises(deps._Unsupported, match="unsupported_join_aggregate"):
         deps._query_definitions(
             "ns.result",

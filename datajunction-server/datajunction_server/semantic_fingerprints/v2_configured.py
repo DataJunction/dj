@@ -1,4 +1,4 @@
-"""Configured v2 fingerprints with role-aware dimension-link context."""
+"""Configured dimension route context for metric and cube fingerprints."""
 
 from __future__ import annotations
 
@@ -756,67 +756,40 @@ async def compute_configured_v2_fingerprints(
             metric_name, demand_id = ref
             demand_contract = demands[(metric_name, demand_id)][4]
             context_key = ComponentKey(metric_name, "demand_context", demand_id)
+            formula = formula_graph.nodes.get(metric_name)
+            rows_key = ComponentKey(metric_name, "demand_rows", demand_id)
+            value_key = ComponentKey(metric_name, "demand_value", demand_id)
+            row_payload = {"metric": metric_name}
+            reason = None
             if metric_name in unsupported_metrics:
                 fallback_key = ComponentKey(metric_name, "calculation")
-                rows_key = ComponentKey(metric_name, "demand_rows", demand_id)
-                row = _combine(
-                    rows_key,
-                    {"metric": metric_name, "fallback": "formula_calculation"},
-                    [("formula-calculation", fallback_key), ("context", context_key)],
-                    components,
-                    reason="unsupported_metric_formula_fallback",
-                )
-                components[rows_key] = row
-                bindings[rows_key] = (
-                    ("formula-calculation", fallback_key),
-                    ("context", context_key),
-                )
-                value_key = ComponentKey(metric_name, "demand_value", demand_id)
-                value_deps = [
+                row_payload["fallback"] = "formula_calculation"
+                reason = "unsupported_metric_formula_fallback"
+                row_deps = [
                     ("formula-calculation", fallback_key),
                     ("context", context_key),
                 ]
-                value = _combine(
-                    value_key,
-                    demand_contract,
-                    value_deps,
-                    components,
-                    reason="unsupported_metric_formula_fallback",
-                )
-                components[value_key] = value
-                bindings[value_key] = tuple(value_deps)
-                row_dependencies.append((f"metric:{index}:rows", rows_key))
-                value_dependencies.append((f"metric:{index}:value", value_key))
-                outputs.update(formula_graph.nodes[metric_name].outputs)
-                continue
-            formula = formula_graph.nodes.get(metric_name)
-            rows_key = ComponentKey(metric_name, "demand_rows", demand_id)
-            row = _combine(
-                rows_key,
-                {"metric": metric_name},
-                [
+                value_deps = list(row_deps)
+            else:
+                row_deps = [
                     ("formula-rows", ComponentKey(metric_name, "rows")),
                     ("context", context_key),
-                ],
-                components,
-            )
-            components[rows_key] = row
-            bindings[rows_key] = (
-                ("formula-rows", ComponentKey(metric_name, "rows")),
-                ("context", context_key),
-            )
-            value_key = ComponentKey(metric_name, "demand_value", demand_id)
-            value_deps = [
-                (
-                    f"metric-output:{output}",
-                    ComponentKey(metric_name, "output", output),
-                )
-                for output in (formula.outputs if formula else {})
-            ]
-            value_deps.extend((("rows", rows_key), ("context", context_key)))
-            value = _combine(value_key, demand_contract, value_deps, components)
-            components[value_key] = value
-            bindings[value_key] = tuple(value_deps)
+                ]
+                value_deps = [
+                    (
+                        f"metric-output:{output}",
+                        ComponentKey(metric_name, "output", output),
+                    )
+                    for output in (formula.outputs if formula else {})
+                ]
+                value_deps.extend((("rows", rows_key), ("context", context_key)))
+            for component, payload, deps in (
+                (rows_key, row_payload, row_deps),
+                (value_key, demand_contract, value_deps),
+            ):
+                result = _combine(component, payload, deps, components, reason=reason)
+                components[component] = result
+                bindings[component] = tuple(deps)
             row_dependencies.append((f"metric:{index}:rows", rows_key))
             value_dependencies.append((f"metric:{index}:value", value_key))
             if formula:
