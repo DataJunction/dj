@@ -950,15 +950,13 @@ def _opaque_dimension_output_dependencies(
         if not matching_dimensions:
             continue
         dimension = max(matching_dimensions, key=lambda name: (len(name), name))
-        attribute_path = reference[len(dimension) + 1 :].split(".")
-        if attribute_path:
-            attribute = attribute_path[0]
-            dependencies.add(
-                (
-                    f"opaque_dimension_output:{dimension}:{attribute}",
-                    ComponentKey(dimension, "output", attribute),
-                ),
-            )
+        attribute = reference[len(dimension) + 1 :].split(".", 1)[0]
+        dependencies.add(
+            (
+                f"opaque_dimension_output:{dimension}:{attribute}",
+                ComponentKey(dimension, "output", attribute),
+            ),
+        )
     return sorted(dependencies)
 
 
@@ -1057,13 +1055,10 @@ def _implicit_dimension_link_context(
             return ancestry_cache[node]
         if node in active:
             return None
-        spec = specs.get(node)
+        spec = specs[node]
         if isinstance(spec, SourceSpec):
             ancestry_cache[node] = frozenset({node})
             return ancestry_cache[node]
-        if spec is None:
-            ancestry_cache[node] = None
-            return None
         if node not in relation_cache:
             captured_parents, unresolved = _opaque_relation_references(spec)
             relation_cache[node] = (frozenset(captured_parents), unresolved)
@@ -1441,9 +1436,7 @@ def _bind_join_source(
         join_on = join.criteria.on if join.criteria is not None else None
         if join_on is None or not _simple_inner_join_predicate(join_on, source):
             raise _Unsupported("unsupported_join_predicate")
-        on_shape, dependencies, aggregate = _bind_expression(join_on, source)
-        if aggregate:
-            raise _Unsupported("unsupported_join_predicate")
+        on_shape, dependencies, _ = _bind_expression(join_on, source)
     return _BoundSource(
         source.provider,
         source.schema,
@@ -1660,8 +1653,6 @@ def _resolve_join_column(
     else:
         provider = _bound_join_column(column, source)
         path = parts[1:]
-    if not path:
-        raise _Unsupported("unresolved_or_ambiguous_column")
     matching_columns = [
         value
         for name, value in provider.schema.items()
