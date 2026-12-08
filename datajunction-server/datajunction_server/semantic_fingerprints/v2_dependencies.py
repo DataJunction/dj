@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 from datajunction_server.models.deployment import (
@@ -205,6 +206,32 @@ def _required_dimensions_contract(spec: MetricSpec) -> list[str]:
     return normalize_sequence(dimensions, preserve_order=False)
 
 
+@lru_cache(maxsize=1024)
+def _lossy_query_reason(text: str) -> str | None:
+    upper = text.upper()
+    if "." in text or any(clause in upper for clause in _LOSSY_CLAUSES):
+        tree = cached_definition_tree(text, "singleStatement")
+        if any(
+            token.type in _LOSSY_TOKENS for token in tree.parser.getTokenStream().tokens
+        ):
+            return "unsupported_query_modifier"
+        pending = [tree]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, SqlBaseParser.TrimContext) and node.trimStr:
+                return "unsupported_query_modifier"
+            if isinstance(node, SqlBaseParser.DereferenceContext) and not isinstance(
+                node.base,
+                (
+                    SqlBaseParser.ColumnReferenceContext,
+                    SqlBaseParser.DereferenceContext,
+                ),
+            ):
+                return "unsupported_expression_shape"
+            pending.extend(getattr(node, "children", None) or ())
+    return None
+
+
 def _parse_query(spec: NodeSpec) -> ast.Query:
     text = getattr(spec, "rendered_query", None)
     if not text:
@@ -215,20 +242,9 @@ def _parse_query(spec: NodeSpec) -> ast.Query:
         raise _Unsupported("query_parse_failure") from exc
     if not isinstance(query, ast.Query):
         raise _Unsupported("unsupported_query_shape")
-    upper = text.upper()
-    if any(clause in upper for clause in _LOSSY_CLAUSES):
-        tree = cached_definition_tree(text, "singleStatement")
-        if any(
-            token.type in _LOSSY_TOKENS for token in tree.parser.getTokenStream().tokens
-        ):
-            raise _Unsupported("unsupported_query_modifier")
-        if "TRIM" in upper:
-            pending = [tree]
-            while pending:
-                node = pending.pop()
-                if isinstance(node, SqlBaseParser.TrimContext) and node.trimStr:
-                    raise _Unsupported("unsupported_query_modifier")
-                pending.extend(getattr(node, "children", None) or ())
+    reason = _lossy_query_reason(text)
+    if reason is not None:
+        raise _Unsupported(reason)
     return query
 
 
@@ -238,12 +254,9 @@ def _parse_opaque_query(spec: NodeSpec) -> ast.Query:
     if not text:
         raise _Unsupported("query_missing")
     try:
-        tree = cached_definition_tree(text, "singleStatement")
+        cached_definition_tree(text, "singleStatement")
     except SqlParsingError as exc:
         raise _Unsupported("query_parse_failure") from exc
-    tokens = tree.parser.getTokenStream().tokens
-    if not any(token.channel == 0 and token.type != -1 for token in tokens):
-        raise _Unsupported("query_parse_failure")
     try:
         query = spec.query_ast
     except (DJParseException, TypeError, ValueError) as exc:
@@ -288,7 +301,6 @@ def _visible_cte_names(node: object) -> set[str]:
             declared_names.update(
                 named_query.name.getText().strip('`"').casefold()
                 for named_query in ctes.namedQuery()
-                if named_query.name is not None
             )
     return {
         name
@@ -316,8 +328,7 @@ def _cte_reference_status(node: object, name: str) -> str:
         matching_indexes = [
             index
             for index, named_query in enumerate(named_queries)
-            if named_query.name
-            and named_query.name.getText().strip('`"').casefold() == name.casefold()
+            if named_query.name.getText().strip('`"').casefold() == name.casefold()
         ]
         if not matching_indexes:
             continue
@@ -349,10 +360,8 @@ def _opaque_relation_references(
         if not isinstance(node, SqlBaseParser.TableNameContext):
             continue
         identifier = node.multipartIdentifier()
-        if identifier is None:
-            return relations, True
         parts = [part.getText().strip('`"') for part in identifier.parts]
-        if not parts or any(not part for part in parts):
+        if any(not part for part in parts):
             return relations, True
         reference = ".".join(parts)
         if len(parts) == 1:
@@ -376,13 +385,10 @@ def _opaque_sql_references(
         return set(), set(), True
     relations, unresolved = _opaque_relation_references(spec, nodes)
 
-    def columns_for(name: str) -> tuple[ColumnSpec, ...] | None:
+    def columns_for(name: str) -> tuple[ColumnSpec, ...]:
         if schemas is not None and name in schemas:
             return schemas[name]
-        node_spec = specs.get(name)
-        if node_spec is None:
-            return None
-        return _declared_columns(node_spec)
+        return _declared_columns(specs[name])
 
     table_bindings: dict[
         int,
@@ -402,8 +408,6 @@ def _opaque_sql_references(
             ):
                 continue
             sequence = node.namedExpressionSeq()
-            if sequence is None:
-                continue
             for expression in sequence.namedExpression():
                 if expression.name is not None:
                     names.add(expression.name.getText().strip('`"').casefold())
@@ -428,22 +432,16 @@ def _opaque_sql_references(
     for node in nodes:
         if not isinstance(node, SqlBaseParser.TableNameContext):
             continue
-        query = next(iter(_query_contexts(node)), None)
-        if query is None:
-            continue
+        table_query = next(iter(_query_contexts(node)))
         identifier = node.multipartIdentifier()
-        if identifier is None:
-            continue
         parts = [part.getText().strip('`"') for part in identifier.parts]
-        if not parts:
-            continue
         reference = ".".join(parts)
         cte_reference = len(parts) == 1 and parts[0].casefold() in _visible_cte_names(
             node,
         )
         provider = None if cte_reference else _resolve_node_name(reference, specs)
         provider_key = (
-            f"cte:{id(query)}:{reference.casefold()}"
+            f"cte:{id(table_query)}:{reference.casefold()}"
             if cte_reference
             else provider or f"external:{reference.casefold()}"
         )
@@ -457,7 +455,7 @@ def _opaque_sql_references(
             alias = table_alias.strictIdentifier().getText().strip('`"').casefold()
             aliases.add((alias,))
         for alias in aliases:
-            table_bindings.setdefault(id(query), []).append(
+            table_bindings.setdefault(id(table_query), []).append(
                 (alias, provider_key, columns),
             )
 
@@ -597,9 +595,6 @@ def _opaque_sql_references(
         if input_struct is not None:
             unresolved = unresolved or not input_struct
             continue
-        if path[0].casefold() in _visible_cte_names(node):
-            continue
-
         reference = ".".join(path)
         lowered_reference = reference.casefold()
         matches = [
@@ -617,12 +612,9 @@ def _opaque_sql_references(
             )
             attribute_path = path[len(alias.split(".")) :]
             dimension_columns = columns_for(dimension)
-            if (
-                not attribute_path
-                or dimension_columns is None
-                or attribute_path[0].casefold()
-                not in {column.name.casefold() for column in dimension_columns}
-            ):
+            if attribute_path[0].casefold() not in {
+                column.name.casefold() for column in dimension_columns
+            }:
                 unresolved = True
                 continue
             dimension_references.add(f"{dimension}.{'.'.join(attribute_path)}")
@@ -822,68 +814,10 @@ def _add_filter_parents(
     return unresolved
 
 
-def _bound_struct_references(
-    query: ast.Query,
-    specs: Mapping[str, NodeSpec],
-    schemas: Mapping[str, tuple[ColumnSpec, ...]] | None,
-) -> set[str]:
-    """Find qualified struct paths whose first field belongs to an input schema."""
-    cte_names = {cte.alias_or_name.identifier().casefold() for cte in query.ctes}
-    relations: list[tuple[set[tuple[str, ...]], set[str]]] = []
-    for table in query.find_all(ast.Table):
-        reference = table.identifier(quotes=False)
-        if table.name.identifier().casefold() in cte_names:
-            continue
-        provider = _resolve_node_name(reference, specs)
-        if provider is None:
-            continue
-        columns = (schemas or {}).get(provider)
-        if columns is None:
-            provider_spec = specs[provider]
-            columns = (
-                tuple(provider_spec.columns or ())
-                if isinstance(provider_spec, SourceSpec)
-                else _declared_columns(provider_spec)
-            )
-        column_names = {column.name.casefold() for column in columns}
-        aliases = {
-            tuple(alias.casefold().split("."))
-            for alias in (reference, provider, table.name.name)
-        }
-        if table.alias is not None:
-            aliases.add((table.alias.name.casefold(),))
-        relations.append((aliases, column_names))
-
-    bound: set[str] = set()
-    for column in query.find_all(ast.Column):
-        if not column.namespace:
-            continue
-        parts = tuple(part.name.casefold() for part in column.namespace)
-        candidate = ".".join(part.name for part in column.namespace)
-        if _resolve_node_name(candidate, specs) is not None:
-            continue
-        for aliases, column_names in relations:
-            if any(
-                len(alias) < len(parts)
-                and parts[: len(alias)] == alias
-                and parts[len(alias)] in column_names
-                for alias in aliases
-            ):
-                bound.add(candidate)
-                break
-        else:
-            if len(relations) == 1 and parts[0] in relations[0][1]:
-                bound.add(candidate)
-            elif sum(parts[0] in names for _, names in relations) == 1:
-                bound.add(candidate)
-    return bound
-
-
 def _fallback_parent_names(
     spec: NodeSpec,
     specs: Mapping[str, NodeSpec],
     query: ast.Query | None,
-    schemas: Mapping[str, tuple[ColumnSpec, ...]] | None = None,
     opaque_relations: Iterable[str] = (),
     opaque_dimension_references: Iterable[str] = (),
     opaque_references_unresolved: bool = False,
@@ -892,7 +826,11 @@ def _fallback_parent_names(
     parents: set[str] = set()
     unresolved = opaque_references_unresolved
     for reference in opaque_relations:
-        unresolved = _add_parent_reference(reference, specs, parents) or unresolved
+        parent = _resolve_node_name(reference, specs)
+        if parent is None:
+            unresolved = True
+        else:
+            parents.add(parent)
 
     if isinstance(spec, CubeSpec):
         for reference in [*spec.rendered_metrics, *spec.rendered_dimensions]:
@@ -908,29 +846,19 @@ def _fallback_parent_names(
         )
         return parents, unresolved
 
-    if query is not None:
-        try:
-            from datajunction_server.internal.deployment.utils import (
-                extract_dimension_attribute_nodes,
-                extract_upstream_candidates,
-            )
-
-            candidates = extract_upstream_candidates(
-                query,
-                is_metric=isinstance(spec, MetricSpec),
-            )
-            bound_structs = _bound_struct_references(query, specs, schemas)
-            if query.select.from_ is not None:
-                candidates.update(extract_dimension_attribute_nodes(query))
-            candidates.update(opaque_dimension_references)
-            for candidate in candidates:
-                if candidate in bound_structs:
-                    continue
-                unresolved = (
-                    _add_parent_reference(candidate, specs, parents) or unresolved
-                )
-        except (DJParseException, TypeError, ValueError):
-            unresolved = True
+    candidates = set(opaque_dimension_references)
+    if (
+        isinstance(spec, MetricSpec)
+        and query is not None
+        and query.select.from_ is None
+    ):
+        candidates.update(
+            column.identifier()
+            for column in query.find_all(ast.Column)
+            if column.namespace
+        )
+    for candidate in candidates:
+        unresolved = _add_parent_reference(candidate, specs, parents) or unresolved
 
     if isinstance(spec, MetricSpec):
         requirements = _effective_filter_requirements(spec)
@@ -986,8 +914,6 @@ def _metric_context_references(spec: NodeSpec) -> tuple[str, ...]:
     }
     requirements = _effective_filter_requirements(spec)
     for requirement in requirements:
-        if not requirement.default:
-            continue
         try:
             query = parse(f"SELECT 1 WHERE ({requirement.default})")
         except (DJParseException, TypeError, ValueError):
@@ -1359,7 +1285,6 @@ def _opaque_definitions(
         spec,
         specs,
         query,
-        schema_cache,
         opaque_relations,
         opaque_dimension_references,
         opaque_references_unresolved,
@@ -1552,7 +1477,7 @@ def _query_definitions(
             dependencies = [*dependencies, ("opaque_projection", opaque)]
         aggregate_query = aggregate_query or aggregate
         output_dependencies = list(dependencies)
-        if aggregate:
+        if aggregate or conservative_projection:
             output_dependencies.append(("input_rows", input_rows))
         declared = next(
             (column for column in _declared_columns(spec) if column.name == output),

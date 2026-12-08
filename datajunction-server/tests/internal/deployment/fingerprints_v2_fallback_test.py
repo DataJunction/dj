@@ -186,3 +186,49 @@ def test_unparseable_query_and_missing_required_parent_are_unknown():
     )
     missing_result = _results(_snapshot(source, metric))
     assert _full(missing_result, "ns.metric").fingerprint == "unknown"
+
+
+@pytest.mark.parametrize(
+    "expression",
+    ["MEDIAN(amount)", "unknown_udf(amount)", "unknown_udf(SUM(amount))"],
+)
+def test_unknown_function_outputs_track_local_filters(expression):
+    source = _source()
+    results = [
+        _results(
+            _snapshot(
+                source,
+                TransformSpec(
+                    name="ns.project",
+                    query=f"SELECT {expression} AS value FROM ns.source WHERE amount > {limit}",
+                ),
+                MetricSpec(name="ns.total", query="SELECT SUM(value) FROM ns.project"),
+            ),
+        )
+        for limit in (0, 10)
+    ]
+
+    for key in (
+        ComponentKey("ns.project", "output", "value"),
+        ComponentKey("ns.total", "full"),
+    ):
+        assert (
+            compare_components(*(result[key.token] for result in results)) == "changed"
+        )
+
+
+@pytest.mark.parametrize("table", ["ns.source.missing", "ns.missing", "missing"])
+def test_missing_relations_cannot_bind_to_captured_node_prefixes(table):
+    result = _results(
+        _snapshot(
+            _source(),
+            TransformSpec(
+                name="ns.project",
+                query=f"SELECT amount FROM {table} GROUP BY amount",
+            ),
+        ),
+    )
+
+    full = _full(result, "ns.project")
+    assert full.fingerprint == "unknown"
+    assert compare_components(full, full) == "indeterminate"

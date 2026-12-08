@@ -1,7 +1,10 @@
 import asyncio
 
+import pytest
+
 from datajunction_server.models.deployment import (
     ColumnSpec,
+    MetricSpec,
     SourceSpec,
     TransformSpec,
 )
@@ -109,3 +112,65 @@ def test_try_cast_fallback_stays_unknown_when_a_relation_is_unresolved():
     result = _evaluate(fact, transform)
 
     assert result.nodes["ns.try_cast_missing_relation"].precision == "unknown"
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "items[0].{field}",
+        "s.items[0].{field}",
+        "STRUCT(2 AS foo, 7 AS bar).{field}",
+        "CAST(profile AS STRUCT<foo:int,bar:int>).{field}",
+        "CASE WHEN TRUE THEN profile ELSE profile END /* field */ .{field}",
+    ],
+)
+def test_dereference_fields_lost_by_ast_change_outputs_and_consumers(expression):
+    source = _source(
+        "ns.source",
+        "source",
+        [
+            ("items", "array<struct<foo:int,bar:int>>"),
+            ("profile", "struct<foo:int,bar:int>"),
+        ],
+    )
+    metric = MetricSpec(name="ns.total", query="SELECT SUM(value) FROM ns.project")
+    results = [
+        _evaluate(
+            source,
+            TransformSpec(
+                name="ns.project",
+                query=f"SELECT {expression.format(field=field)} AS value FROM ns.source s",
+                columns=[ColumnSpec(name="value", type="int")],
+            ),
+            metric,
+        )
+        for field in ("foo", "bar")
+    ]
+
+    assert results[0].nodes["ns.project"].precision == "conservative"
+    for node, component in (("ns.project", "value"), ("ns.total", "ns_DOT_total")):
+        before, after = (result.nodes[node] for result in results)
+        assert (
+            compare_components(before.outputs[component], after.outputs[component])
+            == "changed"
+        )
+        assert compare_components(before.full, after.full) == "changed"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "WITH c AS (SELECT profile FROM ns.source) SELECT c.profile.country FROM c",
+        "SELECT u.profile.country FROM (SELECT profile FROM ns.source) AS u",
+    ],
+)
+def test_local_struct_paths_use_scoped_inputs_and_track_parent_changes(query):
+    source = _source("ns.source", "before", [("profile", "struct<country:string>")])
+    project = TransformSpec(name="ns.project", query=query)
+    before = _evaluate(source, project).nodes["ns.project"]
+    after = _evaluate(source.model_copy(update={"table": "after"}), project).nodes[
+        "ns.project"
+    ]
+
+    assert before.precision == "conservative"
+    assert compare_components(before.full, after.full) == "changed"
