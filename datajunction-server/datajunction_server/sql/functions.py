@@ -1993,7 +1993,7 @@ class BoolOr(Function):
 
 
 @BoolOr.register  # type: ignore
-def infer_type(arg: ct.BooleanType) -> ct.BooleanType:
+def infer_type(arg: ct.BooleanType | ct.NullType) -> ct.BooleanType:
     return ct.BooleanType()
 
 
@@ -2005,7 +2005,7 @@ class BoolAnd(Function):
 
 
 @BoolAnd.register  # type: ignore
-def infer_type(arg: ct.BooleanType) -> ct.BooleanType:
+def infer_type(arg: ct.BooleanType | ct.NullType) -> ct.BooleanType:
     return ct.BooleanType()
 
 

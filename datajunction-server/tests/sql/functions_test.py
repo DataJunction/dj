@@ -99,6 +99,11 @@ class TestBooleanAggregates:
         assert expression.is_aggregation()
         assert expression.type == IntegerType()
 
+    def test_null_input_returns_boolean(self, name: str) -> None:
+        expression = parse(f"SELECT {name}(NULL)").select.projection[0]
+        assert isinstance(expression, ast.Function)
+        assert expression.type == BooleanType()
+
     @pytest.mark.parametrize("arg_type", [IntegerType(), StringType()])
     def test_non_boolean_input_is_rejected(
         self,
