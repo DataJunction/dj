@@ -1985,6 +1985,30 @@ def infer_type(arg1: ct.ColumnType, arg2: ct.ColumnType) -> ct.ColumnType:
     return ct.BooleanType()
 
 
+class BoolOr(Function):
+    """Return true if any non-null input is true; null for no non-null inputs."""
+
+    is_aggregation = True
+    dialects = [Dialect.SPARK, Dialect.TRINO]
+
+
+@BoolOr.register  # type: ignore
+def infer_type(arg: ct.BooleanType) -> ct.BooleanType:
+    return ct.BooleanType()
+
+
+class BoolAnd(Function):
+    """Return true if all non-null inputs are true; null for no non-null inputs."""
+
+    is_aggregation = True
+    dialects = [Dialect.SPARK, Dialect.TRINO]
+
+
+@BoolAnd.register  # type: ignore
+def infer_type(arg: ct.BooleanType) -> ct.BooleanType:
+    return ct.BooleanType()
+
+
 class Every(Function):
     """
     every(expr) - Returns true if all values are true.
