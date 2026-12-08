@@ -29,8 +29,11 @@ class MetricMetadata(Base):
         default=MetricDirection.NEUTRAL,
         nullable=True,
     )
+    # Stored as a plain VARCHAR holding the ``MetricUnit`` member name rather
+    # than as a native Postgres enum, so adding a unit doesn't need a
+    # migration. The Python enum still validates values on the way in and out.
     unit: Mapped[MetricUnit | None] = mapped_column(
-        Enum(MetricUnit),
+        Enum(MetricUnit, native_enum=False, length=255),
         default=MetricUnit.UNKNOWN,
         nullable=True,
     )
