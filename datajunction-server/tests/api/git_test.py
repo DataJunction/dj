@@ -49,6 +49,47 @@ def create_mock_tarball(files: dict[str, str]) -> bytes:
     return tar_buffer.read()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [None, 1, 2, 3])
+async def test_fetch_deployment_spec_fingerprint_version(version):
+    from pydantic import ValidationError
+
+    from datajunction_server.api.git_sync import _fetch_deployment_spec_from_git
+    from datajunction_server.models.deployment import DeploymentSpec
+
+    project_yaml = "namespace: example\n"
+    if version is not None:
+        project_yaml += f"semantic_fingerprint_version: {version}\n"
+    nested_version = 1 if version == 2 else 2
+    github = MagicMock()
+    github.download_archive = AsyncMock(
+        return_value=create_mock_tarball(
+            {
+                "nodes/dj.yaml": project_yaml,
+                "nodes/nested/dj.yaml": (
+                    f"semantic_fingerprint_version: {nested_version}\n"
+                ),
+            },
+        ),
+    )
+    payload = await _fetch_deployment_spec_from_git(
+        github,
+        "myorg/myrepo",
+        "abc123",
+        "nodes",
+        "example",
+    )
+    if version == 3:
+        with pytest.raises(ValidationError, match="semantic_fingerprint_version"):
+            DeploymentSpec(**payload)
+    else:
+        assert DeploymentSpec(**payload).semantic_fingerprint_version == (version or 1)
+    if version is None:
+        assert "semantic_fingerprint_version" not in payload
+    else:
+        assert payload["semantic_fingerprint_version"] == version
+
+
 class TestNamespaceGitConfig:
     """Tests for namespace git configuration endpoints."""
 
