@@ -186,9 +186,14 @@ def _try_add_dim_to_ctx(
 
     Helper used by add_dimensions_from_metric_expressions to deduplicate logic.
     """
-    if not full_name or SEPARATOR not in full_name or full_name in existing_dims:
+    if not full_name or SEPARATOR not in full_name:
         return
     if full_name in ctx.metrics:  # pragma: no cover
+        return
+    # An expression needs this dimension in the grouped output, even when a
+    # filter already added it solely to restrict the input rows.
+    ctx.filter_dimensions.discard(full_name)
+    if full_name in existing_dims:
         return
     logger.info("[BuildV3] Auto-adding dimension %s from %s", full_name, log_source)
     ctx.dimensions.append(full_name)

@@ -1538,6 +1538,67 @@ async def test_group_limit_required_grain_ranking_order_and_having(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("group_others", [False, True])
+@pytest.mark.parametrize("filtered", [False, True])
+async def test_group_limit_rejects_window_ranking_with_required_order_dimension(
+    client: AsyncClient,
+    group_others,
+    filtered,
+):
+    """A filter must not hide the window's intrinsic grain from the guard."""
+    await _setup_cube(client)
+    await _expect(
+        await client.post(
+            "/nodes/metric/",
+            json={
+                "name": "sem.cumulative_sales",
+                "description": "Cumulative sales ordered by region ID",
+                "mode": "published",
+                "query": (
+                    "SELECT SUM(sem.total_amount) OVER "
+                    "(ORDER BY sem.region.region_id "
+                    "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
+                ),
+                "required_dimensions": ["sem.region.region_id"],
+            },
+        ),
+        200,
+        201,
+    )
+    # Explore exposes the new metric without changing the cube definition.
+    response = await _expect(
+        await client.post(
+            "/semantic/views/@explore:sem/sql",
+            json={
+                "query": {
+                    "metrics": ["sem.total_amount"],
+                    "dimensions": ["sem.region.region_name"],
+                    "filters": (
+                        [
+                            {
+                                "column": "sem.region.region_id",
+                                "operator": "BETWEEN",
+                                "value": [1, 2],
+                            },
+                        ]
+                        if filtered
+                        else []
+                    ),
+                    "group_limit": {
+                        "dimensions": ["sem.region.region_name"],
+                        "metric": "sem.cumulative_sales",
+                        "top": 1,
+                        "group_others": group_others,
+                    },
+                },
+            },
+        ),
+        400,
+    )
+    assert "one row per requested dimension tuple" in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("group_others", [False, True])
 @pytest.mark.parametrize("ranked_dimensions", [[], ["sem.country", "sem.day"]])
 async def test_group_limit_rejects_ranking_at_a_different_grain(
     ranked_dimensions,

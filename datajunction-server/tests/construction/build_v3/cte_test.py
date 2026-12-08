@@ -1091,7 +1091,11 @@ class TestAutoAddedDimensionRoles:
     def _ctx(dimensions: list[str]):
         from types import SimpleNamespace
 
-        return SimpleNamespace(metrics=[], dimensions=list(dimensions))
+        return SimpleNamespace(
+            metrics=[],
+            dimensions=list(dimensions),
+            filter_dimensions=set(),
+        )
 
     def test_named_role_is_not_covered_by_the_bare_ref(self):
         from datajunction_server.construction.build_v3.utils import (
