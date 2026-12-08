@@ -1666,6 +1666,10 @@ async def _load_explore_view(
             joinedload(Node.current).options(
                 noload("*"),
                 joinedload(NodeRevision.catalog).selectinload(Catalog.engines),
+                # SQL generation reuses these revisions through the session's
+                # identity map. Keep required grain loaded rather than marking
+                # the relationship empty via noload("*").
+                selectinload(NodeRevision.required_dimensions),
                 selectinload(NodeRevision.columns).options(
                     noload("*"),
                     selectinload(Column.attributes).joinedload(
@@ -2206,6 +2210,11 @@ async def _build_ranked_groups_sql(
         + [f"{dim} ASC" for dim in group_limit.dimensions],
         limit=group_limit.top,
         endpoint="/semantic-layer/views/sql/group-limit",
+        # Recompute from metric components at the group grain, rather than
+        # ranking required-dimension rows or summing already-computed metrics.
+        # Dimensions intrinsic to expressions (e.g. window ORDER BY) remain
+        # enforced and are checked below.
+        include_required_dimensions=False,
     )
     ranked_dimensions = [
         col.semantic_name for col in ranked.columns if col.semantic_type == "dimension"

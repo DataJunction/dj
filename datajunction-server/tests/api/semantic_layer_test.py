@@ -1301,6 +1301,239 @@ async def test_group_limit_builds_metrics_used_by_ranking_filters(override):
     ]
     assert generate.await_args.kwargs["filters"] == ["sem.average_amount > 10"]
     assert generate.await_args.kwargs["orderby"][0] == "sem.total_amount DESC"
+    assert generate.await_args.kwargs["include_required_dimensions"] is False
+
+
+async def _setup_required_grain_metrics(client, required_dimension="day"):
+    await _setup_cube(client)
+    await _expect(
+        await client.post(
+            "/nodes/source/",
+            json={
+                "name": "sem.daily_sales",
+                "description": "Sales observations by day",
+                "mode": "published",
+                "catalog": "semcat",
+                "schema_": "sem",
+                "table": "daily_sales",
+                "columns": [
+                    {"name": "day", "type": "int"},
+                    {"name": "country", "type": "string"},
+                    {"name": "amount", "type": "double"},
+                    {"name": "account_id", "type": "int"},
+                ],
+            },
+        ),
+        200,
+        201,
+    )
+    for column in ("day", "country"):
+        await _expect(
+            await client.post(
+                f"/nodes/sem.daily_sales/columns/{column}/attributes/",
+                json=[{"namespace": "system", "name": "dimension"}],
+            ),
+            200,
+            201,
+        )
+    for metric, expression in (
+        ("daily_total", "SUM(amount)"),
+        ("daily_average", "AVG(amount)"),
+        ("daily_accounts", "COUNT(DISTINCT account_id)"),
+    ):
+        await _expect(
+            await client.post(
+                "/nodes/metric/",
+                json={
+                    "name": f"sem.{metric}",
+                    "description": "Metric requiring daily output",
+                    "mode": "published",
+                    "query": f"SELECT {expression} FROM sem.daily_sales",
+                    "required_dimensions": [required_dimension],
+                },
+            ),
+            200,
+            201,
+        )
+    await _expect(
+        await client.post(
+            "/nodes/cube/",
+            json={
+                "name": "sem.daily_sales_cube",
+                "description": "Daily sales metrics",
+                "mode": "published",
+                "metrics": [
+                    "sem.daily_total",
+                    "sem.daily_average",
+                    "sem.daily_accounts",
+                ],
+                "dimensions": ["sem.daily_sales.country", "sem.daily_sales.day"],
+            },
+        ),
+        200,
+        201,
+    )
+    return "sem.daily_sales_cube"
+
+
+def _execute_required_grain_sql(sql):
+    import duckdb
+
+    with duckdb.connect() as connection:
+        connection.execute("ATTACH ':memory:' AS semcat")
+        connection.execute("CREATE SCHEMA semcat.sem")
+        connection.execute(
+            "CREATE TABLE semcat.sem.daily_sales(day INT, country VARCHAR, amount DOUBLE, account_id INT)",
+        )
+        # A has the largest individual day and mean of daily means. B has the
+        # largest period sum and weighted average. C repeats the same accounts
+        # across days, so summing daily distinct counts would wrongly rank it.
+        rows = (
+            [(1, "A", 100, 1)]
+            + [(2, "A", 0, 1)] * 9
+            + [(1, "B", 40, 2), (1, "B", 40, 3), (2, "B", 40, 4)]
+            + [(day, "C", 1, account) for day in (1, 2) for account in (5, 6)]
+        )
+        connection.executemany(
+            "INSERT INTO semcat.sem.daily_sales VALUES (?, ?, ?, ?)",
+            rows,
+        )
+        result = connection.execute(sql)
+        names = [column[0] for column in result.description]
+        return [dict(zip(names, row)) for row in result.fetchall()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("required_dimension", ["day", "sem.daily_sales.day"])
+@pytest.mark.parametrize("metric", ["daily_total", "daily_average", "daily_accounts"])
+@pytest.mark.parametrize("group_others", [False, True])
+async def test_group_limit_ranks_period_metric_with_required_daily_output(
+    client: AsyncClient,
+    metric,
+    required_dimension,
+    group_others,
+):
+    view = await _setup_required_grain_metrics(client, required_dimension)
+    response = await _expect(
+        await client.post(
+            f"/semantic/views/{view}/sql",
+            json={
+                "query": {
+                    "metrics": [f"sem.{metric}"],
+                    # Day is deliberately omitted: ordinary output must still add
+                    # it, while group selection must compute across both days.
+                    "dimensions": ["sem.daily_sales.country"],
+                    "filters": [
+                        {
+                            "column": "sem.daily_sales.day",
+                            "operator": "BETWEEN",
+                            "value": [1, 2],
+                        },
+                    ],
+                    "group_limit": {
+                        "dimensions": ["sem.daily_sales.country"],
+                        "top": 1,
+                        "group_others": group_others,
+                    },
+                },
+            },
+        ),
+        200,
+    )
+    rows = _execute_required_grain_sql(response.json()["sql"])
+    ranked = sorted(
+        (row for row in rows if row["country"] == "B"),
+        key=lambda row: row["day"],
+    )
+    expected = {
+        "daily_total": [80, 40],
+        "daily_average": [40, 40],
+        "daily_accounts": [2, 1],
+    }[metric]
+    assert [row["day"] for row in ranked] == [1, 2]
+    assert [row[metric] for row in ranked] == expected
+    assert {row["country"] for row in rows} == (
+        {"B", "Others"} if group_others else {"B"}
+    )
+    assert len(rows) == (4 if group_others else 2)
+    if group_others:
+        others = sorted(
+            (row for row in rows if row["country"] == "Others"),
+            key=lambda row: row["day"],
+        )
+        expected_others = {
+            "daily_total": [102, 2],
+            "daily_average": [34, 2 / 11],
+            "daily_accounts": [3, 3],
+        }[metric]
+        assert [row[metric] for row in others] == pytest.approx(expected_others)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("view", ["sem.daily_sales_cube", "@explore:sem"])
+async def test_group_limit_required_grain_uses_independent_ranking_filters(
+    client: AsyncClient,
+    view,
+):
+    await _setup_required_grain_metrics(client)
+    response = await _expect(
+        await client.post(
+            f"/semantic/views/{view}/sql",
+            json={
+                "query": {
+                    "metrics": ["sem.daily_total"],
+                    "dimensions": ["sem.daily_sales.country"],
+                    "filters": [{"column": "sem.daily_sales.day", "value": 2}],
+                    "group_limit": {
+                        "dimensions": ["sem.daily_sales.country"],
+                        "top": 1,
+                        "filters": [{"column": "sem.daily_sales.day", "value": 1}],
+                    },
+                },
+            },
+        ),
+        200,
+    )
+    assert _execute_required_grain_sql(response.json()["sql"]) == [
+        {"country": "A", "day": 2, "daily_total": 0},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["ascending", "having"])
+async def test_group_limit_required_grain_ranking_order_and_having(
+    client: AsyncClient,
+    mode,
+):
+    view = await _setup_required_grain_metrics(client)
+    group_limit = {"dimensions": ["sem.daily_sales.country"], "top": 1}
+    if mode == "ascending":
+        group_limit["direction"] = "ASC"
+    else:
+        group_limit["filters"] = [
+            {
+                "type": "HAVING",
+                "column": "sem.daily_average",
+                "operator": "<",
+                "value": 30,
+            },
+        ]
+    response = await _expect(
+        await client.post(
+            f"/semantic/views/{view}/sql",
+            json={
+                "query": {
+                    "metrics": ["sem.daily_total"],
+                    "dimensions": ["sem.daily_sales.country"],
+                    "group_limit": group_limit,
+                },
+            },
+        ),
+        200,
+    )
+    rows = _execute_required_grain_sql(response.json()["sql"])
+    assert {row["country"] for row in rows} == ({"C"} if mode == "ascending" else {"A"})
+    assert {row["day"] for row in rows} == {1, 2}
 
 
 @pytest.mark.asyncio

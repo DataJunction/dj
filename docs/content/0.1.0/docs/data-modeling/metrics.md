@@ -461,6 +461,8 @@ required_dimensions: [default.product.category, default.date.quarter]
 
 When a metric has required dimensions, DJ will enforce that these dimensions are included in any query using this metric.
 
+Semantic Layer `group_limit` selection is computed independently of the displayed rows. Its ranking query recomputes the metric at `group_limit.dimensions`, while the displayed query retains the metric's required dimensions. For example, it can select countries by their total over a week and return the daily rows for those countries. Averages and distinct counts are computed from the underlying metric components, rather than by averaging daily averages or adding daily distinct counts. Dimensions intrinsic to metric expressions, such as a window's ordering dimension, still apply; DJ rejects a ranking that cannot produce one row per requested group.
+
 ### Metric Direction
 
 Indicate whether higher or lower values are "better" for the metric. This helps consumers understand how to interpret changes.

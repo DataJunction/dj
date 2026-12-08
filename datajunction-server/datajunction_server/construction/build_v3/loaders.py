@@ -529,7 +529,8 @@ async def load_nodes(ctx: BuildContext) -> None:
     # each have a same-named column on unrelated parents, and resolving
     # against the wrong one would silently misattribute the ref.
     resolved_required_dims: set[str] = set()
-    for metric_name in ctx.metrics:
+    required_metric_names = ctx.metrics if ctx.include_required_dimensions else []
+    for metric_name in required_metric_names:
         metric_node = ctx.nodes.get(metric_name)
         if not metric_node or not metric_node.current:
             continue

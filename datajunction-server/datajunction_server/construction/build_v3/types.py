@@ -61,6 +61,12 @@ class BuildContext:
     # Set to False when building SQL for materialization to avoid circular references
     use_materialized: bool = True
 
+    # Ordinary queries display the metric's declared required dimensions.
+    # Group ranking instead computes the metric at its explicitly requested
+    # group grain. Expression-derived dimensions and reaggregation rules still
+    # apply; this flag only controls the declared required dimensions.
+    include_required_dimensions: bool = True
+
     # Temporal filter settings for incremental materialization
     # Dict mapping column refs to partition objects from cube (e.g., {"v3.date.date_id": partition_obj})
     # When provided, temporal filters are pushed down to parent nodes via dimension links

@@ -3777,10 +3777,12 @@ class TestNonDecomposableMetrics:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("include_required_dimensions", [True, False])
     async def test_window_ranking_exposes_its_required_grain(
         self,
         client_with_build_v3,
         session,
+        include_required_dimensions,
     ):
         """The ranking guard can observe a window metric's added date grain."""
         response = await client_with_build_v3.post(
@@ -3805,6 +3807,7 @@ class TestNonDecomposableMetrics:
             dimensions=["v3.product.category"],
             dialect=Dialect.TRINO,
             use_materialized=False,
+            include_required_dimensions=include_required_dimensions,
         )
         assert {
             col.semantic_name
