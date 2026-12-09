@@ -969,7 +969,7 @@ def _resolve_higher_order_function(
     func: ast.Function,
     scope: "TypeScope",
 ) -> ColumnType | None:
-    """Infer the return type of higher-order functions (AGGREGATE, FILTER, TRANSFORM).
+    """Infer the return type of higher-order functions.
 
     These functions use lambda expressions whose parameters (c, acc, etc.) are
     not in the table scope, so the AST's built-in type inference fails.  We
@@ -990,6 +990,10 @@ def _resolve_higher_order_function(
         # finish lambda can transform it — but without resolving lambdas
         # the initial value is our best signal.
         return _resolve_expr_type(args[1], scope)
+
+    if name in ("EXISTS", "FORALL"):
+        # Predicate lambdas always produce a boolean
+        return BooleanType()
 
     if name == "FILTER" and len(args) >= 1:
         # FILTER(array, predicate) → same array type as input

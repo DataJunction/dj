@@ -18,8 +18,11 @@ from datajunction_server.sql.parsing.types import (
     DateType,
     DoubleType,
     IntegerType,
+    ListType,
+    NestedField,
     NullType,
     StringType,
+    StructType,
     TimestampType,
     UnknownType,
 )
@@ -1565,6 +1568,27 @@ class TestLambdaFunctions:
             source,
         )
         assert result.output_columns[0][0] == "doubled"
+
+    @pytest.mark.parametrize("func", ["EXISTS", "FORALL"])
+    def test_exists_and_forall_return_boolean(self, func):
+        """EXISTS/FORALL are boolean even when the lambda body can't be typed."""
+        ads = ListType(
+            element_type=StructType(
+                NestedField("ad_impression_id", StringType()),
+                NestedField("ad_break_location_ms", BigIntType()),
+            ),
+        )
+        source = _col_map(
+            ("default.plays", [("ad_instances", ads), ("end_sec", BigIntType())]),
+        )
+        result = validate_node_query(
+            f"SELECT {func}(p.ad_instances, x -> x.ad_impression_id IS NOT NULL "
+            "AND p.end_sec = FLOOR(CAST(x.ad_break_location_ms AS DOUBLE) / 1000.0)) "
+            "AS flag FROM default.plays AS p",
+            source,
+        )
+        assert result.errors == []
+        assert result.output_columns == [("flag", BooleanType())]
 
 
 class TestInlineTable:
