@@ -658,10 +658,12 @@ def test_build_synthetic_grain_group_skips_duplicate_internal_dimension():
     ctx = BuildContext(
         session=SimpleNamespace(),
         metrics=["balance"],
-        dimensions=["v3.date.date_id"],
+        dimensions=[],
         dialect=Dialect.DRUID,
     )
-    ctx.filter_dimensions = {"v3.date.date_id"}
+    from datajunction_server.construction.build_v3.types import DimensionUse
+
+    ctx.require_dimension("v3.date.date_id", DimensionUse.FILTER)
     ctx.nodes = {"balance": _metric_node("balance")}
     ctx.parent_map = {"balance": ["test.parent"]}
     cube = SimpleNamespace(

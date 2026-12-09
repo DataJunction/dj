@@ -9,6 +9,7 @@ from datajunction_server.construction.build_v3.filters import (
     dimension_ref_of_expression,
     parse_filter,
 )
+from datajunction_server.construction.build_v3.types import DimensionUse
 from datajunction_server.database.node import Node
 from datajunction_server.sql.parsing import ast
 from datajunction_server.utils import SEPARATOR
@@ -174,25 +175,15 @@ def iter_namespaced_columns(expr: ast.Expression) -> Iterator[NamespacedColumn]:
             )
 
 
-def _try_add_dim_to_ctx(
+def _require_dimension_ref(
     full_name: str,
     ctx: BuildContext,
-    existing_dims: set[str],
-    log_source: str,
+    use: DimensionUse,
 ) -> None:
-    """
-    Add a fully-qualified dimension ref to ctx.dimensions if not already there.
-    A ref with a different role is a different dimension.
-
-    Helper used by add_dimensions_from_metric_expressions to deduplicate logic.
-    """
-    if not full_name or SEPARATOR not in full_name or full_name in existing_dims:
+    """Register a namespaced dimension with its expression use, preserving roles."""
+    if not full_name or SEPARATOR not in full_name or full_name in ctx.metrics:
         return
-    if full_name in ctx.metrics:  # pragma: no cover
-        return
-    logger.info("[BuildV3] Auto-adding dimension %s from %s", full_name, log_source)
-    ctx.dimensions.append(full_name)
-    existing_dims.add(full_name)
+    ctx.require_dimension(full_name, use)
 
 
 def with_role(col: ast.Column, full_name: str) -> str:
@@ -225,7 +216,6 @@ def add_dimensions_from_metric_expressions(
     # Import here to avoid circular imports
     from datajunction_server.construction.build_v3.cte import get_column_full_name
 
-    existing_dims = set(ctx.dimensions)
     for metric_name, decomposed in decomposed_metrics.items():
         combiner_ast = decomposed.combiner_ast
         # A declared partition is carried as private grain, added after the
@@ -240,7 +230,18 @@ def add_dimensions_from_metric_expressions(
             full_name = with_role(col, get_column_full_name(col))
             if full_name in partition_dims:
                 continue
-            _try_add_dim_to_ctx(full_name, ctx, existing_dims, "metric expression")
+            # Raw aggregate arguments need joins/inputs, not output grouping.
+            use = DimensionUse.EXPRESSION
+            ancestor = col.parent
+            while ancestor is not None:
+                if (
+                    isinstance(ancestor, ast.Function)
+                    and ancestor.function().is_aggregation
+                ):
+                    use = DimensionUse.AGGREGATE_INPUT
+                    break
+                ancestor = ancestor.parent
+            _require_dimension_ref(full_name, ctx, use)
 
         # Also scan the original metric query for explicit window keys.
         # During decomposition, aggregation functions like SUM(...) OVER (ORDER BY dim)
@@ -255,16 +256,7 @@ def add_dimensions_from_metric_expressions(
                 for window_key in [*func.over.partition_by, *func.over.order_by]:
                     for col in window_key.find_all(ast.Column):
                         full_name = with_role(col, get_column_full_name(col))
-                        # Window keys require grouped output, even if a
-                        # filter already added the dimension. Aggregate inputs
-                        # found by the combiner scan can remain filter-only.
-                        ctx.filter_dimensions.discard(full_name)
-                        _try_add_dim_to_ctx(
-                            full_name,
-                            ctx,
-                            existing_dims,
-                            "metric window key",
-                        )
+                        _require_dimension_ref(full_name, ctx, DimensionUse.WINDOW)
 
 
 def extract_filter_dimension_refs(
@@ -369,7 +361,7 @@ def add_dimensions_from_filters(ctx: BuildContext) -> None:
 
     Dimensions referenced in filters but not in the GROUP BY dimensions are needed
     for filter resolution but should not appear in the output projection. These are
-    tracked in ctx.filter_dimensions.
+    tracked in ctx.input_dimensions.
 
     This function processes ALL filters (both dimension and metric filters) because
     it's called BEFORE filter classification. Metric filters that reference dimensions
@@ -389,6 +381,7 @@ def add_dimensions_from_filters(ctx: BuildContext) -> None:
     # which rejects them (v3 requires the fully-qualified node.column form).
     for full_name in extract_filter_dimension_refs(ctx.filters, include_bare=True):
         if full_name in existing_dims:
+            ctx.require_dimension(full_name, DimensionUse.FILTER)
             continue
 
         # Skip if this is a metric reference, not a dimension. Metrics in WHERE
@@ -417,8 +410,7 @@ def add_dimensions_from_filters(ctx: BuildContext) -> None:
                 "[BuildV3] Auto-adding filter-only dimension %s",
                 full_name,
             )
-            ctx.dimensions.append(full_name)
-            ctx.filter_dimensions.add(full_name)
+            ctx.require_dimension(full_name, DimensionUse.FILTER)
             existing_dims.add(full_name)
 
 

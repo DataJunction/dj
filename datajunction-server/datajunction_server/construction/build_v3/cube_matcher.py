@@ -1087,9 +1087,7 @@ def build_synthetic_grain_group(
     # (filter-only dimensions were added by add_dimensions_from_filters() in setup_build_context)
     dimension_aliases: dict[str, str] = {}
 
-    output_dimensions = [
-        dim for dim in ctx.dimensions if dim not in ctx.filter_dimensions
-    ]
+    output_dimensions = ctx.output_dimensions
     internal_reaggregate_dimensions = missing_reaggregate_dimensions(
         decomposed_metrics.values(),
         output_dimensions,

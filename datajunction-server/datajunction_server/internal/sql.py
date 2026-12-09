@@ -200,7 +200,6 @@ async def generate_metrics_sql(
     query_type: str | None = None,
     enforce_filter_requirements: bool = True,
     group_others: "GroupOthers | None" = None,
-    include_required_dimensions: bool = True,
 ) -> "BuildV3GeneratedSQL":
     """
     Shared core for the "generate SQL for specific metrics" flow, used by both the
@@ -223,8 +222,6 @@ async def generate_metrics_sql(
       - Check the metrics' filter requirements (in ``prepare_metrics_query``)
         unless ``enforce_filter_requirements`` is False. Distinct-value lookups
         pass False: their metrics only scope the query to a cube.
-      - Group ranking sets ``include_required_dimensions=False`` to recompute
-        metrics at the group grain without changing the displayed query grain.
     """
     # Imported lazily (like build_node_sql's build_v3 import below) to avoid an
     # import cycle: build_v3 pulls in modules that import this one.
@@ -280,7 +277,6 @@ async def generate_metrics_sql(
         matched_cube=matched_cube,
         query_parameters=query_parameters,
         group_others=group_others,
-        include_required_dimensions=include_required_dimensions,
     )
 
     elapsed_ms = (time.monotonic() - _t0) * 1000

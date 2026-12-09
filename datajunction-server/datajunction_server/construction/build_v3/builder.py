@@ -260,7 +260,6 @@ async def setup_build_context(
     matched_cube: NodeRevision | None = None,
     materialization_target: MaterializationTarget | None = None,
     combiner_dialect: Dialect | None = None,
-    include_required_dimensions: bool = True,
 ) -> BuildContext:
     """
     Create and initialize a BuildContext with all setup done.
@@ -283,9 +282,6 @@ async def setup_build_context(
         use_materialized: Whether to use materialized tables
         include_temporal_filters: Whether to include temporal partition filters from cube
         lookback_window: Lookback window for temporal filters
-        include_required_dimensions: Include metric-declared required dimensions
-            in the query grain. Group ranking disables this to aggregate metric
-            components at the group grain; expression-derived dimensions remain.
     Returns:
         Fully initialized BuildContext
     """
@@ -308,7 +304,6 @@ async def setup_build_context(
         combiner_dialect=combiner_dialect,
         materialization_target=materialization_target,
         use_materialized=use_materialized,
-        include_required_dimensions=include_required_dimensions,
         temporal_partition_columns=temporal_partition_columns or {},
         lookback_window=lookback_window,
     )
@@ -337,7 +332,8 @@ async def setup_build_context(
 
     # Add dimensions referenced in metric expressions (e.g., LAG ORDER BY)
     add_dimensions_from_metric_expressions(ctx, ctx.decomposed_metrics)
-    output_dimensions_after_expression_scan = list(ctx.dimensions)
+    resolution_dimensions_after_expression_scan = list(ctx.dimensions)
+    output_dimensions_after_expression_scan = ctx.output_dimensions
     internal_reaggregate_dimensions = missing_reaggregate_dimensions(
         ctx.decomposed_metrics.values(),
         output_dimensions_after_expression_scan,
@@ -373,7 +369,7 @@ async def setup_build_context(
         ):
             await load_nodes(ctx)
     finally:
-        ctx.dimensions = output_dimensions_after_expression_scan
+        ctx.dimensions = resolution_dimensions_after_expression_scan
 
     # Classify filters into dimension filters (WHERE) and metric filters (HAVING)
     # This MUST happen AFTER all nodes are loaded so we can correctly identify
@@ -553,7 +549,6 @@ async def build_metrics_sql(
     query_parameters: dict[str, Any] | None = None,
     lookback_window: str | None = None,
     group_others: GroupOthers | None = None,
-    include_required_dimensions: bool = True,
 ) -> GeneratedSQL:
     """
     Build metrics SQL for a set of metrics and dimensions.
@@ -562,10 +557,6 @@ async def build_metrics_sql(
     a missing required filter raises, and defaults are added. The warnings
     from that check come first in the result's warnings. Pass CheckedFilters
     when the check already ran.
-
-    Internal group-ranking queries can disable include_required_dimensions to
-    compute metrics at their requested group grain. Ordinary queries retain the
-    declared dimensions, and expression-derived grain is always preserved.
     """
     checked = (
         filters
@@ -585,7 +576,6 @@ async def build_metrics_sql(
         query_parameters=query_parameters,
         lookback_window=lookback_window,
         group_others=group_others,
-        include_required_dimensions=include_required_dimensions,
     )
     result.warnings = [*checked.warnings, *(result.warnings or [])]
     return result
@@ -604,7 +594,6 @@ async def _build_metrics_sql(
     query_parameters: dict[str, Any] | None = None,
     lookback_window: str | None = None,
     group_others: GroupOthers | None = None,
-    include_required_dimensions: bool = True,
 ) -> GeneratedSQL:
     """
     Build metrics SQL for a set of metrics and dimensions.
@@ -670,7 +659,6 @@ async def _build_metrics_sql(
         dialect=dialect,
         use_materialized=use_materialized,
         lookback_window=lookback_window,
-        include_required_dimensions=include_required_dimensions,
     )
 
     if group_others is not None:

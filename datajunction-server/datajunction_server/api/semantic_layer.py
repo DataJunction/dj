@@ -33,7 +33,7 @@ from pydantic import (  # pylint: disable=no-name-in-module
 )
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import joinedload, noload, selectinload
+from sqlalchemy.orm import raiseload, joinedload, selectinload
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect
 
@@ -1662,16 +1662,15 @@ async def _load_explore_view(
             NodeRevision.status == NodeStatus.VALID,
         )
         .options(
-            noload("*"),
+            # Discovery shares the session identity map with SQL generation.
+            # Leave unused metadata unloaded so the builder can fetch it;
+            # noload would cache empty relationships such as required_dimensions.
+            raiseload("*"),
             joinedload(Node.current).options(
-                noload("*"),
+                raiseload("*"),
                 joinedload(NodeRevision.catalog).selectinload(Catalog.engines),
-                # SQL generation reuses these revisions through the session's
-                # identity map. Keep required grain loaded rather than marking
-                # the relationship empty via noload("*").
-                selectinload(NodeRevision.required_dimensions),
                 selectinload(NodeRevision.columns).options(
-                    noload("*"),
+                    raiseload("*"),
                     selectinload(Column.attributes).joinedload(
                         ColumnAttribute.attribute_type,
                     ),
@@ -2210,11 +2209,6 @@ async def _build_ranked_groups_sql(
         + [f"{dim} ASC" for dim in group_limit.dimensions],
         limit=group_limit.top,
         endpoint="/semantic-layer/views/sql/group-limit",
-        # Recompute from metric components at the group grain, rather than
-        # ranking required-dimension rows or summing already-computed metrics.
-        # Dimensions intrinsic to expressions (e.g. window ORDER BY) remain
-        # enforced and are checked below.
-        include_required_dimensions=False,
     )
     ranked_dimensions = [
         col.semantic_name for col in ranked.columns if col.semantic_type == "dimension"
@@ -2224,7 +2218,9 @@ async def _build_ranked_groups_sql(
     ) != set(group_limit.dimensions):
         raise DJInvalidMetricQueryException(
             "GROUP_LIMIT ranking must produce one row per requested dimension "
-            "tuple; its output dimensions differ from group_limit.dimensions.",
+            "tuple; its output dimensions differ from group_limit.dimensions. "
+            "Required dimensions and window keys cannot be dropped. Use "
+            "group_limit.metric to select a metric defined at the ranking grain.",
         )
     return ranked
 

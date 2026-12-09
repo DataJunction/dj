@@ -2,11 +2,14 @@ import time
 
 import duckdb
 import pytest
+from sqlalchemy import inspect, select
+from sqlalchemy.orm import raiseload
 
 from datajunction_server.construction.build_v3.builder import build_metrics_sql
 from datajunction_server.construction.build_v3.group_others import GroupOthers
 from datajunction_server.construction.build_v3.types import ColumnMetadata, GeneratedSQL
 from datajunction_server.errors import DJInvalidMetricQueryException, ErrorCode
+from datajunction_server.database.node import NodeRevision
 from datajunction_server.models.dialect import Dialect
 from datajunction_server.sql.parsing.backends.antlr4 import parse
 
@@ -14,6 +17,45 @@ from . import assert_sql_equal
 
 
 class TestMetricsSQLBasic:
+    @pytest.mark.asyncio
+    async def test_required_grain_survives_earlier_partial_metadata_load(
+        self,
+        client_with_build_v3,
+        session,
+    ):
+        response = await client_with_build_v3.post(
+            "/nodes/metric/",
+            json={
+                "name": "v3.required_category_revenue",
+                "query": "SELECT SUM(line_total) FROM v3.order_details",
+                "mode": "published",
+                "required_dimensions": ["v3.product.category"],
+            },
+        )
+        assert response.status_code in (200, 201), response.json()
+        session.expire_all()
+        partial = (
+            await session.execute(
+                select(NodeRevision)
+                .where(NodeRevision.name == "v3.required_category_revenue")
+                .options(raiseload("*")),
+            )
+        ).scalar_one()
+        assert "required_dimensions" in inspect(partial).unloaded
+
+        result = await build_metrics_sql(
+            session,
+            metrics=["v3.required_category_revenue"],
+            dimensions=[],
+            use_materialized=False,
+            dialect=Dialect.TRINO,
+        )
+        assert {
+            column.semantic_name
+            for column in result.columns
+            if column.semantic_type == "dimension"
+        } == {"v3.product.category"}
+
     @pytest.mark.asyncio
     async def test_dimension_only_query_requires_dimensions(self, client_with_build_v3):
         response = await client_with_build_v3.get("/sql/dimensions/v3/")
@@ -3777,7 +3819,6 @@ class TestNonDecomposableMetrics:
         )
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("include_required_dimensions", [True, False])
     @pytest.mark.parametrize(
         "filters",
         [[], ["v3.date.date_id[order] BETWEEN 20240101 AND 20240131"]],
@@ -3786,7 +3827,6 @@ class TestNonDecomposableMetrics:
         self,
         client_with_build_v3,
         session,
-        include_required_dimensions,
         filters,
     ):
         """The ranking guard can observe a window metric's added date grain."""
@@ -3813,7 +3853,6 @@ class TestNonDecomposableMetrics:
             filters=filters,
             dialect=Dialect.TRINO,
             use_materialized=False,
-            include_required_dimensions=include_required_dimensions,
         )
         assert {
             col.semantic_name
@@ -3822,13 +3861,11 @@ class TestNonDecomposableMetrics:
         } == {"v3.product.category", "v3.date.date_id[order]"}
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("include_required_dimensions", [True, False])
     @pytest.mark.parametrize("ordered", [True, False])
     async def test_filtered_window_partitions_remain_grouped(
         self,
         client_with_build_v3,
         session,
-        include_required_dimensions,
         ordered,
     ):
         """A multi-value partition filter must retain independent window series."""
@@ -3855,7 +3892,6 @@ class TestNonDecomposableMetrics:
             filters=["v3.product.category IN ('A', 'B')"],
             dialect=Dialect.TRINO,
             use_materialized=False,
-            include_required_dimensions=include_required_dimensions,
         )
         assert {
             column.semantic_name

@@ -1301,7 +1301,6 @@ async def test_group_limit_builds_metrics_used_by_ranking_filters(override):
     ]
     assert generate.await_args.kwargs["filters"] == ["sem.average_amount > 10"]
     assert generate.await_args.kwargs["orderby"][0] == "sem.total_amount DESC"
-    assert generate.await_args.kwargs["include_required_dimensions"] is False
 
 
 async def _setup_required_grain_metrics(client, required_dimension="day"):
@@ -1321,13 +1320,14 @@ async def _setup_required_grain_metrics(client, required_dimension="day"):
                     {"name": "country", "type": "string"},
                     {"name": "amount", "type": "double"},
                     {"name": "account_id", "type": "int"},
+                    {"name": "currency", "type": "string"},
                 ],
             },
         ),
         200,
         201,
     )
-    for column in ("day", "country"):
+    for column in ("day", "country", "currency"):
         await _expect(
             await client.post(
                 f"/nodes/sem.daily_sales/columns/{column}/attributes/",
@@ -1341,20 +1341,24 @@ async def _setup_required_grain_metrics(client, required_dimension="day"):
         ("daily_average", "AVG(amount)"),
         ("daily_accounts", "COUNT(DISTINCT account_id)"),
     ):
-        await _expect(
-            await client.post(
-                "/nodes/metric/",
-                json={
-                    "name": f"sem.{metric}",
-                    "description": "Metric requiring daily output",
-                    "mode": "published",
-                    "query": f"SELECT {expression} FROM sem.daily_sales",
-                    "required_dimensions": [required_dimension],
-                },
-            ),
-            200,
-            201,
-        )
+        for name, required in (
+            (metric, [required_dimension]),
+            (metric.replace("daily_", "period_"), []),
+        ):
+            await _expect(
+                await client.post(
+                    "/nodes/metric/",
+                    json={
+                        "name": f"sem.{name}",
+                        "description": "Sales metric with explicit grain semantics",
+                        "mode": "published",
+                        "query": f"SELECT {expression} FROM sem.daily_sales",
+                        "required_dimensions": required,
+                    },
+                ),
+                200,
+                201,
+            )
     await _expect(
         await client.post(
             "/nodes/cube/",
@@ -1366,8 +1370,15 @@ async def _setup_required_grain_metrics(client, required_dimension="day"):
                     "sem.daily_total",
                     "sem.daily_average",
                     "sem.daily_accounts",
+                    "sem.period_total",
+                    "sem.period_average",
+                    "sem.period_accounts",
                 ],
-                "dimensions": ["sem.daily_sales.country", "sem.daily_sales.day"],
+                "dimensions": [
+                    "sem.daily_sales.country",
+                    "sem.daily_sales.day",
+                    "sem.daily_sales.currency",
+                ],
             },
         ),
         200,
@@ -1404,6 +1415,41 @@ def _execute_required_grain_sql(sql):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("view", ["sem.daily_sales_cube", "@explore:sem"])
+@pytest.mark.parametrize(
+    "required_dimension",
+    ["day", "sem.daily_sales.day", "currency"],
+)
+@pytest.mark.parametrize("group_others", [False, True])
+async def test_group_limit_rejects_collapsing_semantic_required_dimensions(
+    client: AsyncClient,
+    view,
+    required_dimension,
+    group_others,
+):
+    await _setup_required_grain_metrics(client, required_dimension)
+    response = await _expect(
+        await client.post(
+            f"/semantic/views/{view}/sql",
+            json={
+                "query": {
+                    "metrics": ["sem.daily_total"],
+                    "dimensions": ["sem.daily_sales.country"],
+                    "group_limit": {
+                        "dimensions": ["sem.daily_sales.country"],
+                        "top": 1,
+                        "group_others": group_others,
+                    },
+                },
+            },
+        ),
+        400,
+    )
+    assert "Required dimensions and window keys cannot be dropped" in response.text
+    assert "group_limit.metric" in response.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("required_dimension", ["day", "sem.daily_sales.day"])
 @pytest.mark.parametrize("metric", ["daily_total", "daily_average", "daily_accounts"])
 @pytest.mark.parametrize("group_others", [False, True])
@@ -1432,6 +1478,7 @@ async def test_group_limit_ranks_period_metric_with_required_daily_output(
                     ],
                     "group_limit": {
                         "dimensions": ["sem.daily_sales.country"],
+                        "metric": f"sem.{metric.replace('daily_', 'period_')}",
                         "top": 1,
                         "group_others": group_others,
                     },
@@ -1486,6 +1533,7 @@ async def test_group_limit_required_grain_uses_independent_ranking_filters(
                     "filters": [{"column": "sem.daily_sales.day", "value": 2}],
                     "group_limit": {
                         "dimensions": ["sem.daily_sales.country"],
+                        "metric": "sem.period_total",
                         "top": 1,
                         "filters": [{"column": "sem.daily_sales.day", "value": 1}],
                     },
@@ -1506,14 +1554,18 @@ async def test_group_limit_required_grain_ranking_order_and_having(
     mode,
 ):
     view = await _setup_required_grain_metrics(client)
-    group_limit = {"dimensions": ["sem.daily_sales.country"], "top": 1}
+    group_limit = {
+        "dimensions": ["sem.daily_sales.country"],
+        "metric": "sem.period_total",
+        "top": 1,
+    }
     if mode == "ascending":
         group_limit["direction"] = "ASC"
     else:
         group_limit["filters"] = [
             {
                 "type": "HAVING",
-                "column": "sem.daily_average",
+                "column": "sem.period_average",
                 "operator": "<",
                 "value": 30,
             },

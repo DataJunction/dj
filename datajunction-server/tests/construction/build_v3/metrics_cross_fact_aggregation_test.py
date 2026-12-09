@@ -145,11 +145,14 @@ def compile_groups(groups, metrics, dimensions=("day",), filter_dimensions=()):
     ctx = BuildContext(
         session=None,
         metrics=list(metrics),
-        dimensions=refs,
+        dimensions=[ref for ref in refs if ref not in filter_dimensions],
         dialect=Dialect.DUCKDB,
         nodes={name: m.metric_node for name, m in metrics.items()},
     )
-    ctx.filter_dimensions = set(filter_dimensions)
+    from datajunction_server.construction.build_v3.types import DimensionUse
+
+    for dimension in filter_dimensions:
+        ctx.require_dimension(dimension, DimensionUse.FILTER)
     result = GeneratedMeasuresSQL(
         grain_groups=deepcopy(groups),
         dialect=Dialect.DUCKDB,

@@ -23,6 +23,7 @@ from datajunction_server.construction.build_v3.dimension_refs import (
 from datajunction_server.construction.build_v3.types import (
     BuildContext,
     DimensionRef,
+    DimensionUse,
     GrainGroup,
     JoinPath,
     ResolvedDimension,
@@ -719,7 +720,7 @@ def resolve_dimensions(
                 # this dim, but an upstream of the fact might — and if the
                 # upstream's FK is preserved on the parent's projection, the
                 # filter can be pushed down without any join.
-                if dim in ctx.filter_dimensions:
+                if dim in ctx.input_dimensions:
                     upstream_col = _resolve_filter_only_dim(
                         ctx,
                         parent_node,
@@ -900,7 +901,7 @@ def resolve_metric_expression_dimensions(
     This resolves each such dimension node as a *join-only* dimension (one per
     referenced node): it is joined and CTE-projected, but excluded from the
     SELECT projection and GROUP BY by registering its ref in
-    ``ctx.filter_dimensions``. The namespace rewrite in measures'
+    ``ctx.input_dimensions``. The namespace rewrite in measures'
     ``_resolve_dim_namespace_refs`` then resolves the reference to the join
     alias.
 
@@ -946,7 +947,7 @@ def resolve_metric_expression_dimensions(
 
             original_ref = f"{nc.node}{SEPARATOR}{nc.name}"
             # Join the dim, but keep it out of the projection and GROUP BY.
-            ctx.filter_dimensions.add(original_ref)
+            ctx.require_dimension(original_ref, DimensionUse.AGGREGATE_INPUT)
             extra.append(
                 ResolvedDimension(
                     original_ref=original_ref,
