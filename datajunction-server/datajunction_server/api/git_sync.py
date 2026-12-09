@@ -233,6 +233,7 @@ async def _fetch_deployment_spec_from_git(
         # Tags are declared in the project config file, keyed by name so a
         # later dj.yaml wins over an earlier one.
         tags: dict[str, dict] = {}
+        project_settings: dict = {}
         for yaml_file in files_dir.rglob("*.yaml"):
             if yaml_file.name == "dj.yaml":
                 try:
@@ -246,6 +247,13 @@ async def _fetch_deployment_spec_from_git(
                     )
                     continue
                 if isinstance(project_config, dict):
+                    if (
+                        yaml_file == files_dir / "dj.yaml"
+                        and "semantic_fingerprint_version" in project_config
+                    ):
+                        project_settings["semantic_fingerprint_version"] = (
+                            project_config["semantic_fingerprint_version"]
+                        )
                     for tag in project_config.get("tags") or []:
                         if isinstance(tag, dict) and tag.get("name"):
                             tags[tag["name"]] = tag
@@ -275,6 +283,7 @@ async def _fetch_deployment_spec_from_git(
     )
 
     return {
+        **project_settings,
         "namespace": namespace,
         "nodes": nodes,
         "tags": list(tags.values()),
