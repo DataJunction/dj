@@ -162,6 +162,10 @@ def test_dereference_fields_lost_by_ast_change_outputs_and_consumers(expression)
     [
         "WITH c AS (SELECT profile FROM ns.source) SELECT c.profile.country FROM c",
         "SELECT u.profile.country FROM (SELECT profile FROM ns.source) AS u",
+        "SELECT profile.country FROM (SELECT profile FROM ns.source) AS u",
+        "SELECT profile.country FROM (SELECT s.profile FROM ns.source s) AS u",
+        "SELECT profile.country FROM (SELECT profile AS profile FROM ns.source) AS u",
+        "SELECT profile.country FROM (SELECT * FROM ns.source) AS u",
     ],
 )
 def test_local_struct_paths_use_scoped_inputs_and_track_parent_changes(query):

@@ -87,6 +87,16 @@ def test_inline_and_function_relations_bind_their_alias(query, expected_unresolv
             True,
         ),
         (
+            "SELECT unknown_udf(profile.country) FROM "
+            "(SELECT profile AS other FROM ns.source) AS u",
+            True,
+        ),
+        (
+            "SELECT unknown_udf(profile.country) FROM "
+            "(SELECT COALESCE(profile, profile) FROM ns.source) AS u",
+            True,
+        ),
+        (
             "SELECT unknown_udf(u.profile.country) FROM "
             "(SELECT profile FROM ns.source)",
             True,

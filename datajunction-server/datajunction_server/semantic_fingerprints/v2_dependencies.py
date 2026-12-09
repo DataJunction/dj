@@ -396,6 +396,18 @@ def _opaque_sql_references(
     ] = {}
     derived_output_names: dict[str, set[str] | None] = {}
 
+    def column_path(node: object) -> list[str] | None:
+        if isinstance(node, SqlBaseParser.ColumnReferenceContext):
+            return [node.identifier().getText().strip('`"')]
+        if isinstance(node, SqlBaseParser.DereferenceContext):
+            base = node.primaryExpression()
+            prefix = column_path(base)
+            if prefix is None:
+                return None
+            return [*prefix, node.identifier().getText().strip('`"')]
+        children: list[object] = getattr(node, "children", None) or []
+        return column_path(children[0]) if len(children) == 1 else None
+
     def explicit_output_names(
         query: SqlBaseParser.QueryContext,
     ) -> set[str] | None:
@@ -415,6 +427,8 @@ def _opaque_sql_references(
                     expression.expression().getText() == "*"
                 ):
                     wildcard = True
+                elif path := column_path(expression.expression()):
+                    names.add(path[-1].casefold())
         return None if wildcard else names
 
     def add_local_relation_binding(
@@ -561,17 +575,6 @@ def _opaque_sql_references(
         canonical_name = name.casefold()
         dimension_names.setdefault(canonical_name, set()).add(name)
         dimension_names.setdefault(name.rsplit(".", 1)[-1].casefold(), set()).add(name)
-
-    def column_path(node: object) -> list[str] | None:
-        if isinstance(node, SqlBaseParser.ColumnReferenceContext):
-            return [node.identifier().getText().strip('`"')]
-        if isinstance(node, SqlBaseParser.DereferenceContext):
-            base = node.primaryExpression()
-            prefix = column_path(base)
-            if prefix is None:
-                return None
-            return [*prefix, node.identifier().getText().strip('`"')]
-        return None
 
     for node in nodes:
         if not isinstance(node, SqlBaseParser.DereferenceContext):
