@@ -123,6 +123,8 @@ _LOSSY_CLAUSES = ("TABLESAMPLE", "TRY_CAST", "FILTER", "NULLS", "TRIM")
 _LOSSY_TOKENS = frozenset(
     getattr(SqlBaseParser, clause) for clause in _LOSSY_CLAUSES if clause != "TRIM"
 )
+_MAX_CTE_EXPANDED_NODES = 4096
+_MAX_CTE_COUNT = 32
 _DimensionLink = DimensionJoinLinkSpec | DimensionReferenceLinkSpec
 _JoinColumnCache = dict[
     tuple[str, str, str, str],
@@ -145,11 +147,21 @@ class _Unsupported(ValueError):
 
 
 @dataclass(frozen=True)
+class _BoundOutput:
+    expression: object
+    dependencies: tuple[tuple[str, ComponentKey], ...]
+    expansion_cost: int
+
+
+@dataclass(frozen=True)
 class _BoundInput:
     provider: str
     schema: Mapping[str, ColumnSpec]
     aliases: frozenset[str]
     is_source: bool
+    output_bindings: Mapping[str, _BoundOutput] | None = None
+    row_dependencies: tuple[tuple[str, ComponentKey], ...] = ()
+    row_semantics: object | None = None
     semantic_columns: Mapping[str, str] | None = None
 
 
@@ -164,6 +176,7 @@ class _BoundSource:
     joins: tuple[dict[str, object], ...] = ()
     join_dependencies: tuple[tuple[str, ComponentKey], ...] = ()
     context_columns: Mapping[str, ComponentKey] | None = None
+    expansion_tracker: list[int] | None = None
     semantic_columns: Mapping[str, str] | None = None
 
     @property
@@ -1519,6 +1532,7 @@ def _bind_row_semantics(
     select: ast.Select,
     source: _BoundSource,
 ) -> tuple[dict[tuple[str, str, str, str], tuple[str, ComponentKey]], dict]:
+    """Bind clauses that determine which grouped or ungrouped rows exist."""
     dependencies: dict[
         tuple[str, str, str, str],
         tuple[str, ComponentKey],
@@ -1528,8 +1542,12 @@ def _bind_row_semantics(
         dependencies[(label, key.node, key.kind, key.field)] = (label, key)
 
     for index, provider in enumerate(source.providers):
-        label = "source_rows" if not source.is_joined else f"source_rows:{index}"
-        add(label, ComponentKey(provider.provider, "rows"))
+        if provider.row_semantics is not None:
+            for label, key in provider.row_dependencies:
+                add(f"input:{index}:{label}", key)
+        else:
+            label = "source_rows" if not source.is_joined else f"source_rows:{index}"
+            add(label, ComponentKey(provider.provider, "rows"))
     for label, key in source.join_dependencies:
         add(label, key)
 
@@ -1544,23 +1562,253 @@ def _bind_row_semantics(
         for label, key in where_dependencies:
             add(f"where:{label}", key)
 
-    row_payload: dict[str, object]
+    group_by_shapes = []
+    for expression in select.group_by or ():
+        if isinstance(expression, (ast.Number, ast.Wildcard)):
+            raise _Unsupported("unsupported_group_by")
+        shape, group_dependencies, aggregate = _bind_expression(expression, source)
+        if aggregate:
+            raise _Unsupported("unsupported_group_by")
+        group_by_shapes.append(shape)
+        for label, key in group_dependencies:
+            add(f"group:{label}", key)
+    group_by_shapes = sorted(
+        {canonical_json(shape): shape for shape in group_by_shapes}.values(),
+        key=canonical_json,
+    )
+
+    having_shape = None
+    if select.having is not None:
+        having_shape, having_dependencies, _ = _bind_expression(
+            select.having,
+            source,
+        )
+        for label, key in having_dependencies:
+            add(f"having:{label}", key)
+
+    inherited_rows = [
+        provider.row_semantics
+        for provider in source.providers
+        if provider.row_semantics is not None
+    ]
+    row_semantics: dict[str, object]
     if source.is_joined:
-        row_payload = {
+        row_semantics = {
             "sources": list(range(len(source.providers))),
             "joins": list(source.joins),
         }
     else:
-        row_payload = {"source": 0}
-    row_payload.update(
+        row_semantics = {
+            "source": ("cte_input" if inherited_rows else 0),
+        }
+    if inherited_rows:
+        row_semantics["inputs"] = inherited_rows
+    row_semantics.update(
         {
             "where": where_shape,
-            "group_by": [],
-            "having": None,
-            "grain": "source_rows",
+            "group_by": group_by_shapes,
+            "having": having_shape,
+            "grain": (
+                "grouped_rows"
+                if group_by_shapes
+                else "global_aggregate"
+                if select.having is not None
+                else "source_rows"
+            ),
         },
     )
-    return dependencies, row_payload
+    return dependencies, row_semantics
+
+
+def _compile_pass_through_ctes(
+    query: ast.Query,
+    specs: Mapping[str, NodeSpec],
+    snapshot: SemanticGraphSnapshot,
+    schemas: dict[str, tuple[ColumnSpec, ...]],
+    numeric_literals: Mapping[int, str],
+    expansion_tracker: list[int],
+) -> dict[str, _BoundInput]:
+    """Bind simple, ordered CTEs to their source outputs and row contracts."""
+    ctes = list(query.ctes or ())
+    if not ctes:
+        return {}
+    if len(ctes) > _MAX_CTE_COUNT:
+        raise _Unsupported("cte_count_limit")
+    declarations: list[tuple[ast.Query, str]] = []
+    for cte in ctes:
+        alias = cte.alias
+        if alias is None or alias.quote_style:
+            raise _Unsupported("unsupported_cte_declaration")
+        declarations.append((cte, alias.name.casefold()))
+    names = [name for _, name in declarations]
+    if len(set(names)) != len(names):
+        raise _Unsupported("unsupported_cte_declaration")
+
+    bindings: dict[str, _BoundInput] = {}
+    all_names = set(names)
+    for cte, cte_name in declarations:
+        if (
+            getattr(query, "recursive", False)
+            or cte.column_list
+            or cte.ctes
+            or not isinstance(cte.select, ast.Select)
+        ):
+            raise _Unsupported("unsupported_cte_shape")
+        select = cte.select
+        if (
+            select.quantifier
+            or select.group_by
+            or select.having
+            or select.lateral_views
+            or select.set_op
+            or select.limit
+            or select.offset
+            or select.hints
+            or (
+                select.organization
+                and (select.organization.order or select.organization.sort)
+            )
+            or any(
+                isinstance(expression, ast.Wildcard) for expression in select.projection
+            )
+        ):
+            raise _Unsupported("unsupported_cte_shape")
+        if select.from_ is None or len(select.from_.relations) != 1:
+            raise _Unsupported("unsupported_cte_source")
+        if any(
+            column.name.quote_style
+            or any(part.quote_style for part in column.namespace or ())
+            for column in select.find_all(ast.Column)
+        ):
+            raise _Unsupported("unsupported_cte_identifier")
+        relation = select.from_.relations[0]
+        if not isinstance(relation.primary, ast.Table) or relation.extensions:
+            raise _Unsupported("unsupported_cte_source")
+        reference = relation.primary.identifier(quotes=False)
+        if (
+            "." not in reference
+            and reference.casefold() in all_names
+            and reference.casefold() not in bindings
+        ):
+            raise _Unsupported("unsupported_cte_reference")
+        if "." not in reference and reference.casefold() in all_names:
+            if (
+                relation.primary.name.quote_style
+                or any(part.quote_style for part in relation.primary.namespace or ())
+                or (
+                    relation.primary.alias is not None
+                    and relation.primary.alias.quote_style
+                )
+            ):
+                raise _Unsupported("unsupported_cte_identifier")
+        source = _bind_source(
+            cte,
+            specs,
+            snapshot,
+            schemas,
+            numeric_literals,
+            bindings,
+            expansion_tracker if bindings else None,
+        )
+        output_names_list: list[str] = []
+        for index, projection in enumerate(select.projection):
+            expression = (
+                projection.child if isinstance(projection, ast.Alias) else projection
+            )
+            if isinstance(projection, (ast.Alias, ast.Column)):
+                output_alias = projection.alias
+            else:
+                output_alias = None
+            if output_alias is not None:
+                if output_alias.quote_style:
+                    raise _Unsupported("unsupported_cte_identifier")
+                output_names_list.append(output_alias.name)
+            elif isinstance(expression, ast.Column):
+                output_names_list.append(expression.name.name)
+            else:
+                raise _Unsupported("unsupported_cte_output_name")
+        output_names = tuple(output_names_list)
+        if (
+            not output_names
+            or len(output_names) != len(select.projection)
+            or len({output.casefold() for output in output_names}) != len(output_names)
+        ):
+            raise _Unsupported("unsupported_cte_outputs")
+
+        row_dependencies, row_semantics = _bind_row_semantics(select, source)
+        output_bindings = {}
+        output_schema = {}
+        for output_name, projection in zip(output_names, select.projection):
+            expression = (
+                projection.child if isinstance(projection, ast.Alias) else projection
+            )
+            expansion_cost = _cte_expression_expansion_cost(expression, source)
+            expression_shape, output_dependencies, aggregate = _bind_expression(
+                expression,
+                source,
+            )
+            if aggregate:
+                raise _Unsupported("unsupported_cte_aggregate")
+            output_bindings[output_name.casefold()] = _BoundOutput(
+                expression=expression_shape,
+                dependencies=tuple(output_dependencies),
+                expansion_cost=expansion_cost,
+            )
+            output_type = None
+            if isinstance(expression, ast.Column):
+                input_name = expression.name.name
+                input_column = next(
+                    (
+                        column
+                        for column in source.schema.values()
+                        if column.name.casefold() == input_name.casefold()
+                    ),
+                    None,
+                )
+                output_type = input_column.type if input_column else None
+            output_schema[output_name] = ColumnSpec(name=output_name, type=output_type)
+
+        prefixed_row_dependencies = tuple(
+            (f"cte:{label}", key) for label, key in row_dependencies.values()
+        )
+        bindings[cte_name] = _BoundInput(
+            provider="__inline_cte__",
+            schema=output_schema,
+            aliases=frozenset({cte_name}),
+            is_source=False,
+            output_bindings=output_bindings,
+            row_dependencies=prefixed_row_dependencies,
+            row_semantics=row_semantics,
+        )
+    return bindings
+
+
+def _cte_expression_expansion_cost(
+    expression: ast.Node,
+    source: _BoundSource,
+    tracker: list[int] | None = None,
+) -> int:
+    cost = 0
+    input_relation = source.providers[0]
+    outputs = input_relation.output_bindings
+    aliases = {alias.casefold() for alias in source.aliases}
+    for node in expression.flatten():
+        cost += 1
+        if not isinstance(node, ast.Column) or outputs is None:
+            continue
+        qualifier = ".".join(part.name for part in node.namespace or ())
+        if qualifier and qualifier.casefold() not in aliases:
+            continue
+        output = outputs.get(node.name.name.casefold())
+        if output is not None:
+            cost += output.expansion_cost - 1
+        if cost > _MAX_CTE_EXPANDED_NODES:
+            raise _Unsupported("cte_expansion_limit")
+    if tracker is not None:
+        tracker[0] += cost
+        if tracker[0] > _MAX_CTE_EXPANDED_NODES:
+            raise _Unsupported("cte_expansion_limit")
+    return cost
 
 
 def _opaque_query_tokens(text: str) -> list[str]:
@@ -1747,14 +1995,18 @@ def _bind_source(
     snapshot: SemanticGraphSnapshot,
     schemas: dict[str, tuple[ColumnSpec, ...]],
     numeric_literals: Mapping[int, str],
+    cte_bindings: Mapping[str, _BoundInput] | None = None,
+    expansion_tracker: list[int] | None = None,
 ) -> _BoundSource:
-    if query.ctes or not isinstance(query.select, ast.Select):
+    if not isinstance(query.select, ast.Select):
         raise _Unsupported("unsupported_query_shape")
     from_clause = query.select.from_
     if from_clause is None or len(from_clause.relations) != 1:
         raise _Unsupported("unsupported_from_expression")
     relation = from_clause.relations[0]
     if relation.extensions:
+        if query.ctes or cte_bindings:
+            raise _Unsupported("unsupported_cte_join")
         return _bind_join_source(query, specs, snapshot, schemas, numeric_literals)
     table = relation.primary
     if not isinstance(table, ast.Table):
@@ -1762,6 +2014,29 @@ def _bind_source(
     if table.column_list or table.path or table.dimension_link:
         raise _Unsupported("unsupported_table_modifier")
     reference = table.identifier(quotes=False)
+    cte = (
+        (cte_bindings or {}).get(reference.casefold()) if "." not in reference else None
+    )
+    if cte is not None:
+        if (
+            table.name.quote_style
+            or any(part.quote_style for part in table.namespace or ())
+            or (table.alias is not None and table.alias.quote_style)
+        ):
+            raise _Unsupported("unsupported_cte_identifier")
+        aliases = {table.name.name, reference, cte.provider}
+        if table.alias is not None:
+            aliases.add(table.alias.name)
+        binding = replace(cte, aliases=frozenset(alias.casefold() for alias in aliases))
+        return _BoundSource(
+            binding.provider,
+            binding.schema,
+            binding.aliases,
+            False,
+            numeric_literals,
+            (binding,),
+            expansion_tracker=expansion_tracker,
+        )
     provider = _resolve_node_name(reference, specs)
     if provider is None:
         raise _Unsupported("unresolved_source")
@@ -1775,6 +2050,7 @@ def _bind_source(
         frozenset(aliases),
         isinstance(specs[provider], SourceSpec),
         numeric_literals,
+        expansion_tracker=expansion_tracker,
         semantic_columns=_semantic_output_columns(provider, specs[provider]),
     )
 
@@ -1785,12 +2061,21 @@ def _bind_expression(
     *,
     allow_unknown_functions: bool = False,
 ) -> tuple[object, list[tuple[str, ComponentKey]], bool]:
+    if source.expansion_tracker is not None and any(
+        provider.output_bindings is not None for provider in source.providers
+    ):
+        _cte_expression_expansion_cost(
+            expression,
+            source,
+            source.expansion_tracker,
+        )
     dependencies: dict[str, ComponentKey] = {}
     aggregate = False
     numeric_literals = []
     row_count_wildcards: set[int] = set()
     bound_columns: dict[str, tuple[object, str]] = {}
     semantic_names: dict[str, str] = {}
+    inline_columns: dict[str, object] = {}
     joined = source.is_joined
     source_aliases = {alias.casefold() for alias in source.aliases}
     for node in expression.flatten():
@@ -1843,6 +2128,22 @@ def _bind_expression(
                 continue
             if joined:
                 provider, path, has_type = _resolve_join_column(node, source)
+                if provider.output_bindings is not None:
+                    if len(path) != 1:
+                        raise _Unsupported("unsupported_cte_column_path")
+                    if node.name.quote_style or any(
+                        part.quote_style for part in node.namespace or ()
+                    ):
+                        raise _Unsupported("unsupported_cte_identifier")
+                    output = provider.output_bindings.get(path[0].casefold())
+                    if output is None:
+                        raise _Unsupported("resolved_column_schema_missing")
+                    reference = reference_key
+                    inline_columns[reference] = output.expression
+                    dependencies.update(
+                        {f"cte:{label}": key for label, key in output.dependencies},
+                    )
+                    continue
                 if provider.is_source and not has_type:
                     raise _Unsupported("source_column_type_unavailable")
                 relation_index = _relation_index(source, provider)
@@ -1915,6 +2216,20 @@ def _bind_expression(
             if matched_name is None:
                 raise _Unsupported("resolved_column_schema_missing")
             input_relation = source.providers[0]
+            if input_relation.output_bindings is not None:
+                if node.name.quote_style or any(
+                    part.quote_style for part in node.namespace or ()
+                ):
+                    raise _Unsupported("unsupported_cte_identifier")
+                output = input_relation.output_bindings.get(matched_name.casefold())
+                if output is None:
+                    raise _Unsupported("resolved_column_schema_missing")
+                reference = reference_key
+                inline_columns[reference] = output.expression
+                dependencies.update(
+                    {f"cte:{label}": key for label, key in output.dependencies},
+                )
+                continue
             if (
                 input_relation.is_source
                 and _parsed_type(source.schema[matched_name].type) is None
@@ -1940,6 +2255,7 @@ def _bind_expression(
             "ast": _canonicalize_expression_ast(
                 expression,
                 bound_columns,
+                inline_columns,
                 require_bound=joined,
                 semantic_names=semantic_names,
             ),
@@ -1953,11 +2269,13 @@ def _bind_expression(
 def _canonicalize_expression_ast(
     expression: ast.Node,
     bound_columns: Mapping[str, tuple[object, str]],
+    inline_columns: Mapping[str, object] | None = None,
     *,
     require_bound: bool = False,
     semantic_names: Mapping[str, str] | None = None,
 ) -> object:
     """Serialize an expression after replacing relation names with bindings."""
+    inline_columns = inline_columns or {}
     semantic_names = semantic_names or {}
 
     def canonicalize(value: Any) -> Any:
@@ -1977,6 +2295,9 @@ def _canonicalize_expression_ast(
             fields.pop(field, None)
         if value["type"] == "Column":
             reference = _serialized_column_reference(value)
+            inline = inline_columns.get(reference)
+            if inline is not None:
+                return {"inline_expression": inline}
             semantic_name = semantic_names.get(reference)
             if semantic_name is not None:
                 fields["name"]["fields"]["name"] = semantic_name
@@ -2335,8 +2656,6 @@ def _query_definitions(
             getattr(select, field)
             for field in (
                 "quantifier",
-                "group_by",
-                "having",
                 "lateral_views",
                 "set_op",
                 "limit",
@@ -2350,12 +2669,24 @@ def _query_definitions(
         )
     ):
         raise _Unsupported("unsupported_query_shape")
+    numeric_literals = _numeric_literals(query, spec.rendered_query or "")
+    expansion_tracker = [0]
+    cte_bindings = _compile_pass_through_ctes(
+        query,
+        specs,
+        snapshot,
+        schemas,
+        numeric_literals,
+        expansion_tracker,
+    )
     source = _bind_source(
         query,
         specs,
         snapshot,
         schemas,
-        _numeric_literals(query, spec.rendered_query or ""),
+        numeric_literals,
+        cte_bindings,
+        expansion_tracker if cte_bindings else None,
     )
     implicit_links: list[dict[str, object]] = []
     implicit_dependencies: list[tuple[str, ComponentKey]] = []
@@ -2414,7 +2745,7 @@ def _query_definitions(
     for label, key in implicit_dependencies:
         row_dependencies[(label, key.node, key.kind, key.field)] = (label, key)
     input_rows = ComponentKey(name, "rows", "input")
-    aggregate_query = False
+    aggregate_query = bool(select.group_by) or select.having is not None
     output_definitions = []
     conservative_projections = []
     opaque = ComponentKey(name, "opaque")
@@ -2481,7 +2812,9 @@ def _query_definitions(
     if conservative_projections and aggregate_query:
         raise _Unsupported("unsupported_function")
     row_payload["grain"] = (
-        "global_aggregate"
+        "grouped_rows"
+        if select.group_by
+        else "global_aggregate"
         if aggregate_query
         else "joined_rows"
         if source.is_joined
