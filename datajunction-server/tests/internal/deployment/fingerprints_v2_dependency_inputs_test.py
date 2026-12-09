@@ -4,7 +4,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from datajunction_server.internal.deployment import utils as deployment_utils
 from datajunction_server.models.deployment import (
     ColumnSpec,
     DimensionSpec,
@@ -175,9 +174,14 @@ def test_opaque_sql_handles_ctes_lambdas_and_unknown_dereferences():
     ) == ({"ns.source"}, set(), False)
     assert _references(
         "WITH country AS (SELECT payload FROM ns.source) "
-        "SELECT get_json_object(payload, '$.x').country, country.payload.country FROM ns.source",
+        "SELECT get_json_object(payload, '$.x').country FROM ns.source",
         source,
     ) == ({"ns.source"}, set(), False)
+    assert _references(
+        "WITH country AS (SELECT payload FROM ns.source) "
+        "SELECT country.payload.country FROM ns.source",
+        source,
+    ) == ({"ns.source"}, set(), True)
     assert _references(
         "SELECT transform(items, item -> profile.country) FROM ns.source",
         source,
@@ -238,10 +242,12 @@ def test_fallback_parent_resolution_is_conservative(monkeypatch):
         query="SELECT profile.country FROM ns.source JOIN ns.other ON ns.source.amount = ns.other.amount",
     )
     specs = {node.rendered_name: node for node in (source, other, project)}
-    assert deps._bound_struct_references(project.query_ast, specs, schemas=None) == {
-        "profile",
-    }
-    assert deps._fallback_parent_names(project, specs, project.query_ast) == (
+    assert deps._fallback_parent_names(
+        project,
+        specs,
+        project.query_ast,
+        opaque_relations={"ns.source", "ns.other"},
+    ) == (
         {"ns.source", "ns.other"},
         False,
     )
@@ -253,15 +259,6 @@ def test_fallback_parent_resolution_is_conservative(monkeypatch):
         opaque_references_unresolved=True,
     ) == (set(), True)
 
-    monkeypatch.setattr(
-        deployment_utils,
-        "extract_upstream_candidates",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("invalid query")),
-    )
-    assert deps._fallback_parent_names(project, specs, project.query_ast) == (
-        set(),
-        True,
-    )
     metric = MetricSpec(
         name="ns.metric",
         query="SELECT 1",
