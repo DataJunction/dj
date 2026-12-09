@@ -1,6 +1,7 @@
 # pylint: disable=too-many-public-methods
 """DataJunction main client module."""
 
+import json
 import time
 import warnings
 from typing import Any
@@ -165,6 +166,7 @@ class DJClient(_internal.DJClient):
         limit: int | None = None,
         dialect: str | None = None,
         use_materialized: bool = True,
+        query_params: dict[str, Any] | None = None,
     ):
         """
         Builds SQL for one or more metrics with the provided dimensions, filters,
@@ -178,6 +180,8 @@ class DJClient(_internal.DJClient):
             limit: Maximum number of rows to return
             dialect: SQL dialect (e.g., 'spark', 'trino', 'druid'). Defaults to engine dialect.
             use_materialized: Whether to use materialized tables when available
+            query_params: Values for `:placeholder` query parameters in node SQL, keyed by
+                placeholder name (e.g. ``{"default.date.dateint": 20240601}``).
         """
         params: dict = {
             "metrics": metrics,
@@ -188,6 +192,8 @@ class DJClient(_internal.DJClient):
         }
         if limit is not None:
             params["limit"] = limit
+        if query_params is not None:
+            params["query_params"] = json.dumps(query_params)
         effective_dialect = dialect or self.engine_name
         if effective_dialect:
             params["dialect"] = effective_dialect  # pragma: no cover
@@ -206,6 +212,7 @@ class DJClient(_internal.DJClient):
         use_materialized: bool = True,
         include_temporal_filters: bool = False,
         lookback_window: str | None = None,
+        query_params: dict[str, Any] | None = None,
     ):
         """
         Returns a query execution plan for the given metrics and dimensions.
@@ -231,6 +238,8 @@ class DJClient(_internal.DJClient):
                 temporal partitions.
             lookback_window: Lookback window for temporal filters (e.g., '3 DAY',
                 '1 WEEK'). Only applicable when include_temporal_filters is True.
+            query_params: Values for `:placeholder` query parameters in node SQL, keyed by
+                placeholder name (e.g. ``{"default.date.dateint": 20240601}``).
         """
         params: dict = {
             "metrics": metrics,
@@ -243,6 +252,8 @@ class DJClient(_internal.DJClient):
             params["cube"] = cube
         if lookback_window is not None:
             params["lookback_window"] = lookback_window
+        if query_params is not None:
+            params["query_params"] = json.dumps(query_params)
         effective_dialect = dialect or self.engine_name
         if effective_dialect:
             params["dialect"] = effective_dialect  # pragma: no cover
@@ -262,9 +273,14 @@ class DJClient(_internal.DJClient):
         engine_name: str | None = None,
         engine_version: str | None = None,
         use_materialized: bool = True,
+        query_params: dict[str, Any] | None = None,
     ):
         """
         Builds SQL for a node with the provided dimensions and filters.
+
+        Args:
+            query_params: Values for `:placeholder` query parameters in node SQL, keyed by
+                placeholder name (e.g. ``{"default.date.dateint": 20240601}``).
         """
         params: dict[str, Any] = {
             "dimensions": dimensions or [],
@@ -273,6 +289,8 @@ class DJClient(_internal.DJClient):
             "engine_version": engine_version or self.engine_version,
             "use_materialized": use_materialized,
         }
+        if query_params is not None:
+            params["query_params"] = json.dumps(query_params)
         response = self._session.get(
             f"/sql/{node_name}",
             params=params,
@@ -322,9 +340,14 @@ class DJClient(_internal.DJClient):
         engine_version: str | None = None,
         async_: bool | None = None,
         limit: int | None = None,
+        query_params: dict[str, Any] | None = None,
     ):
         """
         Retrieves the data for the node with the provided dimensions and filters.
+
+        Args:
+            query_params: Values for `:placeholder` query parameters in node SQL, keyed by
+                placeholder name (e.g. ``{"default.date.dateint": 20240601}``).
         """
         if async_ is not None:
             warnings.warn(
@@ -340,6 +363,7 @@ class DJClient(_internal.DJClient):
             engine_name=engine_name,
             engine_version=engine_version,
             limit=limit,
+            query_params=query_params,
         )
 
     def _data(  # pylint: disable=too-many-arguments,too-many-locals
@@ -351,6 +375,7 @@ class DJClient(_internal.DJClient):
         engine_name: str | None = None,
         engine_version: str | None = None,
         limit: int | None = None,
+        query_params: dict[str, Any] | None = None,
     ):
         """
         Fetch data for a node or a set of metrics with dimensions and filters.
@@ -380,6 +405,8 @@ class DJClient(_internal.DJClient):
             }
             if limit is not None:
                 params["limit"] = limit
+            if query_params is not None:
+                params["query_params"] = json.dumps(query_params)
 
             if (node_name and metrics) or not (node_name or metrics):
                 raise DJClientException(

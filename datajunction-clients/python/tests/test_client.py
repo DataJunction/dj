@@ -607,9 +607,62 @@ class TestDJClient:  # pylint: disable=too-many-public-methods
         assert isinstance(result, dict)
         assert "grain_groups" in result
 
+    def test_query_params(self, client):  # pylint: disable=protected-access
+        """
+        Test that query_params are JSON-encoded onto SQL, plan and data requests,
+        and left off the request when not provided
+        """
+        query_params = {"default.hard_hat.hard_hat_id": 123}
+        expected = '{"default.hard_hat.hard_hat_id": 123}'
+
+        with patch.object(
+            client._session,
+            "get",
+            wraps=client._session.get,
+        ) as mock_get:
+            result = client.sql(
+                metrics=["default.avg_repair_price"],
+                dimensions=["default.hard_hat.city"],
+                query_params=query_params,
+            )
+            assert isinstance(result, str)
+            assert mock_get.call_args.kwargs["params"]["query_params"] == expected
+
+            result = client.plan(
+                metrics=["default.avg_repair_price"],
+                dimensions=["default.hard_hat.city"],
+                query_params=query_params,
+            )
+            assert isinstance(result, dict)
+            assert mock_get.call_args.kwargs["params"]["query_params"] == expected
+
+            result = client.node_sql(
+                node_name="default.repair_order_details",
+                dimensions=["default.hard_hat.city"],
+                query_params=query_params,
+            )
+            assert isinstance(result, str)
+            assert mock_get.call_args.kwargs["params"]["query_params"] == expected
+
+            result = client.node_data(
+                node_name="default.avg_repair_price",
+                dimensions=["default.hard_hat.city"],
+                query_params=query_params,
+            )
+            assert isinstance(result, pandas.DataFrame)
+            assert mock_get.call_args.kwargs["params"]["query_params"] == expected
+
+            # Not sent when not provided
+            client.node_sql(
+                node_name="default.repair_order_details",
+                dimensions=["default.hard_hat.city"],
+            )
+            assert "query_params" not in mock_get.call_args.kwargs["params"]
+
     #
     # Data Catalog and Engines
     #
+
     def test_list_catalogs(self, client):
         """
         Check that `client.list_catalogs()` works as expected.
