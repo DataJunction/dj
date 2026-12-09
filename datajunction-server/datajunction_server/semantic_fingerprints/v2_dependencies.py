@@ -915,11 +915,24 @@ def _runtime_node_contract(
     if include_dimension_links and isinstance(spec, LinkableNodeSpec):
         contract["dimension_links"] = UnorderedPayload(
             tuple(
-                _semantic_dimension_link(spec.rendered_name, link)
+                {
+                    **_semantic_dimension_link(spec.rendered_name, link),
+                    "target": ComponentKey(link.rendered_dimension_node, "calculation"),
+                }
                 for link in spec.dimension_links
             ),
         )
     return contract
+
+
+def _dimension_link_targets(spec: NodeSpec) -> list[tuple[str, ComponentKey]]:
+    return [
+        (
+            "dimension_link_target",
+            ComponentKey(link.rendered_dimension_node, "calculation"),
+        )
+        for link in (spec.dimension_links if isinstance(spec, LinkableNodeSpec) else ())
+    ]
 
 
 def _node_contract(
@@ -1175,6 +1188,7 @@ def _implicit_dimension_link_context(
 ) -> tuple[list[dict[str, object]], list[tuple[str, ComponentKey]], bool]:
     if query is None:
         return [], [], False
+    references = tuple(references)
     from datajunction_server.internal.deployment.utils import (
         extract_dimension_attribute_nodes,
     )
@@ -1205,6 +1219,37 @@ def _implicit_dimension_link_context(
             targets.add(node)
     if not targets:
         return [], [], False
+
+    used_outputs = [
+        key
+        for _, key in _opaque_dimension_output_dependencies(
+            (
+                reference.split("[", 1)[0]
+                for reference in (
+                    *references,
+                    *(
+                        column.identifier(quotes=False)
+                        for column in query.find_all(ast.Column)
+                    ),
+                )
+            ),
+            specs,
+        )
+    ]
+    dimension_order = [
+        ".".join(part.name for part in column.namespace)
+        for column in query.find_all(ast.Column)
+    ]
+    target_bindings = {
+        target: index
+        for index, target in enumerate(
+            dict.fromkeys(
+                target
+                for target in (*dimension_order, *sorted(targets))
+                if target in targets
+            ),
+        )
+    }
 
     relation_cache = relation_cache if relation_cache is not None else {}
     ancestry_cache = ancestry_cache if ancestry_cache is not None else {}
@@ -1274,7 +1319,7 @@ def _implicit_dimension_link_context(
                 reachable.add(target)
                 queue.append(target)
 
-    relevant: dict[tuple[str, str, str], tuple[str, str, _DimensionLink]] = {}
+    relevant: dict[tuple[str, str, str, str], dict[str, object]] = {}
     dependencies: set[tuple[str, ComponentKey]] = set()
     join_column_cache = join_column_cache if join_column_cache is not None else {}
     contracts: list[dict[str, object]] = []
@@ -1306,20 +1351,17 @@ def _implicit_dimension_link_context(
         ):
             link_contract = _dimension_link_contract(link)
             link_key = canonical_json(normalize_value(link_contract))
-            relevant[(source, next_node, link_key)] = (source, next_node, link)
             columns, parsed = (
                 _join_columns(source, next_node, link, join_column_cache)
                 if narrow_dependencies
                 else (set(), False)
             )
             if parsed:
-                dependencies.update(
-                    (
-                        (f"implicit_link_rows:{index}", ComponentKey(node, "rows"))
-                        for index, node in enumerate((source, next_node))
-                    ),
-                )
-                dependencies.update(
+                edge_dependencies = {
+                    (f"implicit_link_rows:{index}", ComponentKey(node, "rows"))
+                    for index, node in enumerate((source, next_node))
+                }
+                edge_dependencies.update(
                     (
                         f"implicit_join_key:{index}:{column}",
                         ComponentKey(node, "output", column),
@@ -1329,39 +1371,51 @@ def _implicit_dimension_link_context(
                     if column_node == node
                 )
             else:
-                dependencies.update(
+                edge_dependencies = {
                     (
-                        (
-                            "implicit_link_source",
-                            ComponentKey(source, "calculation"),
-                        ),
-                        (
-                            "implicit_link_target",
-                            ComponentKey(next_node, "calculation"),
-                        ),
+                        "implicit_link_source",
+                        ComponentKey(source, "calculation"),
                     ),
-                )
-
-    contracts.extend(
-        {
-            "source": 0,
-            "target": 1,
-            "link": _semantic_dimension_link(source, link),
-            **(
-                {
-                    "grains": [
-                        sorted(getattr(specs[node], "primary_key", None) or [])
-                        for node in (source, target)
-                    ],
+                    (
+                        "implicit_link_target",
+                        ComponentKey(next_node, "calculation"),
+                    ),
                 }
-                if narrow_dependencies
-                else {}
-            ),
-        }
-        for source, target, link in (relevant[key] for key in sorted(relevant))
-    )
+            destination_outputs = tuple(
+                key for key in used_outputs if key.node == target
+            )
+            dependencies.update(edge_dependencies)
+            dependencies.update(
+                ("implicit_dimension_output", key) for key in destination_outputs
+            )
+            relevant[(target, source, next_node, link_key)] = {
+                "source": 0,
+                "target": 1,
+                "link": _semantic_dimension_link(source, link),
+                "bindings": UnorderedPayload(
+                    tuple(
+                        {"binding": label, "component": key}
+                        for label, key in edge_dependencies
+                    ),
+                ),
+                "destination": {
+                    "binding": target_bindings[target],
+                    "outputs": UnorderedPayload(destination_outputs),
+                },
+                **(
+                    {
+                        "grains": [
+                            sorted(getattr(specs[node], "primary_key", None) or [])
+                            for node in (source, next_node)
+                        ],
+                    }
+                    if narrow_dependencies
+                    else {}
+                ),
+            }
+    contracts.extend(relevant.values())
     return (
-        sorted(contracts, key=canonical_json),
+        contracts,
         sorted(dependencies),
         bool(missing_targets),
     )
@@ -1438,6 +1492,8 @@ def _node_result_definition(
             for index, output in enumerate(output_names)
         ),
     ]
+    if kind == "full":
+        dependencies.extend(_dimension_link_targets(spec))
     schema: dict[str, ColumnSpec] = {}
     for column in columns:
         schema.setdefault(column.name, column)
@@ -2191,7 +2247,7 @@ def _opaque_definitions(
                     include_dimension_links=False,
                 ),
                 "query": local_query,
-                "implicit_dimension_links": implicit_links,
+                "implicit_dimension_links": UnorderedPayload(tuple(implicit_links)),
             },
             [
                 (f"opaque_parent:{parent}", ComponentKey(parent, "calculation"))
@@ -2235,7 +2291,7 @@ def _opaque_definitions(
                     _semantic_output_name(spec, output) for output in output_names
                 ],
             },
-            [("opaque", opaque)],
+            [("opaque", opaque), *_dimension_link_targets(spec)],
             precision=precision,
             reasons=reasons,
             unavailable=unresolved,
@@ -2448,7 +2504,9 @@ def _query_definitions(
         )
 
     if implicit_links:
-        row_payload["implicit_dimension_links"] = implicit_links
+        row_payload["implicit_dimension_links"] = UnorderedPayload(
+            tuple(implicit_links),
+        )
     definitions = [
         *opaque_definitions,
         _definition(
@@ -2465,7 +2523,7 @@ def _query_definitions(
         *output_definitions,
         _definition(
             ComponentKey(name, "rows"),
-            row_payload,
+            {} if implicit_links else row_payload,
             [("input_rows", input_rows)],
         ),
         _node_result_definition(
