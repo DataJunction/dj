@@ -1572,19 +1572,19 @@ class TestLambdaFunctions:
     @pytest.mark.parametrize("func", ["EXISTS", "FORALL"])
     def test_exists_and_forall_return_boolean(self, func):
         """EXISTS/FORALL are boolean even when the lambda body can't be typed."""
-        ads = ListType(
+        items = ListType(
             element_type=StructType(
-                NestedField("ad_impression_id", StringType()),
-                NestedField("ad_break_location_ms", BigIntType()),
+                NestedField("sku", StringType()),
+                NestedField("quantity", BigIntType()),
             ),
         )
         source = _col_map(
-            ("default.plays", [("ad_instances", ads), ("end_sec", BigIntType())]),
+            ("default.orders", [("items", items), ("min_quantity", BigIntType())]),
         )
         result = validate_node_query(
-            f"SELECT {func}(p.ad_instances, x -> x.ad_impression_id IS NOT NULL "
-            "AND p.end_sec = FLOOR(CAST(x.ad_break_location_ms AS DOUBLE) / 1000.0)) "
-            "AS flag FROM default.plays AS p",
+            f"SELECT {func}(o.items, x -> x.sku IS NOT NULL "
+            "AND o.min_quantity = FLOOR(CAST(x.quantity AS DOUBLE) / 1000.0)) "
+            "AS flag FROM default.orders AS o",
             source,
         )
         assert result.errors == []
