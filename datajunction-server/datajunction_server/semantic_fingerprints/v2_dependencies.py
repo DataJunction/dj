@@ -2191,12 +2191,23 @@ def _bind_expression(
                     raise _Unsupported("resolved_column_schema_missing")
                 field = fields[0]
                 identity = (0, f"{root.name}.{field.name.name}")
-                dependencies[f"struct:{identity[1]}"] = ComponentKey(
-                    source.provider,
-                    "output",
-                    root.name,
-                )
-                bound_columns[reference_key] = identity
+                input_relation = source.providers[0]
+                if input_relation.output_bindings is not None:
+                    output = input_relation.output_bindings[root.name.casefold()]
+                    inline_columns[reference_key] = {
+                        "root": output.expression,
+                        "field": field.name.name,
+                    }
+                    dependencies.update(
+                        {f"cte:{label}": key for label, key in output.dependencies},
+                    )
+                else:
+                    dependencies[f"struct:{identity[1]}"] = ComponentKey(
+                        source.provider,
+                        "output",
+                        root.name,
+                    )
+                    bound_columns[reference_key] = identity
                 continue
             if qualifier and qualifier not in source.aliases:
                 raise _Unsupported("unresolved_or_ambiguous_column")
@@ -2769,6 +2780,10 @@ def _query_definitions(
         except _Unsupported as exc:
             if exc.reason != "unsupported_function":
                 raise
+            if any(
+                provider.output_bindings is not None for provider in source.providers
+            ):
+                raise _Unsupported("unsupported_function") from exc
             expression_shape, dependencies, aggregate = _bind_expression(
                 expression,
                 source,

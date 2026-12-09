@@ -238,6 +238,99 @@ def test_simple_cte_alias_rename_is_normalized():
         )
 
 
+@pytest.mark.parametrize(
+    "query,precision",
+    [
+        (
+            "WITH t AS (SELECT payload FROM ns.source) SELECT payload.id AS result FROM t",
+            "precise",
+        ),
+        (
+            "WITH t AS (SELECT amount FROM ns.source) "
+            "SELECT unsupported_function(amount) AS result FROM t",
+            "conservative",
+        ),
+    ],
+    ids=["struct-output", "unknown-function"],
+)
+def test_cte_provider_dependencies_resolve_without_synthetic_components(
+    query,
+    precision,
+):
+    source = SourceSpec(
+        name="ns.source",
+        catalog="warehouse",
+        schema_="sales",
+        table="source",
+        columns=[
+            ColumnSpec(name="payload", type="struct<id:double,other:double>"),
+            ColumnSpec(name="amount", type="double"),
+        ],
+    )
+    transform = TransformSpec(
+        name="ns.cte_transform",
+        query=query,
+        columns=[ColumnSpec(name="result", type="double")],
+    )
+    metric = MetricSpec(
+        name="ns.cte_metric",
+        query="SELECT COUNT(*) FROM ns.cte_transform",
+    )
+    cube = CubeSpec(name="ns.cte_cube", metrics=[metric.rendered_name])
+    specs = {spec.rendered_name: spec for spec in (source, transform, metric, cube)}
+
+    before = _evaluate(specs)
+    repeated = _evaluate(copy.deepcopy(specs))
+
+    assert before.nodes["ns.cte_transform"].precision == precision
+    assert all(
+        dependency.node != "__inline_cte__"
+        for dependencies in before.bindings.values()
+        for _, dependency in dependencies
+    )
+    for name in ("ns.cte_transform", "ns.cte_metric", "ns.cte_cube"):
+        assert before.nodes[name].full.digest is not None
+        assert (
+            compare_components(before.nodes[name].full, repeated.nodes[name].full)
+            == "unchanged"
+        )
+
+    if precision == "precise":
+        renamed_specs = copy.deepcopy(specs)
+        renamed_specs["ns.cte_transform"].query = (
+            "WITH t AS (SELECT payload AS contents FROM ns.source) "
+            "SELECT contents.id AS result FROM t"
+        )
+        renamed = _evaluate(renamed_specs)
+        assert (
+            compare_components(
+                before.nodes["ns.cte_transform"].full,
+                renamed.nodes["ns.cte_transform"].full,
+            )
+            == "unchanged"
+        )
+        renamed_specs["ns.cte_transform"].query = query.replace(
+            "payload.id",
+            "payload.other",
+        )
+        assert (
+            compare_components(
+                before.nodes["ns.cte_transform"].full,
+                _evaluate(renamed_specs).nodes["ns.cte_transform"].full,
+            )
+            == "changed"
+        )
+
+    changed_specs = copy.deepcopy(specs)
+    changed_specs["ns.source"].table = "source_v2"
+    changed = _evaluate(changed_specs)
+    for name in ("ns.cte_transform", "ns.cte_metric", "ns.cte_cube"):
+        assert (
+            compare_components(before.nodes[name].full, changed.nodes[name].full)
+            == "changed"
+        )
+
+
 def test_unsupported_cte_shape_keeps_conservative_fallback():
     unsupported = _rollup_specs()
     unsupported["ns.payroll_rollup"].query = unsupported[
