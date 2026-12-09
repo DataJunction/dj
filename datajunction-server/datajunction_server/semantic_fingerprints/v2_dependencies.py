@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from typing import Any
+from typing import Any, Literal
 
 from datajunction_server.models.deployment import (
     ColumnSpec,
@@ -30,6 +30,7 @@ from datajunction_server.semantic_fingerprints.v2 import (
     ComponentDefinition,
     ComponentKey,
     SemanticGraphSnapshot,
+    UnorderedPayload,
     _parsed_type,
 )
 from datajunction_server.sql.parsing import ast
@@ -37,7 +38,7 @@ from datajunction_server.sql.parsing.backends.antlr4 import (
     SqlBaseParser,
     SqlParsingError,
     cached_definition_tree,
-    parse,
+    cached_parse as parse,
 )
 from datajunction_server.sql.parsing.backends.exceptions import DJParseException
 from datajunction_server.sql.parsing.structural import serialize_ast
@@ -98,6 +99,8 @@ _SCALAR_FUNCTIONS = frozenset(
         "LTRIM",
         "MOD",
         "MONTH",
+        "NF_DATEADD",
+        "NF_DATEDIFF",
         "NULLIF",
         "POWER",
         "REGEXP_EXTRACT",
@@ -147,6 +150,7 @@ class _BoundInput:
     schema: Mapping[str, ColumnSpec]
     aliases: frozenset[str]
     is_source: bool
+    semantic_columns: Mapping[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -156,11 +160,11 @@ class _BoundSource:
     aliases: frozenset[str]
     is_source: bool
     numeric_literals: Mapping[int, str]
-    semantic_columns: Mapping[str, str]
     inputs: tuple[_BoundInput, ...] = ()
     joins: tuple[dict[str, object], ...] = ()
     join_dependencies: tuple[tuple[str, ComponentKey], ...] = ()
     context_columns: Mapping[str, ComponentKey] | None = None
+    semantic_columns: Mapping[str, str] | None = None
 
     @property
     def providers(self) -> tuple[_BoundInput, ...]:
@@ -170,12 +174,13 @@ class _BoundSource:
                 self.schema,
                 self.aliases,
                 self.is_source,
+                semantic_columns=self.semantic_columns,
             ),
         )
 
     @property
     def is_joined(self) -> bool:
-        return bool(self.inputs)
+        return len(self.inputs) > 1
 
 
 def _column_contract(column: ColumnSpec) -> dict[str, object]:
@@ -227,24 +232,6 @@ def _effective_filter_requirements(
             default=requirement.default,
         )
     return [unique[key] for key in sorted(unique)]
-
-
-def _required_dimensions_contract(spec: MetricSpec) -> list[str]:
-    dimensions = spec.rendered_required_dimensions
-    if any("." in dimension for dimension in dimensions):
-        try:
-            query = spec.query_ast
-            if (
-                query is not None
-                and query.select.from_ is not None
-                and list(query.find_all(ast.Query)) == [query]
-                and len(list(query.find_all(ast.Table))) == 1
-                and not any("[" in dimension for dimension in dimensions)
-            ):
-                dimensions = spec.canonical_required_dimensions
-        except DJParseException:
-            pass
-    return normalize_sequence(dimensions, preserve_order=False)
 
 
 @lru_cache(maxsize=1024)
@@ -671,7 +658,54 @@ def _opaque_sql_references(
 
 
 def _numeric_literals(query: ast.Query, text: str) -> dict[int, str]:
-    numbers = list(query.find_all(ast.Number))
+    def ordered_numbers(node: object) -> Iterable[ast.Number]:
+        if isinstance(node, ast.Query):
+            for cte in node.ctes or ():
+                yield from ordered_numbers(cte)
+            yield from ordered_numbers(node.select)
+            return
+        if isinstance(node, ast.Select):
+            for value in (
+                node.projection,
+                node.from_,
+                node.where,
+                node.group_by,
+                node.having,
+                node.lateral_views,
+                node.set_op,
+                node.limit,
+                node.offset,
+                node.organization,
+                node.hints,
+            ):
+                yield from ordered_numbers(value)
+            return
+        if isinstance(node, ast.Number):
+            yield node
+            return
+        if isinstance(node, ast.Node):
+            for _, value in node.fields(
+                flat=False,
+                nodes_only=False,
+                obfuscated=False,
+                nones=False,
+                named=True,
+            ):
+                yield from ordered_numbers(value)
+            return
+        if isinstance(node, (list, tuple)):
+            for value in node:
+                yield from ordered_numbers(value)
+
+    if (
+        not query.ctes
+        and isinstance(query.select, ast.Select)
+        and not query.select.group_by
+        and query.select.having is None
+    ):
+        numbers = list(query.find_all(ast.Number))
+    else:
+        numbers = list(ordered_numbers(query))
     if not numbers:
         return {}
     literals = []
@@ -737,6 +771,24 @@ def build_node_component_keys(
     }
 
 
+def _required_dimensions_contract(spec: MetricSpec) -> list[str]:
+    dimensions = spec.rendered_required_dimensions
+    if any("." in dimension for dimension in dimensions):
+        try:
+            query = spec.query_ast
+            if (
+                query is not None
+                and query.select.from_ is not None
+                and list(query.find_all(ast.Query)) == [query]
+                and len(list(query.find_all(ast.Table))) == 1
+                and not any("[" in dimension for dimension in dimensions)
+            ):
+                dimensions = spec.canonical_required_dimensions
+        except DJParseException:
+            pass
+    return normalize_sequence(dimensions, preserve_order=False)
+
+
 def _dimension_link_contract(link: object) -> dict[str, object]:
     if isinstance(link, DimensionJoinLinkSpec):
         return {
@@ -764,6 +816,107 @@ def _dimension_link_contract(link: object) -> dict[str, object]:
             "node_column": link.node_column,
         }
     raise TypeError(f"Unsupported dimension link: {type(link).__name__}")
+
+
+def _canonical_dimension_join_on(
+    value: str,
+    source: str,
+    target: str,
+) -> object:
+    query_text = f"SELECT 1 WHERE ({value})"
+    query = parse(query_text)
+    if not isinstance(query.select, ast.Select) or query.select.where is None:
+        raise _Unsupported("unsupported_dimension_join")
+    if _has_lossy_sql_tokens(query_text):
+        raise _Unsupported("lossy_dimension_join")
+    aliases = (
+        (source.casefold(), 0),
+        (source.rsplit(".", 1)[-1].casefold(), 0),
+        (target.casefold(), 1),
+        (target.rsplit(".", 1)[-1].casefold(), 1),
+    )
+    bound_columns: dict[str, tuple[object, str]] = {}
+    for column in query.find_all(ast.Column):
+        qualifier = ".".join(part.name for part in column.namespace or ())
+        matches = {
+            relation for alias, relation in aliases if qualifier.casefold() == alias
+        }
+        if len(matches) != 1:
+            raise _Unsupported("unresolved_dimension_join_binding")
+        relation = matches.pop()
+        bound_columns[_column_reference_key(column)] = (
+            relation,
+            column.name.name,
+        )
+    return {
+        "ast": _canonicalize_expression_ast(
+            query.select.where,
+            bound_columns,
+            require_bound=True,
+        ),
+        "numeric_literals": _exact_numeric_literals(
+            query.select.where,
+            query,
+            query_text,
+        ),
+    }
+
+
+def _has_lossy_sql_tokens(text: str) -> bool:
+    tree = cached_definition_tree(text, "singleStatement")
+    return any(
+        token.type in _LOSSY_TOKENS or (token.text or "").upper() in _LOSSY_CLAUSES
+        for token in tree.parser.getTokenStream().tokens
+    )
+
+
+def _exact_numeric_literals(
+    expression: ast.Node,
+    query: ast.Query,
+    text: str,
+) -> list[str]:
+    literals = _numeric_literals(query, text)
+    return [
+        literals[id(node)]
+        for node in expression.flatten()
+        if isinstance(node, ast.Number)
+    ]
+
+
+def _semantic_dimension_link(
+    source: str,
+    link: DimensionJoinLinkSpec | DimensionReferenceLinkSpec,
+) -> dict[str, object]:
+    target_name = link.rendered_dimension_node
+    contract = _dimension_link_contract(link)
+    contract["dimension_node"] = 1
+    if isinstance(link, DimensionJoinLinkSpec) and link.rendered_join_on:
+        try:
+            contract["join_on"] = _canonical_dimension_join_on(
+                link.rendered_join_on,
+                source,
+                target_name,
+            )
+        except (DJParseException, SqlParsingError, TypeError, ValueError, KeyError):
+            pass
+    return contract
+
+
+def _runtime_node_contract(
+    spec: NodeSpec,
+    columns: tuple[ColumnSpec, ...] | None = None,
+    *,
+    include_dimension_links: bool = True,
+) -> dict[str, object]:
+    contract = _node_contract(spec, columns, include_dimension_links=False)
+    if include_dimension_links and isinstance(spec, LinkableNodeSpec):
+        contract["dimension_links"] = UnorderedPayload(
+            tuple(
+                _semantic_dimension_link(spec.rendered_name, link)
+                for link in spec.dimension_links
+            ),
+        )
+    return contract
 
 
 def _node_contract(
@@ -1125,7 +1278,10 @@ def _implicit_dimension_link_context(
     missing_targets = targets - reachable
     for target in sorted(missing_targets):
         contracts.append(
-            {"source_nodes": sorted(route_sources), "unresolved_target": target},
+            {
+                "source_count": len(route_sources),
+                "unresolved_target": target,
+            },
         )
         dependencies.add(
             (f"implicit_dimension:{target}", ComponentKey(target, "calculation")),
@@ -1145,7 +1301,8 @@ def _implicit_dimension_link_context(
             for edge in outgoing.get(parent, ())
             if edge[1] in can_reach
         ):
-            link_key = canonical_json(normalize_value(_dimension_link_contract(link)))
+            link_contract = _dimension_link_contract(link)
+            link_key = canonical_json(normalize_value(link_contract))
             relevant[(source, next_node, link_key)] = (source, next_node, link)
             columns, parsed = (
                 _join_columns(source, next_node, link, join_column_cache)
@@ -1154,25 +1311,29 @@ def _implicit_dimension_link_context(
             )
             if parsed:
                 dependencies.update(
-                    (f"implicit_link_rows:{node}", ComponentKey(node, "rows"))
-                    for node in (source, next_node)
+                    (
+                        (f"implicit_link_rows:{index}", ComponentKey(node, "rows"))
+                        for index, node in enumerate((source, next_node))
+                    ),
                 )
                 dependencies.update(
                     (
-                        f"implicit_join_key:{node}.{column}",
+                        f"implicit_join_key:{index}:{column}",
                         ComponentKey(node, "output", column),
                     )
-                    for node, column in columns
+                    for index, node in enumerate((source, next_node))
+                    for column_node, column in columns
+                    if column_node == node
                 )
             else:
                 dependencies.update(
                     (
                         (
-                            f"implicit_link_source:{source}",
+                            "implicit_link_source",
                             ComponentKey(source, "calculation"),
                         ),
                         (
-                            f"implicit_link_target:{next_node}",
+                            "implicit_link_target",
                             ComponentKey(next_node, "calculation"),
                         ),
                     ),
@@ -1180,15 +1341,15 @@ def _implicit_dimension_link_context(
 
     contracts.extend(
         {
-            "source": source,
-            "target": target,
-            "link": normalize_value(_dimension_link_contract(link)),
+            "source": 0,
+            "target": 1,
+            "link": _semantic_dimension_link(source, link),
             **(
                 {
-                    "grains": {
-                        node: sorted(getattr(specs[node], "primary_key", None) or [])
+                    "grains": [
+                        sorted(getattr(specs[node], "primary_key", None) or [])
                         for node in (source, target)
-                    },
+                    ],
                 }
                 if narrow_dependencies
                 else {}
@@ -1196,7 +1357,11 @@ def _implicit_dimension_link_context(
         }
         for source, target, link in (relevant[key] for key in sorted(relevant))
     )
-    return contracts, sorted(dependencies), bool(missing_targets)
+    return (
+        sorted(contracts, key=canonical_json),
+        sorted(dependencies),
+        bool(missing_targets),
+    )
 
 
 def _metric_context_references(spec: NodeSpec) -> tuple[str, ...]:
@@ -1233,39 +1398,110 @@ def _metric_context_references(spec: NodeSpec) -> tuple[str, ...]:
     return tuple(sorted(references))
 
 
-def _calculation_definition(
+def _semantic_output_name(spec: NodeSpec, output: str) -> str:
+    return "value" if isinstance(spec, MetricSpec) else output
+
+
+def _node_output_contract(
+    spec: NodeSpec,
+    output: str,
+    column: ColumnSpec | None,
+) -> dict[str, object]:
+    return {
+        **_output_column_contract(output, column),
+        "name": _semantic_output_name(spec, output),
+    }
+
+
+def _node_result_definition(
     name: str,
     spec: NodeSpec,
     output_names: tuple[str, ...],
-    rows: ComponentKey,
     columns: tuple[ColumnSpec, ...],
+    *,
+    kind: Literal["full", "calculation"] = "full",
 ) -> ComponentDefinition:
     dependencies = [
-        ("rows", rows),
+        ("rows", ComponentKey(name, "rows")),
         *(
-            (f"output:{index}:{output}", ComponentKey(name, "output", output))
+            (
+                (
+                    f"output:{index}"
+                    if isinstance(spec, MetricSpec)
+                    else f"output:{index}:{output}"
+                ),
+                ComponentKey(name, "output", output),
+            )
             for index, output in enumerate(output_names)
         ),
     ]
+    schema: dict[str, ColumnSpec] = {}
+    for column in columns:
+        schema.setdefault(column.name, column)
     contract_columns = columns if isinstance(spec, SourceSpec) else None
     return _definition(
-        ComponentKey(name, "calculation"),
+        ComponentKey(name, kind),
         {
-            "node": _node_contract(
+            "node": _runtime_node_contract(
                 spec,
                 contract_columns,
-                include_dimension_links=False,
+                include_dimension_links=kind == "full",
             ),
             "output_layout": [
-                _output_column_contract(
-                    output,
-                    next((column for column in columns if column.name == output), None),
-                )
+                _node_output_contract(spec, output, schema.get(output))
                 for output in output_names
             ],
         },
         dependencies,
     )
+
+
+def _bind_row_semantics(
+    select: ast.Select,
+    source: _BoundSource,
+) -> tuple[dict[tuple[str, str, str, str], tuple[str, ComponentKey]], dict]:
+    dependencies: dict[
+        tuple[str, str, str, str],
+        tuple[str, ComponentKey],
+    ] = {}
+
+    def add(label: str, key: ComponentKey) -> None:
+        dependencies[(label, key.node, key.kind, key.field)] = (label, key)
+
+    for index, provider in enumerate(source.providers):
+        label = "source_rows" if not source.is_joined else f"source_rows:{index}"
+        add(label, ComponentKey(provider.provider, "rows"))
+    for label, key in source.join_dependencies:
+        add(label, key)
+
+    where_shape = None
+    if select.where is not None:
+        where_shape, where_dependencies, where_aggregate = _bind_expression(
+            select.where,
+            source,
+        )
+        if where_aggregate:
+            raise _Unsupported("unsupported_where_aggregate")
+        for label, key in where_dependencies:
+            add(f"where:{label}", key)
+
+    row_payload: dict[str, object]
+    if source.is_joined:
+        row_payload = {
+            "sources": list(range(len(source.providers))),
+            "joins": list(source.joins),
+        }
+    else:
+        row_payload = {"source": 0}
+    row_payload.update(
+        {
+            "where": where_shape,
+            "group_by": [],
+            "having": None,
+            "grain": "source_rows",
+        },
+    )
+    return dependencies, row_payload
 
 
 def _opaque_query_tokens(text: str) -> list[str]:
@@ -1304,9 +1540,11 @@ def _query_schema(
             )
             for index, expression in enumerate(query.select.projection)
             for output in [
-                amenable_name(name)
-                if isinstance(spec, MetricSpec)
-                else _projection_name(expression, index, declared),
+                (
+                    amenable_name(name)
+                    if isinstance(spec, MetricSpec)
+                    else _projection_name(expression, index, declared)
+                ),
             ]
         )
     _require_unique_columns(columns, "duplicate_provider_output")
@@ -1314,31 +1552,11 @@ def _query_schema(
     return columns
 
 
-def _simple_inner_join_predicate(
-    expression: ast.Node,
-    source: _BoundSource,
-) -> bool:
-    if isinstance(expression, ast.BinaryOp) and expression.op in {
-        ast.BinaryOpKind.And,
-        ast.BinaryOpKind.LogicalAnd,
-    }:
-        return _simple_inner_join_predicate(
-            expression.left,
-            source,
-        ) and _simple_inner_join_predicate(expression.right, source)
-    if (
-        not isinstance(expression, ast.BinaryOp)
-        or expression.op != ast.BinaryOpKind.Eq
-        or not isinstance(expression.left, ast.Column)
-        or not isinstance(expression.right, ast.Column)
-    ):
-        return False
-    try:
-        left = _bound_join_column(expression.left, source)
-        right = _bound_join_column(expression.right, source)
-    except _Unsupported:
-        return False
-    return left.provider != right.provider
+def _semantic_output_columns(name: str, spec: NodeSpec) -> Mapping[str, str] | None:
+    """Map generated metric output aliases to their name-independent role."""
+    if not isinstance(spec, MetricSpec):
+        return None
+    return {amenable_name(name).casefold(): "value"}
 
 
 def _bound_join_column(column: ast.Column, source: _BoundSource) -> _BoundInput:
@@ -1370,28 +1588,33 @@ def _bind_join_source(
     if from_clause is None or len(from_clause.relations) != 1:
         raise _Unsupported("unsupported_from_expression")
     relation = from_clause.relations[0]
-    if not isinstance(relation.primary, ast.Table) or len(relation.extensions) != 1:
+    if not isinstance(relation.primary, ast.Table) or not relation.extensions:
         raise _Unsupported("unsupported_join")
-    join = relation.extensions[0]
-    join_type = join.join_type.strip().casefold() or "inner"
-    if (
-        join_type not in {"inner", "left", "left outer", "cross"}
-        or join.lateral
-        or join.natural
-        or not isinstance(join.right, ast.Table)
-        or join.right.alias is None
-        or (
-            join_type != "cross"
-            and (
-                join.criteria is None or join.criteria.on is None or join.criteria.using
+    tables = [relation.primary]
+    joins: list[tuple[str, ast.Expression | None]] = []
+    for join in relation.extensions:
+        join_type = join.join_type.strip().casefold() or "inner"
+        if (
+            join_type not in {"inner", "left", "left outer", "cross"}
+            or join.lateral
+            or join.natural
+            or not isinstance(join.right, ast.Table)
+            or join.right.alias is None
+            or (
+                join_type != "cross"
+                and (
+                    join.criteria is None
+                    or join.criteria.on is None
+                    or join.criteria.using
+                )
             )
-        )
-        or (join_type == "cross" and join.criteria is not None)
-    ):
-        raise _Unsupported("unsupported_join")
+            or (join_type == "cross" and join.criteria is not None)
+        ):
+            raise _Unsupported("unsupported_join")
+        tables.append(join.right)
+        joins.append((join_type, join.criteria.on if join.criteria else None))
 
-    tables = (relation.primary, join.right)
-    bindings = []
+    bindings: list[_BoundInput] = []
     for table in tables:
         if (
             table.alias is None
@@ -1411,45 +1634,50 @@ def _bind_join_source(
             _query_schema(provider, specs[provider], snapshot, specs, schemas),
             "duplicate_provider_output",
         )
-        bindings.append(
-            _BoundInput(
-                provider,
-                {column.name: column for column in schema},
-                frozenset({table.alias.name.casefold()}),
-                isinstance(specs[provider], SourceSpec),
-            ),
+        binding = _BoundInput(
+            provider,
+            {column.name: column for column in schema},
+            frozenset({table.alias.name.casefold()}),
+            isinstance(specs[provider], SourceSpec),
+            semantic_columns=_semantic_output_columns(provider, specs[provider]),
         )
-    if (
-        bindings[0].provider == bindings[1].provider
-        or bindings[0].aliases & bindings[1].aliases
-    ):
-        raise _Unsupported("unsupported_self_join")
+        if any(
+            binding.provider == existing.provider or binding.aliases & existing.aliases
+            for existing in bindings
+        ):
+            raise _Unsupported("unsupported_self_join")
+        bindings.append(binding)
 
-    source = _BoundSource(
+    join_shapes, dependencies = [], []
+    for index, (join_type, predicate) in enumerate(joins):
+        source = _BoundSource(
+            bindings[0].provider,
+            bindings[0].schema,
+            frozenset().union(*(item.aliases for item in bindings[: index + 2])),
+            bindings[0].is_source,
+            numeric_literals,
+            tuple(bindings[: index + 2]),
+        )
+        on_shape = None
+        if predicate is not None:
+            on_shape, on_dependencies, aggregate = _bind_expression(
+                predicate,
+                source,
+            )
+            if aggregate:
+                raise _Unsupported("unsupported_join_predicate")
+            dependencies.extend(on_dependencies)
+        join_shapes.append(
+            {"type": join_type.removesuffix(" outer"), "on": on_shape},
+        )
+    return _BoundSource(
         bindings[0].provider,
         bindings[0].schema,
         frozenset().union(*(item.aliases for item in bindings)),
         bindings[0].is_source,
         numeric_literals,
-        {},
         tuple(bindings),
-    )
-    on_shape: object = None
-    dependencies: list[tuple[str, ComponentKey]] = []
-    if join_type != "cross":
-        join_on = join.criteria.on if join.criteria is not None else None
-        if join_on is None or not _simple_inner_join_predicate(join_on, source):
-            raise _Unsupported("unsupported_join_predicate")
-        on_shape, dependencies, _ = _bind_expression(join_on, source)
-    return _BoundSource(
-        source.provider,
-        source.schema,
-        source.aliases,
-        source.is_source,
-        source.numeric_literals,
-        source.semantic_columns,
-        source.inputs,
-        ({"type": join_type.removesuffix(" outer"), "on": on_shape},),
+        tuple(join_shapes),
         tuple(dependencies),
     )
 
@@ -1488,11 +1716,7 @@ def _bind_source(
         frozenset(aliases),
         isinstance(specs[provider], SourceSpec),
         numeric_literals,
-        (
-            {column.name: "value" for column in schema}
-            if isinstance(specs[provider], MetricSpec)
-            else {}
-        ),
+        semantic_columns=_semantic_output_columns(provider, specs[provider]),
     )
 
 
@@ -1506,8 +1730,10 @@ def _bind_expression(
     aggregate = False
     numeric_literals = []
     row_count_wildcards: set[int] = set()
-    bound_columns: dict[str, tuple[str, str]] = {}
+    bound_columns: dict[str, tuple[object, str]] = {}
+    semantic_names: dict[str, str] = {}
     joined = source.is_joined
+    source_aliases = {alias.casefold() for alias in source.aliases}
     for node in expression.flatten():
         if isinstance(
             node,
@@ -1541,41 +1767,142 @@ def _bind_expression(
         if isinstance(node, ast.Number):
             numeric_literals.append(source.numeric_literals[id(node)])
         if isinstance(node, ast.Column):
-            context_key = (source.context_columns or {}).get(
-                node.identifier(quotes=False).casefold(),
-            )
+            reference_key = _column_reference_key(node)
+            context_key = (source.context_columns or {}).get(reference_key)
             if context_key is not None and not node.role and not node.dimension_ref:
-                dependencies[node.identifier(quotes=False)] = context_key
+                context_keys = tuple(
+                    dict.fromkeys((source.context_columns or {}).values()),
+                )
+                try:
+                    context_index = context_keys.index(context_key)
+                except ValueError as exc:
+                    raise _Unsupported("unresolved_dimension_context") from exc
+                dependencies[f"dimension:{context_index}:{context_key.field}"] = (
+                    context_key
+                )
+                bound_columns[reference_key] = (
+                    context_key,
+                    context_key.field,
+                )
                 continue
             if joined:
                 provider, path, has_type = _resolve_join_column(node, source)
                 if provider.is_source and not has_type:
                     raise _Unsupported("source_column_type_unavailable")
+                relation_index = _relation_index(source, provider)
+                semantic_name = (provider.semantic_columns or {}).get(
+                    path[0].casefold(),
+                )
                 column_key = ComponentKey(
                     provider.provider,
                     "output",
                     path[0],
                 )
-                identity = (provider.provider, ".".join(path))
-                dependencies[f"{identity[0]}:{identity[1]}"] = column_key
-                bound_columns[node.identifier(quotes=False).casefold()] = identity
+                identity = (relation_index, semantic_name or ".".join(path))
+                dependencies[f"relation:{identity[0]}:{identity[1]}"] = column_key
+                bound_columns[reference_key] = identity
+                if semantic_name:
+                    semantic_names[reference_key] = semantic_name
                 continue
             qualifier = ".".join(part.name for part in node.namespace)
             if node.role or node.dimension_ref:
                 raise _Unsupported("unsupported_expression_shape")
+            if (
+                qualifier
+                and qualifier.casefold() not in source_aliases
+                and len(node.namespace) == 1
+                and not node.namespace[0].quote_style
+                and not node.name.quote_style
+            ):
+                roots = [
+                    column
+                    for column in source.schema.values()
+                    if column.name.casefold() == qualifier.casefold()
+                ]
+                if len(roots) != 1:
+                    raise _Unsupported("unresolved_or_ambiguous_column")
+                root = roots[0]
+                root_type = _join_column_type(root.type) if root.type else None
+                if not isinstance(root_type, StructType):
+                    raise _Unsupported("resolved_column_schema_missing")
+                fields = [
+                    field
+                    for field in root_type.fields
+                    if field.name.name.casefold() == node.name.name.casefold()
+                ]
+                if len(fields) != 1:
+                    raise _Unsupported("resolved_column_schema_missing")
+                field = fields[0]
+                identity = (0, f"{root.name}.{field.name.name}")
+                dependencies[f"struct:{identity[1]}"] = ComponentKey(
+                    source.provider,
+                    "output",
+                    root.name,
+                )
+                bound_columns[reference_key] = identity
+                continue
             if qualifier and qualifier not in source.aliases:
                 raise _Unsupported("unresolved_or_ambiguous_column")
             name = node.name.name
-            if name not in source.schema:
-                raise _Unsupported("resolved_column_schema_missing")
-            if source.is_source and _parsed_type(source.schema[name].type) is None:
-                raise _Unsupported("source_column_type_unavailable")
-            semantic_name = source.semantic_columns.get(name, name)
-            dependencies[semantic_name] = ComponentKey(
-                source.provider,
-                "output",
-                name,
+            matched_name = (
+                name
+                if name in source.schema
+                else next(
+                    (
+                        column_name
+                        for column_name in source.schema
+                        if column_name.casefold() == name.casefold()
+                    ),
+                    None,
+                )
             )
+            if matched_name is None:
+                raise _Unsupported("resolved_column_schema_missing")
+            input_relation = source.providers[0]
+            if (
+                input_relation.is_source
+                and _parsed_type(source.schema[matched_name].type) is None
+            ):
+                raise _Unsupported("source_column_type_unavailable")
+            semantic_name = (input_relation.semantic_columns or {}).get(
+                matched_name.casefold(),
+            )
+            output_key = ComponentKey(
+                input_relation.provider,
+                "output",
+                matched_name,
+            )
+            if semantic_name:
+                dependencies[semantic_name] = output_key
+                bound_columns[reference_key] = (0, semantic_name)
+                semantic_names[reference_key] = semantic_name
+            else:
+                dependencies[matched_name] = output_key
+
+    return (
+        {
+            "ast": _canonicalize_expression_ast(
+                expression,
+                bound_columns,
+                require_bound=joined,
+                semantic_names=semantic_names,
+            ),
+            "numeric_literals": numeric_literals,
+        },
+        [(f"column:{name}", key) for name, key in sorted(dependencies.items())],
+        aggregate,
+    )
+
+
+def _canonicalize_expression_ast(
+    expression: ast.Node,
+    bound_columns: Mapping[str, tuple[object, str]],
+    *,
+    require_bound: bool = False,
+    semantic_names: Mapping[str, str] | None = None,
+) -> object:
+    """Serialize an expression after replacing relation names with bindings."""
+    semantic_names = semantic_names or {}
 
     def canonicalize(value: Any) -> Any:
         if isinstance(value, list):
@@ -1592,20 +1919,19 @@ def _bind_expression(
             "args_compiled",
         ):
             fields.pop(field, None)
-        if value["type"] == "Column" and joined:
-            parts = _serialized_column_parts(value)
-            identity = bound_columns.get(".".join(parts).casefold())
-            if identity is None:
+        if value["type"] == "Column":
+            reference = _serialized_column_reference(value)
+            semantic_name = semantic_names.get(reference)
+            if semantic_name is not None:
+                fields["name"]["fields"]["name"] = semantic_name
+            identity = bound_columns.get(reference)
+            if require_bound and identity is None:
                 raise _Unsupported("unresolved_or_ambiguous_column")
-            fields["bound_relation"] = identity[0]
-            fields["bound_field"] = identity[1]
+            if identity is not None:
+                fields["bound_relation"] = identity[0]
+                fields["bound_field"] = identity[1]
             fields["name"]["fields"]["namespace"] = None
-        elif value["type"] in {"Column", "Wildcard"}:
-            column_name = fields["name"]["fields"]["name"]
-            fields["name"]["fields"]["name"] = source.semantic_columns.get(
-                column_name,
-                column_name,
-            )
+        elif value["type"] == "Wildcard":
             fields["name"]["fields"]["namespace"] = None
         if value["type"] == "Name" and not fields.get("quote_style"):
             fields["name"] = fields["name"].lower()
@@ -1616,14 +1942,40 @@ def _bind_expression(
         }
         return value
 
+    return canonicalize(serialize_ast(expression, version=1))
+
+
+def _column_reference_key(column: ast.Column) -> str:
     return (
-        {
-            "ast": canonicalize(serialize_ast(expression, version=1)),
-            "numeric_literals": numeric_literals,
-        },
-        [(f"column:{name}", key) for name, key in sorted(dependencies.items())],
-        aggregate,
+        f"{column.identifier(quotes=False).casefold()}"
+        f"\x1f{column.role or ''}\x1f{column.dimension_ref or ''}"
     )
+
+
+def _serialized_column_reference(value: dict[str, Any]) -> str:
+    fields = value["fields"]
+    return (
+        f"{'.'.join(_serialized_column_parts(value)).casefold()}"
+        f"\x1f{fields.get('role') or ''}\x1f{fields.get('dimension_ref') or ''}"
+    )
+
+
+def _relation_index(source: _BoundSource, provider: _BoundInput) -> int:
+    """Return a stable FROM/join position for a bound relation."""
+    matches = [
+        index
+        for index, candidate in enumerate(source.providers)
+        if candidate is provider
+    ]
+    if not matches:
+        matches = [
+            index
+            for index, candidate in enumerate(source.providers)
+            if candidate == provider
+        ]
+    if len(matches) != 1:
+        raise _Unsupported("ambiguous_relation_binding")
+    return matches[0]
 
 
 def _serialized_column_parts(value: dict[str, Any]) -> list[str]:
@@ -1709,21 +2061,6 @@ def _definition(
     )
 
 
-def _semantic_output_name(spec: NodeSpec, output: str) -> str:
-    return "value" if isinstance(spec, MetricSpec) else output
-
-
-def _node_output_contract(
-    spec: NodeSpec,
-    output: str,
-    column: ColumnSpec | None,
-) -> dict[str, object]:
-    return {
-        **_output_column_contract(output, column),
-        "name": _semantic_output_name(spec, output),
-    }
-
-
 def _source_definitions(
     name: str,
     spec: SourceSpec,
@@ -1744,41 +2081,25 @@ def _source_definitions(
     for output in names:
         column = schema.get(output)
         parsed_type = _parsed_type(column.type) if column else None
+        output_contract = _output_column_contract(output, column)
+        output_contract["source"] = [spec.catalog, spec.schema_, spec.table]
         definitions.append(
             _definition(
                 ComponentKey(name, "output", output),
-                _output_column_contract(output, column),
+                output_contract,
                 precision="precise" if parsed_type else "unknown",
                 reasons=() if parsed_type else ("source_column_type_unavailable",),
                 unavailable=parsed_type is None,
             ),
         )
+    definitions.append(_node_result_definition(name, spec, names, columns))
     definitions.append(
-        _definition(
-            ComponentKey(name, "full"),
-            {
-                "node": _node_contract(spec, columns),
-                "output_layout": [
-                    _output_column_contract(output, schema.get(output))
-                    for output in names
-                ],
-            },
-            [
-                ("rows", ComponentKey(name, "rows")),
-                *(
-                    (f"output:{index}:{output}", ComponentKey(name, "output", output))
-                    for index, output in enumerate(names)
-                ),
-            ],
-        ),
-    )
-    definitions.append(
-        _calculation_definition(
+        _node_result_definition(
             name,
             spec,
             names,
-            ComponentKey(name, "rows"),
             columns,
+            kind="calculation",
         ),
     )
     return definitions
@@ -1884,7 +2205,7 @@ def _opaque_definitions(
         ),
         _definition(
             ComponentKey(name, "rows"),
-            {"opaque_component": opaque.token},
+            {},
             [("opaque", opaque)],
             precision=precision,
             reasons=reasons,
@@ -1894,11 +2215,14 @@ def _opaque_definitions(
     definitions.extend(
         _definition(
             ComponentKey(name, "output", output),
-            {"opaque_component": opaque.token, "output": output},
+            {
+                "output": _semantic_output_name(spec, output),
+            },
             [("opaque", opaque)],
             precision=precision,
             reasons=reasons,
             unavailable=unresolved,
+            semantic_field=("value" if isinstance(spec, MetricSpec) else None),
         )
         for output in output_names
     )
@@ -1906,9 +2230,10 @@ def _opaque_definitions(
         _definition(
             ComponentKey(name, "full"),
             {
-                "node": _node_contract(spec, columns),
-                "opaque_component": opaque.token,
-                "output_layout": list(output_names),
+                "node": _runtime_node_contract(spec, columns),
+                "output_layout": [
+                    _semantic_output_name(spec, output) for output in output_names
+                ],
             },
             [("opaque", opaque)],
             precision=precision,
@@ -1917,12 +2242,12 @@ def _opaque_definitions(
         ),
     )
     definitions.append(
-        _calculation_definition(
+        _node_result_definition(
             name,
             spec,
             output_names,
-            ComponentKey(name, "rows"),
             columns,
+            kind="calculation",
         ),
     )
     return definitions
@@ -1979,7 +2304,7 @@ def _query_definitions(
     implicit_links: list[dict[str, object]] = []
     implicit_dependencies: list[tuple[str, ComponentKey]] = []
     if isinstance(spec, MetricSpec):
-        context_columns = {}
+        context_columns: dict[str, ComponentKey] = {}
         for column in query.find_all(ast.Column):
             namespace = ".".join(part.name for part in column.namespace or ())
             if (
@@ -1990,13 +2315,20 @@ def _query_definitions(
                 )
                 and isinstance(specs.get(namespace), DimensionSpec)
             ):
-                context_columns[column.identifier(quotes=False).casefold()] = (
-                    ComponentKey(
-                        namespace,
-                        "output",
-                        column.name.name,
-                    )
+                if column.name.quote_style or any(
+                    part.quote_style for part in column.namespace or ()
+                ):
+                    raise _Unsupported("unsupported_implicit_dimension_identifier")
+                reference = _column_reference_key(column)
+                component = ComponentKey(
+                    namespace,
+                    "output",
+                    column.name.name,
                 )
+                existing = context_columns.get(reference)
+                if existing is not None and existing != component:
+                    raise _Unsupported("ambiguous_implicit_dimension_reference")
+                context_columns[reference] = component
         if context_columns:
             source = replace(source, context_columns=context_columns)
             implicit_links, implicit_dependencies, unresolved = (
@@ -2022,29 +2354,9 @@ def _query_definitions(
         raise _Unsupported("duplicate_output_name")
 
     outputs = {output: ComponentKey(name, "output", output) for output in output_names}
-    where = select.where
-    row_dependencies: dict[tuple[str, str, str, str], tuple[str, ComponentKey]] = {}
+    row_dependencies, row_payload = _bind_row_semantics(select, source)
     for label, key in implicit_dependencies:
         row_dependencies[(label, key.node, key.kind, key.field)] = (label, key)
-    for input_relation in source.providers:
-        label = (
-            "source_rows"
-            if not source.is_joined
-            else f"source_rows:{input_relation.provider}"
-        )
-        row_dependencies[(label, input_relation.provider, "rows", "")] = (
-            label,
-            ComponentKey(input_relation.provider, "rows"),
-        )
-    for label, key in source.join_dependencies:
-        row_dependencies[(label, key.node, key.kind, key.field)] = (label, key)
-    where_shape = None
-    if where is not None:
-        where_shape, dependencies, where_aggregate = _bind_expression(where, source)
-        if source.is_joined and where_aggregate:
-            raise _Unsupported("unsupported_join_aggregate")
-        for label, key in dependencies:
-            row_dependencies[(label, key.node, key.kind, key.field)] = (label, key)
     input_rows = ComponentKey(name, "rows", "input")
     aggregate_query = False
     output_definitions = []
@@ -2079,7 +2391,10 @@ def _query_definitions(
                 raise _Unsupported("unsupported_function") from exc
             conservative_projection = True
             conservative_projections.append(
-                {"output": output, "expression": expression_shape},
+                {
+                    "output": _semantic_output_name(spec, output),
+                    "expression": expression_shape,
+                },
             )
             opaque_dependencies.update(dependencies)
             dependencies = [*dependencies, ("opaque_projection", opaque)]
@@ -2099,9 +2414,9 @@ def _query_definitions(
                     "column": _node_output_contract(spec, output, declared),
                 },
                 output_dependencies,
-                semantic_field=("value" if isinstance(spec, MetricSpec) else None),
                 precision="conservative" if conservative_projection else "precise",
                 reasons=("unsupported_function",) if conservative_projection else (),
+                semantic_field=("value" if isinstance(spec, MetricSpec) else None),
             ),
         )
 
@@ -2109,6 +2424,13 @@ def _query_definitions(
         raise _Unsupported("unsupported_join_aggregate")
     if conservative_projections and aggregate_query:
         raise _Unsupported("unsupported_function")
+    row_payload["grain"] = (
+        "global_aggregate"
+        if aggregate_query
+        else "joined_rows"
+        if source.is_joined
+        else row_payload["grain"]
+    )
     opaque_definitions = []
     if conservative_projections:
         row_dependencies[("opaque_projection", name, "opaque", "")] = (
@@ -2125,26 +2447,13 @@ def _query_definitions(
             ),
         )
 
-    row_payload = (
-        {
-            "where": where_shape,
-            "grain": "global_aggregate" if aggregate_query else "source_rows",
-        }
-        if not source.is_joined
-        else {
-            "sources": [provider.provider for provider in source.providers],
-            "joins": list(source.joins),
-            "where": where_shape,
-            "grain": "joined_rows",
-        }
-    )
     if implicit_links:
         row_payload["implicit_dimension_links"] = implicit_links
     definitions = [
         *opaque_definitions,
         _definition(
             input_rows,
-            {"where": where_shape},
+            row_payload,
             row_dependencies.values(),
             precision="conservative" if implicit_links else "precise",
             reasons=(
@@ -2159,45 +2468,18 @@ def _query_definitions(
             row_payload,
             [("input_rows", input_rows)],
         ),
-        _definition(
-            ComponentKey(name, "full"),
-            {
-                "node": _node_contract(spec),
-                "output_layout": [
-                    _node_output_contract(
-                        spec,
-                        output,
-                        next(
-                            (
-                                column
-                                for column in _declared_columns(spec)
-                                if column.name == output
-                            ),
-                            None,
-                        ),
-                    )
-                    for output in output_names
-                ],
-            },
-            [
-                ("rows", ComponentKey(name, "rows")),
-                *(
-                    (
-                        f"output:{index}"
-                        if isinstance(spec, MetricSpec)
-                        else f"output:{index}:{output}",
-                        outputs[output],
-                    )
-                    for index, output in enumerate(output_names)
-                ),
-            ],
-        ),
-        _calculation_definition(
+        _node_result_definition(
             name,
             spec,
             output_names,
-            ComponentKey(name, "rows"),
+            _declared_columns(spec),
+        ),
+        _node_result_definition(
+            name,
+            spec,
+            output_names,
             schemas[name],
+            kind="calculation",
         ),
     ]
     return definitions
@@ -2243,76 +2525,48 @@ def build_component_definitions(
     join_column_cache: _JoinColumnCache = {}
     for name, spec in specs.items():
         names = output_names[name]
-        if name in reasons_by_node:
+        node_reason: str | None = (
+            reasons_by_node[name][0] if name in reasons_by_node else None
+        )
+        if node_reason is None:
+            if isinstance(spec, SourceSpec):
+                node_definitions = _source_definitions(name, spec, snapshot, names)
+            elif isinstance(spec, CubeSpec):
+                node_reason = "cube_dependency_context_unsupported"
+            else:
+                try:
+                    node_definitions = _query_definitions(
+                        name,
+                        spec,
+                        snapshot,
+                        specs,
+                        names,
+                        schemas,
+                        relation_cache,
+                        ancestry_cache,
+                        join_column_cache,
+                    )
+                except (DJParseException, TypeError, ValueError) as exc:
+                    node_reason = (
+                        exc.reason
+                        if isinstance(exc, _Unsupported)
+                        else "query_parse_failure"
+                        if isinstance(exc, DJParseException)
+                        else "unsupported_query_shape"
+                    )
+                    reasons_by_node[name] = (node_reason,)
+        if node_reason is not None:
             node_definitions = _opaque_definitions(
                 name,
                 spec,
                 names,
                 specs,
-                reasons_by_node[name][0],
+                node_reason,
                 snapshot,
                 schemas,
                 relation_cache,
                 ancestry_cache,
             )
-        elif isinstance(spec, SourceSpec):
-            node_definitions = _source_definitions(name, spec, snapshot, names)
-        elif isinstance(spec, CubeSpec):
-            node_definitions = _opaque_definitions(
-                name,
-                spec,
-                names,
-                specs,
-                "cube_dependency_context_unsupported",
-                snapshot,
-                schemas,
-                relation_cache,
-                ancestry_cache,
-            )
-        else:
-            try:
-                node_definitions = _query_definitions(
-                    name,
-                    spec,
-                    snapshot,
-                    specs,
-                    names,
-                    schemas,
-                    relation_cache,
-                    ancestry_cache,
-                    join_column_cache,
-                )
-            except _Unsupported as exc:
-                reasons_by_node[name] = (exc.reason,)
-                node_definitions = _opaque_definitions(
-                    name,
-                    spec,
-                    names,
-                    specs,
-                    exc.reason,
-                    snapshot,
-                    schemas,
-                    relation_cache,
-                    ancestry_cache,
-                )
-            except (DJParseException, TypeError, ValueError) as exc:
-                reason = (
-                    "query_parse_failure"
-                    if isinstance(exc, DJParseException)
-                    else "unsupported_query_shape"
-                )
-                reasons_by_node[name] = (reason,)
-                node_definitions = _opaque_definitions(
-                    name,
-                    spec,
-                    names,
-                    specs,
-                    reason,
-                    snapshot,
-                    schemas,
-                    relation_cache,
-                    ancestry_cache,
-                )
         for definition in node_definitions:
             definitions[definition.key.token] = definition
     return definitions, output_names, reasons_by_node

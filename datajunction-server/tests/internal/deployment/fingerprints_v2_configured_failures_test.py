@@ -139,6 +139,9 @@ def test_demand_context_returns_unknown_for_unresolved_or_unparseable_inputs(
             index,
             {},
             {},
+            {},
+            {},
+            {},
         )[0]
 
     assert demand(parent="ns.missing").digest is None
@@ -175,7 +178,7 @@ def test_configured_graph_preserves_known_reaggregate_and_marks_missing_metric()
     assert graph.nodes["ns.total"].full.digest
 
 
-def test_discovery_follows_derived_metrics_and_failed_formula_is_unknown(monkeypatch):
+def test_discovery_follows_derived_metrics_and_invalid_formula_is_unknown():
     nodes = specs()
     nodes["ns.base"] = MetricSpec(
         name="ns.base",
@@ -189,7 +192,7 @@ def test_discovery_follows_derived_metrics_and_failed_formula_is_unknown(monkeyp
     assert evaluate(nodes).nodes["ns.reader"].full.digest
 
     nodes["ns.derived_cube"] = CubeSpec(name="ns.derived_cube", metrics=["ns.derived"])
-    monkeypatch.setattr(configured, "_opaque_query_tokens", _parse_error)
+    nodes["ns.derived"].query = "SELECT ("
     assert evaluate(nodes).nodes["ns.derived_cube"].full.digest is None
 
 

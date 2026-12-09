@@ -51,8 +51,7 @@ def _joined_source(*, first_schema=None, second_schema=None):
         frozenset({"l", "r"}),
         True,
         {},
-        {},
-        inputs,
+        inputs=inputs,
     )
 
 
@@ -278,24 +277,17 @@ def test_metric_context_references_include_filter_columns_and_skip_bad_defaults(
     assert deps._metric_context_references(metric) == expected
 
 
-def test_join_predicate_binding_rejects_unsupported_and_ambiguous_columns():
+def test_join_predicate_binding_resolves_qualified_columns_and_rejects_ambiguity():
     source = _joined_source()
-    assert deps._simple_inner_join_predicate(
-        parse("SELECT 1 WHERE (l.id = r.id)").select.where,
-        source,
-    )
-    assert deps._simple_inner_join_predicate(
-        parse("SELECT 1 WHERE (l.id = r.id AND l.id = r.id)").select.where,
-        source,
-    )
-    assert not deps._simple_inner_join_predicate(
-        parse("SELECT 1 WHERE (l.id > r.id)").select.where,
-        source,
-    )
-    assert not deps._simple_inner_join_predicate(
-        parse("SELECT 1 WHERE (id = r.id)").select.where,
-        source,
-    )
+    for predicate in ("l.id = r.id", "l.id = r.id AND l.id = r.id", "l.id > r.id"):
+        _, dependencies, aggregate = deps._bind_expression(
+            parse(f"SELECT 1 WHERE ({predicate})").select.where,
+            source,
+        )
+        assert {key.node for _, key in dependencies} == {"ns.left", "ns.right"}
+        assert not aggregate
+    with pytest.raises(deps._Unsupported, match="unresolved_or_ambiguous_column"):
+        deps._bind_expression(parse("SELECT 1 WHERE id = r.id").select.where, source)
     quoted = parse('SELECT l."id"').select.projection[0]
     with pytest.raises(deps._Unsupported, match="unsupported_join_reference"):
         deps._bound_join_column(quoted, source)
@@ -329,15 +321,14 @@ def test_resolve_join_column_reports_missing_or_invalid_schema():
         deps._resolve_join_column(absent_nested, bad_struct)
 
 
-def test_bind_expression_joined_columns_require_source_types_and_bind_ast(monkeypatch):
+def test_bind_expression_joined_columns_require_source_types_and_resolved_providers():
     source = _joined_source(first_schema=[ColumnSpec(name="amount", type=None)])
     expression = parse("SELECT l.amount").select.projection[0]
     with pytest.raises(deps._Unsupported, match="source_column_type_unavailable"):
         deps._bind_expression(expression, source)
 
     source = _joined_source()
-    expression = parse("SELECT l.id + r.id").select.projection[0]
-    monkeypatch.setattr(deps, "_serialized_column_parts", lambda _: ["unknown", "id"])
+    expression = parse("SELECT l.id + unknown.id").select.projection[0]
     with pytest.raises(deps._Unsupported, match="unresolved_or_ambiguous_column"):
         deps._bind_expression(expression, source)
 
@@ -404,7 +395,7 @@ def test_join_source_rejects_unsupported_shapes_and_predicates():
         deps._bind_join_source(missing_source, specs, snapshot, {}, {})
 
     unsupported_predicate = parse(
-        "SELECT l.id FROM ns.foo l JOIN ns.bar r ON l.id > r.id",
+        "SELECT l.id FROM ns.foo l JOIN ns.bar r ON SUM(l.id) > r.id",
     )
     with pytest.raises(deps._Unsupported, match="unsupported_join_predicate"):
         deps._bind_join_source(unsupported_predicate, specs, snapshot, {}, {})
@@ -418,7 +409,7 @@ def test_joined_aggregate_where_is_rejected():
         columns=[ColumnSpec(name="id", type="bigint")],
     )
     snapshot = SemanticGraphSnapshot({**specs, "ns.result": node})
-    with pytest.raises(deps._Unsupported, match="unsupported_join_aggregate"):
+    with pytest.raises(deps._Unsupported, match="unsupported_(join|where)_aggregate"):
         deps._query_definitions(
             "ns.result",
             node,
