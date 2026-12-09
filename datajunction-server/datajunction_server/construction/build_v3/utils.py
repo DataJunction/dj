@@ -213,9 +213,9 @@ def add_dimensions_from_metric_expressions(
     weren't explicitly requested by the user or marked as required_dimensions.
     We add them so they're included in the grain group SQL.
 
-    Also scans the original metric query's window function ORDER BY clauses, because
+    Also scans the original metric query's window PARTITION BY and ORDER BY clauses, because
     decomposition strips OVER clauses from derived_ast (the combiner_ast source), so
-    ORDER BY dimension refs like ``common.dimensions.time.date.dateint`` would otherwise
+    window key refs like ``common.dimensions.time.date.dateint`` would otherwise
     be invisible to this scan.
 
     Args:
@@ -242,20 +242,20 @@ def add_dimensions_from_metric_expressions(
                 continue
             _try_add_dim_to_ctx(full_name, ctx, existing_dims, "metric expression")
 
-        # Also scan the original metric query for window function ORDER BY dimension refs.
+        # Also scan the original metric query for explicit window keys.
         # During decomposition, aggregation functions like SUM(...) OVER (ORDER BY dim)
         # are replaced with component names, losing the OVER clause from derived_ast.
-        # So combiner_ast.find_all(ast.Column) never sees ORDER BY dimension refs.
+        # So combiner_ast.find_all(ast.Column) may not see the window key refs.
         metric_node = ctx.nodes.get(metric_name)
         if metric_node:  # pragma: no branch
             original_query = ctx.get_parsed_query(metric_node)
             for func in original_query.find_all(ast.Function):
-                if not func.over or not func.over.order_by:
+                if not func.over:
                     continue
-                for sort_item in func.over.order_by:
-                    for col in sort_item.find_all(ast.Column):
+                for window_key in [*func.over.partition_by, *func.over.order_by]:
+                    for col in window_key.find_all(ast.Column):
                         full_name = with_role(col, get_column_full_name(col))
-                        # Window ordering requires grouped output, even if a
+                        # Window keys require grouped output, even if a
                         # filter already added the dimension. Aggregate inputs
                         # found by the combiner scan can remain filter-only.
                         ctx.filter_dimensions.discard(full_name)
@@ -263,7 +263,7 @@ def add_dimensions_from_metric_expressions(
                             full_name,
                             ctx,
                             existing_dims,
-                            "metric window ORDER BY",
+                            "metric window key",
                         )
 
 

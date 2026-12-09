@@ -3822,6 +3822,87 @@ class TestNonDecomposableMetrics:
         } == {"v3.product.category", "v3.date.date_id[order]"}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("include_required_dimensions", [True, False])
+    @pytest.mark.parametrize("ordered", [True, False])
+    async def test_filtered_window_partitions_remain_grouped(
+        self,
+        client_with_build_v3,
+        session,
+        include_required_dimensions,
+        ordered,
+    ):
+        """A multi-value partition filter must retain independent window series."""
+        expression = (
+            "LAG(v3.total_revenue, 1) OVER (PARTITION BY v3.product.category "
+            "ORDER BY v3.date.date_id[order])"
+            if ordered
+            else "SUM(v3.total_revenue) OVER (PARTITION BY v3.product.category)"
+        )
+        response = await client_with_build_v3.post(
+            "/nodes/metric/",
+            json={
+                "name": "v3.filtered_partition_revenue",
+                "query": f"SELECT {expression}",
+                "mode": "published",
+                "required_dimensions": ["v3.date.date_id[order]"],
+            },
+        )
+        assert response.status_code in (200, 201), response.json()
+        result = await build_metrics_sql(
+            session,
+            metrics=["v3.filtered_partition_revenue"],
+            dimensions=["v3.date.date_id[order]"],
+            filters=["v3.product.category IN ('A', 'B')"],
+            dialect=Dialect.TRINO,
+            use_materialized=False,
+            include_required_dimensions=include_required_dimensions,
+        )
+        assert {
+            column.semantic_name
+            for column in result.columns
+            if column.semantic_type == "dimension"
+        } == {"v3.product.category", "v3.date.date_id[order]"}
+
+        with duckdb.connect() as connection:
+            connection.execute("ATTACH ':memory:' AS \"default\"")
+            connection.execute('USE "default"')
+            connection.execute("CREATE SCHEMA v3")
+            connection.execute("CREATE TABLE v3.dates (date_id INT)")
+            connection.execute("INSERT INTO v3.dates VALUES (1), (2)")
+            connection.execute(
+                "CREATE TABLE v3.products (product_id INT, category VARCHAR)",
+            )
+            connection.execute(
+                "INSERT INTO v3.products VALUES (1, 'A'), (2, 'B'), (3, 'C')",
+            )
+            connection.execute("CREATE TABLE v3.orders (order_id INT, order_date INT)")
+            connection.execute("INSERT INTO v3.orders VALUES (1, 1), (2, 2)")
+            connection.execute(
+                "CREATE TABLE v3.order_items "
+                "(order_id INT, product_id INT, quantity INT, unit_price DOUBLE)",
+            )
+            connection.execute(
+                "INSERT INTO v3.order_items VALUES "
+                "(1, 1, 1, 100), (2, 1, 1, 200), "
+                "(1, 2, 1, 10), (2, 2, 1, 20), (1, 3, 1, 9999)",
+            )
+            cursor = connection.execute(
+                result.sql.replace("default.v3.", '"default".v3.'),
+            )
+            names = [column[0] for column in cursor.description]
+            rows = [dict(zip(names, row)) for row in cursor.fetchall()]
+        actual = {
+            (row["category"], row["date_id_order"]): row["filtered_partition_revenue"]
+            for row in rows
+        }
+        assert len(rows) == 4
+        assert actual == (
+            {("A", 1): None, ("A", 2): 100, ("B", 1): None, ("B", 2): 10}
+            if ordered
+            else {("A", 1): 300, ("A", 2): 300, ("B", 1): 30, ("B", 2): 30}
+        )
+
+    @pytest.mark.asyncio
     async def test_non_decomposable_metric_max_by(self, client_with_build_v3):
         """
         Test that non-decomposable metrics like MAX_BY are handled in metrics SQL.

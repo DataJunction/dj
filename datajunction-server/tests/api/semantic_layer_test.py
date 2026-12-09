@@ -1539,10 +1539,19 @@ async def test_group_limit_required_grain_ranking_order_and_having(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("group_others", [False, True])
 @pytest.mark.parametrize("filtered", [False, True])
-async def test_group_limit_rejects_window_ranking_with_required_order_dimension(
+@pytest.mark.parametrize(
+    "window_clause",
+    [
+        "ORDER BY sem.region.region_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+        "PARTITION BY sem.region.region_id",
+        "PARTITION BY sem.region.region_id ORDER BY sem.region.region_name",
+    ],
+)
+async def test_group_limit_rejects_window_ranking_with_required_window_dimension(
     client: AsyncClient,
     group_others,
     filtered,
+    window_clause,
 ):
     """A filter must not hide the window's intrinsic grain from the guard."""
     await _setup_cube(client)
@@ -1551,13 +1560,9 @@ async def test_group_limit_rejects_window_ranking_with_required_order_dimension(
             "/nodes/metric/",
             json={
                 "name": "sem.cumulative_sales",
-                "description": "Cumulative sales ordered by region ID",
+                "description": "Window sales metric requiring region ID",
                 "mode": "published",
-                "query": (
-                    "SELECT SUM(sem.total_amount) OVER "
-                    "(ORDER BY sem.region.region_id "
-                    "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
-                ),
+                "query": f"SELECT SUM(sem.total_amount) OVER ({window_clause})",
                 "required_dimensions": ["sem.region.region_id"],
             },
         ),
