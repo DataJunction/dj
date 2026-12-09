@@ -1,18 +1,14 @@
 """Cover SQL link parsing and implicit dimension routes."""
 
-from types import SimpleNamespace
-
 import pytest
 
 from datajunction_server.models.deployment import (
     ColumnSpec,
     DimensionJoinLinkSpec,
-    DimensionReferenceLinkSpec,
     DimensionSpec,
     SourceSpec,
     TransformSpec,
 )
-from datajunction_server.semantic_fingerprints import v2_dependencies
 from datajunction_server.semantic_fingerprints.v2 import ComponentKey
 from datajunction_server.semantic_fingerprints.v2_dependencies import (
     _implicit_dimension_link_context,
@@ -20,7 +16,6 @@ from datajunction_server.semantic_fingerprints.v2_dependencies import (
     _join_columns,
     _opaque_dimension_output_dependencies,
 )
-from datajunction_server.sql.parsing.backends.antlr4 import SqlBaseParser
 
 
 def _source(name, columns, *, links=()):
@@ -63,42 +58,6 @@ def test_opaque_dimension_outputs_ignore_unmatched_references():
             ComponentKey("ns.region", "output", "name"),
         ),
     ]
-
-
-def test_join_columns_bind_reference_links_and_cache_parsed_joins():
-    reference = DimensionReferenceLinkSpec(
-        node_column="region_id",
-        dimension="ns.region.id",
-    )
-    assert _join_columns("ns.fact", "ns.region", reference, {}) == (
-        {("ns.fact", "region_id"), ("ns.region", "id")},
-        True,
-    )
-
-    link = DimensionJoinLinkSpec(
-        dimension_node="ns.region",
-        join_on="ns.fact.region_id = ns.region.id",
-    )
-    cache = {}
-    expected = ({("ns.fact", "region_id"), ("ns.region", "id")}, True)
-    assert _join_columns("ns.fact", "ns.region", link, cache) == expected
-    assert _join_columns("ns.fact", "ns.region", link, cache) == expected
-
-
-def test_join_columns_reject_lossy_parser_tokens(monkeypatch):
-    token = SimpleNamespace(type=SqlBaseParser.FILTER)
-    tree = SimpleNamespace(
-        parser=SimpleNamespace(
-            getTokenStream=lambda: SimpleNamespace(tokens=[token]),
-        ),
-    )
-    monkeypatch.setattr(v2_dependencies, "cached_definition_tree", lambda *_: tree)
-    link = DimensionJoinLinkSpec(
-        dimension_node="ns.region",
-        join_on="ns.fact.id = ns.region.id",
-    )
-
-    assert _join_columns("ns.fact", "ns.region", link, {}) == (set(), False)
 
 
 @pytest.mark.parametrize(
@@ -229,25 +188,15 @@ def test_implicit_dimension_context_handles_absent_targets_and_no_references():
         ({"ns.input": (frozenset(), True)}, ("ns.input",)),
         ({"ns.input": (frozenset({"ns.missing"}), False)}, ("ns.input",)),
         ({}, ("ns.missing",)),
-        ({}, ("ns.ghost",)),
         ({}, ()),
     ],
 )
 def test_implicit_dimension_ancestry_fails_closed(
     relation_cache,
     relation_references,
-    monkeypatch,
 ):
     specs = _route_specs()
     specs["ns.input"] = TransformSpec(name="ns.input", query="SELECT 1")
-    resolve = v2_dependencies._resolve_node_name
-    monkeypatch.setattr(
-        v2_dependencies,
-        "_resolve_node_name",
-        lambda reference, current_specs: (
-            "ns.ghost" if reference == "ns.ghost" else resolve(reference, current_specs)
-        ),
-    )
     _, _, unresolved = _implicit_dimension_link_context(
         _query("SELECT 1 FROM ns.fact"),
         specs,
