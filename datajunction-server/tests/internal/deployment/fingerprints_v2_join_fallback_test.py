@@ -4,6 +4,7 @@ import asyncio
 
 import pytest
 
+import datajunction_server.database  # noqa: F401
 from datajunction_server.semantic_fingerprints import v2_dependencies as deps
 from datajunction_server.models.deployment import (
     ColumnSpec,
@@ -120,6 +121,31 @@ def _mobile_join_specs(*, query=None):
         query="SELECT SUM(amount) FROM ns.mobile_sessions",
     )
     return sessions, device_rows, device, joined, count, amount
+
+
+def _join_chain_specs(*, query=None):
+    columns = [("id", "bigint"), ("amount", "double"), ("enabled", "boolean")]
+    orders, regions, zones = (
+        _source(f"ns.{name}", name, columns) for name in ("orders", "regions", "zones")
+    )
+    joined = TransformSpec(
+        name="ns.joined_orders",
+        query=query
+        or """
+            SELECT o.amount + z.amount AS adjusted_amount,
+                   r.enabled AS region_note
+            FROM ns.orders AS o
+            JOIN ns.regions AS r
+              ON o.id = r.id AND r.enabled = true
+            LEFT JOIN ns.zones AS z
+              ON r.id = z.id AND z.enabled = true AND 1 = 1
+        """,
+    )
+    total = MetricSpec(
+        name="ns.chain_total",
+        query="SELECT SUM(adjusted_amount) FROM ns.joined_orders",
+    )
+    return orders, regions, zones, joined, total
 
 
 def test_joined_fallback_tracks_all_input_calculations():
@@ -254,6 +280,124 @@ def test_referenced_join_value_changes_only_its_metric():
         )
         == "changed"
     )
+
+
+@pytest.mark.parametrize("provider_index", [0, 1, 2])
+def test_each_join_chain_provider_row_change_propagates(provider_index):
+    specs = _join_chain_specs()
+    before = _evaluate(*specs)
+    changed_specs = list(specs)
+    provider = changed_specs[provider_index]
+    changed_specs[provider_index] = provider.model_copy(
+        update={"table": f"{provider.table}_v2"},
+    )
+    after = _evaluate(*changed_specs)
+
+    assert before.nodes["ns.joined_orders"].precision == "precise"
+    assert _comparison(before, after, "ns.joined_orders", "rows") == "changed"
+    assert _comparison(before, after, "ns.chain_total", "full") == "changed"
+
+
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        ("r.enabled = true", "r.enabled = false"),
+        ("z.enabled = true", "z.enabled = false"),
+        ("1 = 1", "1 = 0"),
+        ("LEFT JOIN ns.zones", "JOIN ns.zones"),
+    ],
+)
+def test_each_join_predicate_changes_joined_rows(old, new):
+    specs = _join_chain_specs()
+    before = _evaluate(*specs)
+    orders, regions, zones, joined, total = specs
+    changed = joined.model_copy(update={"query": joined.query.replace(old, new)})
+    after = _evaluate(orders, regions, zones, changed, total)
+
+    assert before.nodes["ns.joined_orders"].precision == "precise"
+    assert _comparison(before, after, "ns.joined_orders", "rows") == "changed"
+
+
+def test_join_chain_rejects_forward_alias_references():
+    specs = _join_chain_specs(
+        query="""
+            SELECT o.amount AS amount
+            FROM ns.orders AS o
+            JOIN ns.regions AS r ON o.id = z.id
+            JOIN ns.zones AS z ON r.id = z.id
+        """,
+    )
+    result = _evaluate(*specs)
+
+    assert result.nodes["ns.joined_orders"].precision == "conservative"
+
+
+def test_join_chain_used_and_unused_outputs_have_separate_dependencies():
+    specs = _join_chain_specs()
+    before = _evaluate(*specs)
+    orders, regions, zones, joined, total = specs
+    unused_changed = joined.model_copy(
+        update={"query": joined.query.replace("r.enabled AS", "r.id AS")},
+    )
+    unused_result = _evaluate(orders, regions, zones, unused_changed, total)
+    used_changed = joined.model_copy(
+        update={"query": joined.query.replace("z.amount", "o.amount")},
+    )
+    used_result = _evaluate(orders, regions, zones, used_changed, total)
+
+    assert _comparison(before, unused_result, "ns.chain_total", "full") == "unchanged"
+    assert _comparison(before, used_result, "ns.chain_total", "full") == "changed"
+
+
+@pytest.mark.parametrize(
+    "old_expression, new_expression",
+    [
+        (
+            "NF_DATEADD('day', 1, start_date)",
+            "NF_DATEADD('day', 2, start_date)",
+        ),
+        (
+            "NF_DATEDIFF('day', start_date, end_date)",
+            "NF_DATEDIFF('day', end_date, start_date)",
+        ),
+    ],
+)
+def test_verified_nflx_date_functions_change_only_their_consumers(
+    old_expression,
+    new_expression,
+):
+    source = _source(
+        "ns.dates",
+        "dates",
+        [
+            ("start_date", "date"),
+            ("end_date", "date"),
+            ("amount", "double"),
+        ],
+    )
+    transform = TransformSpec(
+        name="ns.date_result",
+        query=f"SELECT amount, {old_expression} AS result FROM ns.dates",
+    )
+    amount_metric = MetricSpec(
+        name="ns.amount_total",
+        query="SELECT SUM(amount) FROM ns.date_result",
+    )
+    result_metric = MetricSpec(
+        name="ns.date_result_max",
+        query="SELECT MAX(result) FROM ns.date_result",
+    )
+    before = _evaluate(source, transform, amount_metric, result_metric)
+    changed = transform.model_copy(
+        update={
+            "query": transform.query.replace(old_expression, new_expression),
+        },
+    )
+    after = _evaluate(source, changed, amount_metric, result_metric)
+
+    assert before.nodes["ns.date_result"].precision == "precise"
+    assert _comparison(before, after, "ns.date_result_max", "full") == "changed"
+    assert _comparison(before, after, "ns.amount_total", "full") == "unchanged"
 
 
 def test_same_named_and_nested_join_columns_keep_provider_identity():
@@ -605,15 +749,11 @@ def test_cte_fallback_resolves_the_underlying_source_not_the_cte_alias():
         ),
         (
             "SELECT a.id FROM ns.alpha a JOIN ns.beta b ON id = b.id",
-            "unsupported_join_predicate",
+            "unresolved_or_ambiguous_column",
         ),
         (
             "SELECT a.id FROM ns.alpha a JOIN ns.beta b ON a.id = z.id",
-            "unsupported_join_predicate",
-        ),
-        (
-            "SELECT a.id FROM ns.alpha a JOIN ns.beta b ON a.id > b.id",
-            "unsupported_join_predicate",
+            "unresolved_or_ambiguous_column",
         ),
     ],
 )
