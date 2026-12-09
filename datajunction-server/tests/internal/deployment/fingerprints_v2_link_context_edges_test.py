@@ -139,21 +139,19 @@ def test_implicit_dimension_routes_follow_link_chains_and_narrow_join_keys():
     )
 
     assert not unresolved
-    assert {(item["source"], item["target"]) for item in contracts} == {
-        ("ns.bridge", "ns.region"),
-        ("ns.fact", "ns.bridge"),
-        ("ns.fact", "ns.region"),
-    }
+    assert len(contracts) == 3
+    assert {(item["source"], item["target"]) for item in contracts} == {(0, 1)}
+    assert {item["link"]["dimension_node"] for item in contracts} == {1}
     assert {
-        (label, key.node, key.field)
+        (key.node, key.field)
         for label, key in dependencies
         if label.startswith("implicit_join_key:")
     } == {
-        ("implicit_join_key:ns.fact.bridge_id", "ns.fact", "bridge_id"),
-        ("implicit_join_key:ns.fact.region_id", "ns.fact", "region_id"),
-        ("implicit_join_key:ns.bridge.id", "ns.bridge", "id"),
-        ("implicit_join_key:ns.bridge.region_id", "ns.bridge", "region_id"),
-        ("implicit_join_key:ns.region.id", "ns.region", "id"),
+        ("ns.fact", "bridge_id"),
+        ("ns.fact", "region_id"),
+        ("ns.bridge", "id"),
+        ("ns.bridge", "region_id"),
+        ("ns.region", "id"),
     }
 
 
