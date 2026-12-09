@@ -969,7 +969,7 @@ def _resolve_higher_order_function(
     func: ast.Function,
     scope: "TypeScope",
 ) -> ColumnType | None:
-    """Infer the return type of higher-order functions (AGGREGATE, FILTER, TRANSFORM).
+    """Infer the return type of higher-order functions.
 
     These functions use lambda expressions whose parameters (c, acc, etc.) are
     not in the table scope, so the AST's built-in type inference fails.  We
@@ -990,6 +990,12 @@ def _resolve_higher_order_function(
         # finish lambda can transform it — but without resolving lambdas
         # the initial value is our best signal.
         return _resolve_expr_type(args[1], scope)
+
+    if name in ("EXISTS", "FORALL") and len(args) == 2:
+        # Predicate lambdas always produce a boolean, but only for array input
+        if isinstance(_resolve_expr_type(args[0], scope), (ListType, UnknownType)):
+            return BooleanType()
+        return None
 
     if name == "FILTER" and len(args) >= 1:
         # FILTER(array, predicate) → same array type as input
@@ -1056,6 +1062,8 @@ def _resolve_expr_type(
         # can't resolve it (lambda body columns aren't in scope).
         hof_result = _resolve_higher_order_function(expr, scope)
         if hof_result is not None:
+            # Enclosing calls read this through expr.type
+            expr._type_override = hof_result  # type: ignore[attr-defined]
             return hof_result
         return UnknownType()
 
@@ -1157,6 +1165,17 @@ def _stamp_types_recursive(node: ast.Node, scope: "TypeScope"):
     if isinstance(node, ast.Lambda):
         return
     if isinstance(node, (ast.Query, ast.Select)):  # pragma: no cover
+        return
+
+    # Nested calls: resolve first so a fallback type is visible to the caller
+    if isinstance(node, ast.Function) and not getattr(node, "_resolving", False):
+        node._resolving = True  # type: ignore[attr-defined]
+        try:
+            _resolve_expr_type(node, scope)
+        except TypeResolutionError as exc:
+            scope.errors.append(str(exc))
+        finally:
+            node._resolving = False  # type: ignore[attr-defined]
         return
 
     # Resolve and stamp this node's type

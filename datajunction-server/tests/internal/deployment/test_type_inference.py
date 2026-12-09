@@ -18,8 +18,11 @@ from datajunction_server.sql.parsing.types import (
     DateType,
     DoubleType,
     IntegerType,
+    ListType,
+    NestedField,
     NullType,
     StringType,
+    StructType,
     TimestampType,
     UnknownType,
 )
@@ -1565,6 +1568,83 @@ class TestLambdaFunctions:
             source,
         )
         assert result.output_columns[0][0] == "doubled"
+
+    @pytest.mark.parametrize("func", ["EXISTS", "FORALL"])
+    def test_exists_and_forall_return_boolean(self, func):
+        """EXISTS/FORALL are boolean even when the lambda body can't be typed."""
+        items = ListType(
+            element_type=StructType(
+                NestedField("sku", StringType()),
+                NestedField("quantity", BigIntType()),
+            ),
+        )
+        source = _col_map(
+            ("default.orders", [("items", items), ("min_quantity", BigIntType())]),
+        )
+        result = validate_node_query(
+            f"SELECT {func}(o.items, x -> x.sku IS NOT NULL "
+            "AND o.min_quantity = FLOOR(CAST(x.quantity AS DOUBLE) / 1000.0)) "
+            "AS flag FROM default.orders AS o",
+            source,
+        )
+        assert result.errors == []
+        assert result.output_columns == [("flag", BooleanType())]
+
+    @pytest.mark.parametrize(
+        "expr",
+        [
+            "COALESCE({call}, FALSE)",
+            "{call} AND TRUE",
+            "CASE WHEN {call} THEN 1 ELSE 0 END > 0",
+        ],
+    )
+    def test_wrapped_exists_returns_boolean(self, expr):
+        """The EXISTS fallback also applies when the call is nested in another expression."""
+        items = ListType(
+            element_type=StructType(
+                NestedField("sku", StringType()),
+                NestedField("quantity", BigIntType()),
+            ),
+        )
+        source = _col_map(
+            ("default.orders", [("items", items), ("min_quantity", BigIntType())]),
+        )
+        call = (
+            "EXISTS(o.items, x -> x.sku IS NOT NULL "
+            "AND o.min_quantity = FLOOR(CAST(x.quantity AS DOUBLE) / 1000.0))"
+        )
+        result = validate_node_query(
+            f"SELECT {expr.format(call=call)} AS flag FROM default.orders AS o",
+            source,
+        )
+        assert result.errors == []
+        assert result.output_columns == [("flag", BooleanType())]
+
+    def test_exists_rejects_non_array_input(self):
+        """The fallback does not hide a first argument that isn't an array."""
+        source = _col_map(
+            (
+                "default.orders",
+                [("items", StringType()), ("min_quantity", BigIntType())],
+            ),
+        )
+        result = validate_node_query(
+            "SELECT EXISTS(o.items, x -> o.min_quantity > 0) AS flag "
+            "FROM default.orders AS o",
+            source,
+        )
+        assert result.errors != []
+        assert result.output_columns[0][1] != BooleanType()
+
+    def test_nested_higher_order_error_is_reported(self):
+        """An unresolvable argument inside a nested call is reported, not raised."""
+        source = _col_map(("default.orders", [("min_quantity", BigIntType())]))
+        result = validate_node_query(
+            "SELECT COALESCE(FILTER(o.missing, x -> x > 0), NULL) AS flag "
+            "FROM default.orders AS o",
+            source,
+        )
+        assert result.errors != []
 
 
 class TestInlineTable:
