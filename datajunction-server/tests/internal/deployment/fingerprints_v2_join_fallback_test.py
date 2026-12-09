@@ -4,8 +4,10 @@ import asyncio
 
 import pytest
 
+from datajunction_server.semantic_fingerprints import v2_dependencies as deps
 from datajunction_server.models.deployment import (
     ColumnSpec,
+    CubeSpec,
     DimensionJoinLinkSpec,
     DimensionSpec,
     MetricSpec,
@@ -18,6 +20,7 @@ from datajunction_server.semantic_fingerprints.v2 import (
     compare_components,
     compute_v2_fingerprints,
 )
+from datajunction_server.sql.parsing.backends.antlr4 import parse
 
 
 def _source(name, table, columns, *, dimension_links=None):
@@ -327,6 +330,7 @@ def test_same_named_and_nested_join_columns_keep_provider_identity():
         'SELECT s.session_id FROM ns.profile_sessions AS "s" JOIN ns.device d ON s.device_type_id = d.device_type_id AND s.device_model = d.device_model',
         "SELECT s.device_type_id.missing FROM ns.profile_sessions s JOIN ns.device d ON s.device_type_id = d.device_type_id AND s.device_model = d.device_model",
         "SELECT * FROM ns.profile_sessions s JOIN ns.device d ON s.device_type_id = d.device_type_id AND s.device_model = d.device_model",
+        "SELECT s.session_id FROM ns.profile_sessions s JOIN ns.device d ON s.device_type_id = d.device_type_id WHERE SUM(s.amount) > 0",
     ],
 )
 def test_outer_and_other_join_shapes_remain_conservative(query):
@@ -583,3 +587,118 @@ def test_cte_fallback_resolves_the_underlying_source_not_the_cte_alias():
         compare_components(before.nodes["ns.cte"].full, after.nodes["ns.cte"].full)
         == "changed"
     )
+
+
+@pytest.mark.parametrize(
+    "query, reason",
+    [
+        ("WITH c AS (SELECT 1) SELECT * FROM c", "unsupported_query_shape"),
+        ("SELECT 1", "unsupported_from_expression"),
+        ("SELECT a.id FROM ns.alpha a", "unsupported_join"),
+        (
+            'SELECT a.id FROM ns.alpha "a" JOIN ns.beta b ON a.id = b.id',
+            "unsupported_table_modifier",
+        ),
+        (
+            "SELECT a.id FROM ns.missing a JOIN ns.beta b ON a.id = b.id",
+            "unresolved_source",
+        ),
+        (
+            "SELECT a.id FROM ns.alpha a JOIN ns.beta b ON id = b.id",
+            "unsupported_join_predicate",
+        ),
+        (
+            "SELECT a.id FROM ns.alpha a JOIN ns.beta b ON a.id = z.id",
+            "unsupported_join_predicate",
+        ),
+        (
+            "SELECT a.id FROM ns.alpha a JOIN ns.beta b ON a.id > b.id",
+            "unsupported_join_predicate",
+        ),
+    ],
+)
+def test_join_binding_rejects_unsupported_inputs(query, reason):
+    specs = {
+        f"ns.{name}": _source(f"ns.{name}", name, [("id", "bigint")])
+        for name in ("alpha", "beta")
+    }
+    with pytest.raises(deps._Unsupported, match=reason):
+        deps._bind_join_source(
+            parse(query),
+            specs,
+            SemanticGraphSnapshot(specs),
+            {},
+            {},
+        )
+
+
+@pytest.mark.parametrize(
+    "expression, details_type, reason",
+    [
+        ('a."id"', "struct<x:int>", "unsupported_join_reference"),
+        ("id", "struct<x:int>", "unresolved_or_ambiguous_column"),
+        ("a.missing", "struct<x:int>", "resolved_column_schema_missing"),
+        ("a.details.x", None, "resolved_column_schema_missing"),
+        ("a.details", None, "source_column_type_unavailable"),
+        ("a.details.x", "bigint", "unresolved_or_ambiguous_column"),
+        ("a.details.missing", "struct<x:int>", "resolved_column_schema_missing"),
+    ],
+)
+def test_joined_column_binding_requires_one_typed_provider(
+    expression,
+    details_type,
+    reason,
+):
+    specs = {
+        f"ns.{name}": _source(
+            f"ns.{name}",
+            name,
+            [("id", "bigint"), ("details", details_type)],
+        )
+        for name in ("alpha", "beta")
+    }
+    query = parse("SELECT a.id FROM ns.alpha a JOIN ns.beta b ON a.id = b.id")
+    source = deps._bind_join_source(query, specs, SemanticGraphSnapshot(specs), {}, {})
+    column = parse(f"SELECT {expression}").select.projection[0]
+    with pytest.raises(deps._Unsupported, match=reason):
+        deps._bind_expression(column, source)
+
+
+@pytest.mark.parametrize("cube", [False, True])
+def test_opaque_fallback_without_relation_cache_preserves_availability(cube):
+    spec = (
+        CubeSpec(name="ns.cube", metrics=["ns.total"])
+        if cube
+        else TransformSpec(name="ns.constant", query="SELECT 1 AS value LIMIT 1")
+    )
+    definitions = deps._opaque_definitions(
+        spec.name,
+        spec,
+        ("value",),
+        {},
+        "unsupported_shape",
+        SemanticGraphSnapshot({}),
+    )
+    assert (
+        next(item for item in definitions if item.key.kind == "full").unavailable
+        == cube
+    )
+
+
+def test_joined_serialization_cannot_drop_a_bound_column(monkeypatch):
+    specs = {
+        f"ns.{name}": _source(f"ns.{name}", name, [("id", "bigint")])
+        for name in ("alpha", "beta")
+    }
+    query = parse("SELECT a.id FROM ns.alpha a JOIN ns.beta b ON a.id = b.id")
+    source = deps._bind_join_source(query, specs, SemanticGraphSnapshot(specs), {}, {})
+    serialize = deps.serialize_ast
+
+    def missing_field(expression, version):
+        result = serialize(expression, version=version)
+        result["fields"]["name"]["fields"]["name"] = "missing"
+        return result
+
+    monkeypatch.setattr(deps, "serialize_ast", missing_field)
+    with pytest.raises(deps._Unsupported, match="unresolved_or_ambiguous_column"):
+        deps._bind_expression(query.select.projection[0], source)
