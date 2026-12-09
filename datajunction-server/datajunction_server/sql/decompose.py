@@ -1063,8 +1063,10 @@ DUPLICATION_INVARIANT_AGGREGATIONS = frozenset(
         # idempotent either way, so duplication can't move them.
         dj_functions.HllUnion,
         dj_functions.HllSketchUnion,
-        # Idempotent boolean AND
+        # Idempotent boolean aggregates
         dj_functions.Every,
+        dj_functions.BoolOr,
+        dj_functions.BoolAnd,
     },
 )
 

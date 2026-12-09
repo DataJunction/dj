@@ -77,6 +77,54 @@ async def test_bad_combo_types() -> None:
     assert "got an invalid combination of types" in str(exc)
 
 
+@pytest.mark.parametrize("name", ["BOOL_OR", "BOOL_AND"])
+class TestBooleanAggregates:
+    def test_boolean_input_returns_boolean(self, name: str) -> None:
+        function = function_registry[name]
+        arg = ast.Column(ast.Name("x"), _type=BooleanType())
+        assert function.infer_type(arg) == BooleanType()
+        assert function.dialects == [Dialect.SPARK, Dialect.TRINO]
+
+    def test_parser_recognizes_aggregate(self, name: str) -> None:
+        query = parse(f"SELECT {name}(TRUE)")
+        expression = query.select.projection[0]
+        assert isinstance(expression, ast.Function)
+        assert expression.is_aggregation()
+        assert expression.type == BooleanType()
+
+    def test_numeric_indicator_infers_integer(self, name: str) -> None:
+        query = parse(f"SELECT CAST({name}(TRUE) AS INTEGER)")
+        expression = query.select.projection[0]
+        assert isinstance(expression, ast.Cast)
+        assert expression.is_aggregation()
+        assert expression.type == IntegerType()
+
+    def test_null_input_returns_boolean(self, name: str) -> None:
+        expression = parse(f"SELECT {name}(NULL)").select.projection[0]
+        assert isinstance(expression, ast.Function)
+        assert expression.type == BooleanType()
+
+    @pytest.mark.parametrize("arg_type", [IntegerType(), StringType()])
+    def test_non_boolean_input_is_rejected(
+        self,
+        name: str,
+        arg_type: ct.ColumnType,
+    ) -> None:
+        arg = ast.Column(ast.Name("x"), _type=arg_type)
+        with pytest.raises(TypeError, match="invalid combination of types"):
+            function_registry[name].infer_type(arg)
+
+    @pytest.mark.parametrize("arg_count", [0, 2])
+    def test_wrong_number_of_arguments_is_rejected(
+        self,
+        name: str,
+        arg_count: int,
+    ) -> None:
+        args = [ast.Column(ast.Name("x"), _type=BooleanType())] * arg_count
+        with pytest.raises(TypeError, match="invalid combination of types"):
+            function_registry[name].infer_type(*args)
+
+
 @pytest.mark.asyncio
 async def test_abs(session: AsyncSession):
     """
