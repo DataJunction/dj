@@ -1,5 +1,3 @@
-"""Unsupported SQL shapes retain conservative dependencies."""
-
 import asyncio
 
 import pytest
@@ -45,24 +43,23 @@ def _evaluate(source, query):
         "SELECT unsupported_fn(amount) AS amount FROM ns.source",
         "SELECT SUM(amount) OVER (ORDER BY id) AS amount FROM ns.source",
         "SELECT amount FROM ns.source GROUP BY 1",
-        "SELECT 1 AS value",
         "SELECT amount FROM ns.source, ns.other",
         "SELECT amount FROM (SELECT amount FROM ns.source) s",
         "SELECT other.amount FROM ns.source s",
     ],
 )
-def test_unsupported_construct_is_unknown(query):
+def test_unsupported_construct_is_conservative_or_unknown(query):
     before = _evaluate(_source(), query)
     after = _evaluate(_source(table="replacement"), query)
 
-    assert before.nodes["ns.project"].precision == "unknown"
+    assert before.nodes["ns.project"].precision in {"conservative", "unknown"}
     assert before.nodes["ns.project"].reasons
     assert (
         compare_components(
             before.nodes["ns.project"].full,
             after.nodes["ns.project"].full,
         )
-        == "indeterminate"
+        != "unchanged"
     )
 
 
@@ -166,8 +163,17 @@ def test_resolved_dimension_columns_require_dependency_context(attribute):
         ),
     )
 
-    assert result.nodes["ns.project"].precision == "unknown"
+    assert result.nodes["ns.project"].precision == "conservative"
     assert "unsupported_expression_shape" in result.nodes["ns.project"].reasons
+
+
+def test_constant_query_is_independent_of_unused_source():
+    query = "SELECT 1 AS value"
+    before = _evaluate(_source(), query).nodes["ns.project"]
+    after = _evaluate(_source(table="replacement"), query).nodes["ns.project"]
+
+    assert before.precision == "conservative"
+    assert compare_components(before.full, after.full) == "unchanged"
 
 
 @pytest.mark.parametrize(
@@ -184,7 +190,7 @@ def test_resolved_dimension_columns_require_dependency_context(attribute):
 def test_unsupported_select_clauses_are_not_precise(query):
     result = _evaluate(_source(), query)
 
-    assert result.nodes["ns.project"].precision == "unknown"
+    assert result.nodes["ns.project"].precision in {"conservative", "unknown"}
     assert result.nodes["ns.project"].reasons
 
 

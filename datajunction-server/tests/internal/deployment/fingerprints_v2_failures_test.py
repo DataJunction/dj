@@ -13,13 +13,24 @@ from datajunction_server.sql.parsing.backends.exceptions import DJParseException
 from tests.internal.deployment.fingerprints_v2_test import evaluate, project, source
 
 
-def test_parse_query_rejects_non_query_ast():
+@pytest.mark.parametrize("helper", ["_parse_query", "_parse_opaque_query"])
+def test_parse_query_rejects_non_query_ast(helper):
     class Spec:
         rendered_query = "SELECT 1"
         query_ast = object()
 
     with pytest.raises(v2_dependencies._Unsupported, match="unsupported_query_shape"):
-        v2_dependencies._parse_query(Spec())
+        getattr(v2_dependencies, helper)(Spec())
+
+
+@pytest.mark.parametrize("query", [None, "SELECT ("])
+def test_missing_or_malformed_opaque_sql_has_unresolved_references(query):
+    class Spec:
+        rendered_query = query
+
+    assert v2_dependencies._opaque_sql_nodes(Spec()) is None
+    assert v2_dependencies._opaque_relation_references(Spec()) == (set(), True)
+    assert v2_dependencies._opaque_sql_references(Spec(), {}) == (set(), set(), True)
 
 
 def test_numeric_literal_count_mismatch_is_unsupported(monkeypatch):
