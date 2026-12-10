@@ -533,3 +533,15 @@ def test_implicit_dimension_references_reject_quoted_and_case_conflicting_names(
                 {},
                 {},
             )
+
+
+def test_cte_binding_rejects_non_select_query_shapes():
+    snapshot = SemanticGraphSnapshot({})
+    with pytest.raises(deps._Unsupported, match="unsupported_query_shape"):
+        deps._bind_source(
+            parse("VALUES (1)"),
+            {},
+            snapshot,
+            {},
+            {},
+        )
