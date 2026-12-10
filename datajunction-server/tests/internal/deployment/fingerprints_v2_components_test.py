@@ -154,7 +154,8 @@ def test_conservative_precision_propagates_through_dependencies():
     assert "opaque_sql" in result.reasons
 
 
-def test_snapshot_copies_inputs_and_values_returned_to_callers():
+@pytest.mark.parametrize("replace_specs", [False, True])
+def test_snapshot_copies_inputs_and_values_returned_to_callers(replace_specs):
     source = SourceSpec(
         name="ns.source",
         catalog="warehouse",
@@ -172,6 +173,8 @@ def test_snapshot_copies_inputs_and_values_returned_to_callers():
     assert snapshot.specs["ns.source"].table == "orders"
     assert snapshot.resolved_columns["ns.external"][0].type == "bigint"
 
+    if replace_specs:
+        snapshot = snapshot._with_internal_specs(snapshot.specs)
     returned = snapshot.specs
     returned["ns.source"].table = "caller mutation"
     columns = snapshot.resolved_columns
