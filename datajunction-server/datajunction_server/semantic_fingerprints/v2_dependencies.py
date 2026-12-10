@@ -426,10 +426,11 @@ def _opaque_sql_references(
         return set(), set(), True
     relations, unresolved = _opaque_relation_references(spec, nodes)
 
-    def columns_for(name: str) -> tuple[ColumnSpec, ...]:
+    def columns_for(name: str) -> tuple[ColumnSpec, ...] | None:
         if schemas is not None and name in schemas:
             return schemas[name]
-        return _declared_columns(specs[name])
+        node_spec = specs.get(name)
+        return _declared_columns(node_spec) if node_spec is not None else None
 
     table_bindings: dict[
         int,
@@ -487,7 +488,10 @@ def _opaque_sql_references(
     for node in nodes:
         if not isinstance(node, SqlBaseParser.TableNameContext):
             continue
-        table_query = next(iter(_query_contexts(node)))
+        contexts = _query_contexts(node)
+        if not contexts:
+            continue
+        table_query = contexts[0]
         identifier = node.multipartIdentifier()
         parts = [part.getText().strip('`"') for part in identifier.parts]
         reference = ".".join(parts)
@@ -656,7 +660,7 @@ def _opaque_sql_references(
             )
             attribute_path = path[len(alias.split(".")) :]
             dimension_columns = columns_for(dimension)
-            if attribute_path[0].casefold() not in {
+            if dimension_columns is None or attribute_path[0].casefold() not in {
                 column.name.casefold() for column in dimension_columns
             }:
                 unresolved = True
@@ -953,7 +957,7 @@ def _opaque_dimension_output_dependencies(
         if not matching_dimensions:
             continue
         dimension = max(matching_dimensions, key=lambda name: (len(name), name))
-        attribute = reference[len(dimension) + 1 :].split(".")[0]
+        attribute = reference[len(dimension) + 1 :].split(".", 1)[0]
         dependencies.add(
             (
                 f"opaque_dimension_output:{dimension}:{attribute}",
@@ -1058,13 +1062,10 @@ def _implicit_dimension_link_context(
             return ancestry_cache[node]
         if node in active:
             return None
-        spec = specs.get(node)
+        spec = specs[node]
         if isinstance(spec, SourceSpec):
             ancestry_cache[node] = frozenset({node})
             return ancestry_cache[node]
-        if spec is None:
-            ancestry_cache[node] = None
-            return None
         if node not in relation_cache:
             captured_parents, unresolved = _opaque_relation_references(spec)
             relation_cache[node] = (frozenset(captured_parents), unresolved)
