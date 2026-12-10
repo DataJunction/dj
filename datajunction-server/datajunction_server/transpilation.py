@@ -9,6 +9,7 @@ from sqlglot.optimizer.qualify import qualify
 
 from datajunction_server.models.dialect import DialectRegistry, dialect_plugin
 from datajunction_server.models.engine import Dialect
+from datajunction_server.sql.druid import DJDruid
 from datajunction_server.utils import get_settings
 
 settings = get_settings()
@@ -80,7 +81,11 @@ class SQLGlotTranspilationPlugin(SQLTranspilationPlugin):
                 expression = qualify(expression, schema=schema, dialect=input_name)
             annotate_types(expression, schema=schema, dialect=input_name)
             return expression.sql(
-                dialect=str(output_dialect.name.lower()),
+                dialect=(
+                    DJDruid
+                    if output_dialect == Dialect.DRUID
+                    else str(output_dialect.name.lower())
+                ),
                 pretty=True,
             )
         return query
