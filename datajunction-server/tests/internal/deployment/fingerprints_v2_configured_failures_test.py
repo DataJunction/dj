@@ -5,15 +5,20 @@ import asyncio
 import pytest
 
 from datajunction_server.models.deployment import (
+    ColumnSpec,
     CubeSpec,
     DimensionJoinLinkSpec,
+    Granularity,
     MetricSpec,
     NodeSpec,
+    PartitionSpec,
+    PartitionType,
     TransformSpec,
 )
 from datajunction_server.models.reaggregate import ReaggregateSpec
 from datajunction_server.semantic_fingerprints import v2_configured as configured
 from datajunction_server.semantic_fingerprints.v2 import (
+    ComponentKey,
     SemanticGraphSnapshot,
 )
 from datajunction_server.sql.parsing import ast
@@ -41,6 +46,106 @@ def test_resolution_and_contract_fallback(monkeypatch):
     assert configured._contract(nodes["ns.total"])["required_dimensions"] == [
         "ns.country.name",
     ]
+
+
+def test_cube_contract_and_partition_references():
+    partition = {"type": PartitionType.TEMPORAL, "granularity": Granularity.DAY}
+    nodes = specs()
+    cube = CubeSpec(
+        name="ns.partitioned",
+        metrics=["ns.total"],
+        dimensions=["ns.country.name", "ns.missing.id"],
+        columns=[
+            ColumnSpec(name="ns.country.name"),
+            *(
+                ColumnSpec(name=name, partition=PartitionSpec(**partition))
+                for name in ("ns.total", "ns.missing.id")
+            ),
+        ],
+    )
+    assert configured._contract(cube)["metrics"] == ["ns.total"]
+    assert configured._semantic_contract(cube, nodes) is None
+
+
+def test_unresolved_fixed_grain_and_reaggregate_contracts():
+    nodes = specs()
+    nodes["ns.total"].fixed_grain = ["ns.missing.id"]
+    assert configured._semantic_contract(nodes["ns.total"], nodes) is None
+    nodes["ns.total"].fixed_grain = None
+    nodes["ns.total"].reaggregate = ReaggregateSpec.model_validate(
+        {"rules": [{"dimension": "ns.missing.id", "fn": "last_value"}]},
+    )
+    assert configured._semantic_contract(nodes["ns.total"], nodes) is None
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["SELECT ns.total + 1 FROM ns.fact", "SELECT ns.missing + 1"],
+)
+def test_derived_formula_rejects_unsupported_shapes_and_inputs(query):
+    formula, dependencies = configured._derived_formula_contract(
+        MetricSpec(name="ns.derived", query=query),
+        specs(),
+        {},
+        (),
+    )
+    assert "raw_query" in formula
+    assert not dependencies
+
+
+def test_derived_formula_canonicalizes_lists_and_preserves_parse_fallback(monkeypatch):
+    nodes = specs()
+    nodes.update(
+        {
+            name: MetricSpec(name=name, query=query)
+            for name, query in (
+                ("ns.base", "SELECT SUM(amount) FROM ns.fact"),
+                ("ns.count", "SELECT COUNT(*) FROM ns.fact"),
+            )
+        },
+    )
+    metric = MetricSpec(name="ns.derived", query="SELECT COALESCE(ns.base, ns.count)")
+    formula, dependencies = configured._derived_formula_contract(metric, nodes, {}, ())
+    assert "ast" in formula
+    expected = {ComponentKey(name, "full") for name in ("ns.base", "ns.count")}
+    assert set(dependencies) == expected
+
+    monkeypatch.setattr(MetricSpec, "query_ast", property(_parse_error))
+    fallback, dependencies = configured._derived_formula_contract(
+        metric,
+        nodes,
+        {},
+        (ComponentKey("ns.base", "full"),),
+    )
+    assert "raw_query" in fallback
+    assert dependencies == (ComponentKey("ns.base", "full"),)
+
+
+@pytest.mark.parametrize("fallback", ["unbound", "cached", "lossy", "missing_where"])
+def test_semantic_filter_fallbacks_keep_the_original_text(monkeypatch, fallback):
+    nodes = specs()
+    text = "ns.country.name > 1"
+    cache = None
+    known_references = ("ns.country.name",)
+    if fallback == "unbound":
+        text = "ns.missing.id > 1"
+        known_references = ()
+    elif fallback == "cached":
+        cache = {text: (frozenset(), False, None)}
+    elif fallback == "lossy":
+        monkeypatch.setattr(configured, "_has_lossy_sql_tokens", lambda _: True)
+    else:
+        query = nodes["ns.total"].query_ast
+        monkeypatch.setattr(configured, "parse", lambda _: query)
+
+    payload, dependencies = configured._semantic_filters(
+        [text],
+        nodes,
+        known_references,
+        cache,
+    )
+    assert payload.values == (text,)
+    assert not dependencies
 
 
 @pytest.mark.parametrize(
@@ -126,17 +231,20 @@ def test_demand_context_returns_unknown_for_unresolved_or_unparseable_inputs(
     graph = evaluate(nodes)
     index = configured._context_link_index(nodes)
 
-    def demand(refs=(), parent="ns.fact", key="case"):
+    def demand(refs=(), parent="ns.fact", key="case", filters=(), cache=None):
         return configured._demand_context(
             nodes["ns.total"],
             parent,
             set(refs),
-            (),
+            filters,
             nodes,
             graph.components,
             key,
             {},
             index,
+            {},
+            {},
+            cache or {},
             {},
             {},
         )[0]
@@ -145,6 +253,14 @@ def test_demand_context_returns_unknown_for_unresolved_or_unparseable_inputs(
     metric_output = next(iter(graph.nodes["ns.total"].outputs))
     assert demand({f"ns.total.{metric_output}"}).digest
     assert demand({"ns.missing.field"}).digest is None
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(configured, "_semantic_link_contract", lambda *_: None)
+        assert demand({"ns.country.name"}).digest is None
+
+    filters = ("ns.country.name = 'US'",)
+    cache = {(filters, frozenset({"ns.country.name"})): None}
+    assert demand({"ns.country.name"}, filters=filters, cache=cache).digest is None
 
     query = nodes["ns.total"].query_ast
     original_find_all = ast.Query.find_all
@@ -158,6 +274,17 @@ def test_demand_context_returns_unknown_for_unresolved_or_unparseable_inputs(
     assert demand().digest is None
     monkeypatch.setattr(configured, "_join_columns", lambda *_: (set(), False))
     assert demand({"ns.country.name"}).digest is None
+
+
+def test_combine_returns_unknown_for_missing_payload_dependency():
+    result = configured._combine(
+        ComponentKey("ns.total", "demand_context", "missing"),
+        ComponentKey("ns.missing", "output", "value"),
+        [],
+        {},
+    )
+    assert result.digest is None
+    assert result.reasons == ("unresolved_payload_dependency",)
 
 
 def test_configured_graph_preserves_known_reaggregate_and_marks_missing_metric():
@@ -176,7 +303,7 @@ def test_configured_graph_preserves_known_reaggregate_and_marks_missing_metric()
     assert graph.nodes["ns.total"].full.digest
 
 
-def test_discovery_follows_derived_metrics_and_failed_formula_is_unknown(monkeypatch):
+def test_discovery_follows_derived_metrics_and_invalid_formula_is_unknown():
     nodes = specs()
     nodes["ns.base"] = MetricSpec(
         name="ns.base",
@@ -190,7 +317,7 @@ def test_discovery_follows_derived_metrics_and_failed_formula_is_unknown(monkeyp
     assert evaluate(nodes).nodes["ns.reader"].full.digest
 
     nodes["ns.derived_cube"] = CubeSpec(name="ns.derived_cube", metrics=["ns.derived"])
-    monkeypatch.setattr(configured, "_opaque_query_tokens", _parse_error)
+    nodes["ns.derived"].query = "SELECT ("
     assert evaluate(nodes).nodes["ns.derived_cube"].full.digest is None
 
 

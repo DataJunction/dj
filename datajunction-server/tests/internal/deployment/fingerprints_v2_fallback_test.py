@@ -118,7 +118,9 @@ def test_unsupported_metric_fallback_keeps_required_dimension_dependency():
         "SELECT amount FROM ns.source WHERE amount > 0",
     ],
 )
-def test_unsupported_linkable_fallback_ignores_unused_optional_target(dimension_query):
+def test_unsupported_linkable_fallback_separates_runtime_links_from_data(
+    dimension_query,
+):
     source = _source()
     dimension = DimensionSpec(name="ns.region", query="SELECT amount FROM ns.source")
     linked = TransformSpec(
@@ -137,7 +139,10 @@ def test_unsupported_linkable_fallback_ignores_unused_optional_target(dimension_
     after = _results(_snapshot(source, changed_dimension, linked))
 
     assert _full(before, "ns.linked").precision == "conservative"
-    assert _full(before, "ns.linked").digest == _full(after, "ns.linked").digest
+    assert _full(before, "ns.linked").digest != _full(after, "ns.linked").digest
+    for kind in ("rows", "calculation"):
+        key = ComponentKey("ns.linked", kind)
+        assert before[key.token].digest == after[key.token].digest
 
 
 def test_standalone_cube_route_context_without_configured_analysis_is_indeterminate():
