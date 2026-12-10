@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from enum import Enum
 from typing import TYPE_CHECKING
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,6 +28,21 @@ if TYPE_CHECKING:
     from datajunction_server.models.sql import ScanEstimate
 
 logger = logging.getLogger(__name__)
+
+
+class DimensionUse(Enum):
+    """Why a build needs a dimension; input uses alone never define output grain."""
+
+    REQUESTED = "requested"
+    REQUIRED = "required"
+    EXPRESSION = "expression"
+    WINDOW = "window"
+    FILTER = "filter"
+    AGGREGATE_INPUT = "aggregate_input"
+
+    @property
+    def requires_output(self) -> bool:
+        return self not in {DimensionUse.FILTER, DimensionUse.AGGREGATE_INPUT}
 
 
 @dataclass
@@ -116,9 +132,10 @@ class BuildContext:
     metric_groups: list[MetricGroup] = field(default_factory=list)
     decomposed_metrics: dict[str, DecomposedMetricInfo] = field(default_factory=dict)
 
-    # Dimensions needed only for filters (not included in output projection)
-    # Populated by add_dimensions_from_filters() in setup_build_context
-    filter_dimensions: set[str] = field(default_factory=set)
+    # One classification shared by loaders, filters and expression analysis.
+    # ``dimensions`` remains the ordered resolution worklist, temporarily
+    # extended by grain groups for their private calculation dimensions.
+    dimension_uses: dict[str, set[DimensionUse]] = field(default_factory=dict)
 
     # Skip-join dimension mappings: original_ref -> local_column_name
     # When a dimension uses skip-join optimization (e.g., requesting the join key itself),
@@ -154,6 +171,31 @@ class BuildContext:
 
     # Build warnings (e.g. fan-out risk): the single sink, read once per endpoint.
     warnings: list[DJWarning] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        for dimension in self.dimensions:
+            self.dimension_uses.setdefault(dimension, set()).add(DimensionUse.REQUESTED)
+
+    def require_dimension(self, dimension: str, use: DimensionUse) -> None:
+        """Accumulate requirements; output needs win regardless of discovery order."""
+        self.dimension_uses.setdefault(dimension, set()).add(use)
+        if dimension not in self.dimensions:
+            self.dimensions.append(dimension)
+
+    @property
+    def input_dimensions(self) -> set[str]:
+        """Refs needed only as inputs, excluded from output projection and grain."""
+        return {
+            dimension
+            for dimension, uses in self.dimension_uses.items()
+            if uses and not any(use.requires_output for use in uses)
+        }
+
+    @property
+    def output_dimensions(self) -> list[str]:
+        """The current resolution worklist with join-only inputs removed."""
+        inputs = self.input_dimensions
+        return [dimension for dimension in self.dimensions if dimension not in inputs]
 
     def add_warning(self, warning: DJWarning | None) -> None:
         """

@@ -15,7 +15,7 @@ from sqlalchemy.orm import joinedload, load_only, noload, selectinload
 
 from datajunction_server.construction.build_v3.dimensions import parse_dimension_ref
 from datajunction_server.construction.build_v3.preagg_freshness import preagg_is_fresh
-from datajunction_server.construction.build_v3.types import BuildContext
+from datajunction_server.construction.build_v3.types import BuildContext, DimensionUse
 from datajunction_server.construction.build_v3.utils import iter_namespaced_columns
 from datajunction_server.database.dimensionlink import DimensionLink
 from datajunction_server.database.node import Column, Node, NodeRevision
@@ -584,14 +584,14 @@ async def load_nodes(ctx: BuildContext) -> None:
                     )
                     # A filter-only dimension is hidden from the grain; a required
                     # one must stay grouped since the filter may keep several values.
-                    ctx.filter_dimensions.discard(existing_dim)
+                    ctx.require_dimension(existing_dim, DimensionUse.REQUIRED)
                     break
 
             if not is_covered:
                 logger.info(
                     f"[BuildV3] Auto-adding required dimension {req_dim} from metric",
                 )
-                ctx.dimensions.append(req_dim)
+                ctx.require_dimension(req_dim, DimensionUse.REQUIRED)
 
     # Dimension nodes referenced *inside* metric query bodies (e.g.
     # COUNT(DISTINCT customer.tier)) are not parent/child dependencies, so the

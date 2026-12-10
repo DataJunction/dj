@@ -129,7 +129,7 @@ def build_dimension_sql_v3(
     query_parameters: dict[str, Any] | None = None,
 ) -> GeneratedSQL:
     """Build ``SELECT DISTINCT`` for attributes from one dimension node."""
-    requested = [dim for dim in ctx.dimensions if dim not in ctx.filter_dimensions]
+    requested = ctx.output_dimensions
     refs = [parse_dimension_ref(dim) for dim in ctx.dimensions]
     node_names = {ref.node_name for ref in refs}
     if not requested or len(node_names) != 1:
@@ -387,7 +387,7 @@ async def build_node_sql_v3(
     )
 
     # ``add_dimensions_from_filters`` parses ``ctx.filters`` for dim refs
-    # and adds them to ``ctx.dimensions`` (and ``ctx.filter_dimensions`` so
+    # and adds them to ``ctx.dimensions`` (and ``ctx.input_dimensions`` so
     # they're excluded from the output projection). Dim refs from filters
     # are resolved + joined the same way user-requested dimensions are
     if filter_list:
@@ -614,7 +614,7 @@ def _build_with_dimensions(
     local_dim_cols = {
         resolved.column_name
         for resolved in resolved_dims
-        if resolved.is_local and resolved.original_ref not in ctx.filter_dimensions
+        if resolved.is_local and resolved.original_ref not in ctx.input_dimensions
     }
     projection: list[Any] = [
         _qualified_column(col.name, main_alias)
@@ -622,7 +622,7 @@ def _build_with_dimensions(
         if col.name not in local_dim_cols
     ]
     for resolved in resolved_dims:
-        if resolved.original_ref in ctx.filter_dimensions:
+        if resolved.original_ref in ctx.input_dimensions:
             continue
         clean_alias = ctx.alias_registry.register(resolved.original_ref)
         projection.append(
@@ -728,7 +728,7 @@ def _columns_metadata_with_dims(
     local_dim_cols = {
         resolved.column_name
         for resolved in resolved_dims
-        if resolved.is_local and resolved.original_ref not in ctx.filter_dimensions
+        if resolved.is_local and resolved.original_ref not in ctx.input_dimensions
     }
     columns = [
         ColumnMetadata(
@@ -741,7 +741,7 @@ def _columns_metadata_with_dims(
         if col.name not in local_dim_cols
     ]
     for resolved in resolved_dims:
-        if resolved.original_ref in ctx.filter_dimensions:
+        if resolved.original_ref in ctx.input_dimensions:
             continue
         clean_alias = (
             ctx.alias_registry.get_alias(resolved.original_ref) or resolved.column_name

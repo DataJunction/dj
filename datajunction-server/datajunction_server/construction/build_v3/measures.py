@@ -1386,7 +1386,7 @@ def build_select_ast(
     # Add dimension columns to projection. A filter-only dimension stays hidden
     # unless it is also private grain required to collapse a reaggregate metric.
     internal_dimension_aliases = internal_dimension_aliases or {}
-    effective_filter_dimensions = ctx.filter_dimensions - set(
+    effective_filter_dimensions = ctx.input_dimensions - set(
         internal_dimension_aliases,
     )
 
@@ -2280,12 +2280,12 @@ def build_grain_group_from_preagg(
     # Projected-dimension filters are left to the outer query. Guarded on
     # filter_dimensions: when empty -- the common case -- nothing can qualify and
     # the ANTLR parse below would be wasted.
-    if ctx.filter_dimensions:
+    if ctx.input_dimensions:
         for filter_str in ctx.dimension_filters or []:
             filter_ast = parse_filter(filter_str)
             if not references_filter_only_dimension(
                 filter_ast,
-                ctx.filter_dimensions,
+                ctx.input_dimensions,
             ):
                 continue
             # Qualified per reference: a joined attribute can share a name with
@@ -2627,7 +2627,7 @@ def build_grain_group_sql(
             if resolved_dim.original_ref not in effective_output_dimension_refs:
                 continue
             # Skip filter-only dimensions from grain
-            if resolved_dim.original_ref in ctx.filter_dimensions:
+            if resolved_dim.original_ref in ctx.input_dimensions:
                 continue
             alias = (
                 ctx.alias_registry.get_alias(resolved_dim.original_ref)
@@ -2699,11 +2699,7 @@ def process_metric_group(
     # reaggregate metric's private protected-dimension grain.
     resolution_dimensions = list(ctx.dimensions)
     dimensions_already_present = set(resolution_dimensions)
-    output_dimensions = [
-        dimension
-        for dimension in resolution_dimensions
-        if dimension not in ctx.filter_dimensions
-    ]
+    output_dimensions = ctx.output_dimensions
     output_dimension_refs = set(output_dimensions)
     grain_groups = analyze_grain_groups(metric_group, output_dimensions)
 

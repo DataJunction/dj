@@ -33,7 +33,7 @@ from pydantic import (  # pylint: disable=no-name-in-module
 )
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import joinedload, noload, selectinload
+from sqlalchemy.orm import raiseload, joinedload, selectinload
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect
 
@@ -1662,12 +1662,15 @@ async def _load_explore_view(
             NodeRevision.status == NodeStatus.VALID,
         )
         .options(
-            noload("*"),
+            # Discovery shares the session identity map with SQL generation.
+            # Leave unused metadata unloaded so the builder can fetch it;
+            # noload would cache empty relationships such as required_dimensions.
+            raiseload("*"),
             joinedload(Node.current).options(
-                noload("*"),
+                raiseload("*"),
                 joinedload(NodeRevision.catalog).selectinload(Catalog.engines),
                 selectinload(NodeRevision.columns).options(
-                    noload("*"),
+                    raiseload("*"),
                     selectinload(Column.attributes).joinedload(
                         ColumnAttribute.attribute_type,
                     ),
@@ -2215,7 +2218,9 @@ async def _build_ranked_groups_sql(
     ) != set(group_limit.dimensions):
         raise DJInvalidMetricQueryException(
             "GROUP_LIMIT ranking must produce one row per requested dimension "
-            "tuple; its output dimensions differ from group_limit.dimensions.",
+            "tuple; its output dimensions differ from group_limit.dimensions. "
+            "Required dimensions and window keys cannot be dropped. Use "
+            "group_limit.metric to select a metric defined at the ranking grain.",
         )
     return ranked
 
