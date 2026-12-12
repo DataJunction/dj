@@ -1,6 +1,8 @@
 import pytest
 import pytest_asyncio
-from sqlalchemy import select
+from sqlalchemy import event, select
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import datajunction_server.sql.parsing.types as ct
@@ -241,3 +243,47 @@ async def test_apply_table_owner_records_a_group_principal(
     assert owner is not None
     assert owner.kind == PrincipalKind.GROUP
     assert owner.name == "Data Engineering"
+
+
+@pytest.mark.asyncio
+async def test_loading_a_revision_does_not_load_its_creators_owned_nodes(
+    session: AsyncSession,
+    user: User,
+    transform_node: Node,
+):
+    """
+    Loading a node revision loads its creator, but not every node that creator owns.
+    """
+    session.add(
+        NodeOwner(user_id=user.id, node_id=transform_node.id, ownership_type="domain"),
+    )
+    await session.commit()
+    session.expunge_all()
+
+    statements: list[str] = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(Engine, "before_cursor_execute", capture)
+    try:
+        revision = (
+            await session.execute(
+                select(NodeRevision).where(NodeRevision.name == "basic.users"),
+            )
+        ).scalar_one()
+        assert revision.created_by.username == "testuser"
+    finally:
+        event.remove(Engine, "before_cursor_execute", capture)
+    assert not [sql for sql in statements if "node_owners" in sql]
+
+    # Callers that need the owned nodes still ask for them explicitly.
+    session.expunge_all()
+    loaded = (
+        await session.execute(
+            select(User)
+            .where(User.id == user.id)
+            .options(selectinload(User.owned_nodes)),
+        )
+    ).scalar_one()
+    assert [owned.name for owned in loaded.owned_nodes] == ["basic.users"]
