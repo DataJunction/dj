@@ -2497,6 +2497,9 @@ class Function(Named, Operation):
 
     @property
     def type(self) -> ColumnType:
+        # Set by deployment type inference when the registry can't type the call
+        if (override := getattr(self, "_type_override", None)) is not None:
+            return override
         return self.function().infer_type(*self.args)
 
     async def compile(self, ctx: CompileContext):
