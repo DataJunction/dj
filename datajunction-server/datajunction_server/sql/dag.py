@@ -18,6 +18,7 @@ from sqlalchemy import (
     or_,
     select,
     text,
+    true,
     union_all,
 )
 from sqlalchemy.dialects.postgresql import array
@@ -1475,52 +1476,80 @@ async def get_nodes_with_common_dimensions(
         "CYCLE reachable_dim_id SET is_cycle USING path",
     )
 
-    # Recursive case: find dimensions that link to dimensions already in our set
+    # Recursive case: find dimensions that link to dimensions already in our set.
+    # LATERAL turns each step into index lookups on dimension_id instead of a
+    # join against all of graph_branches. required_dimensions are skipped here
+    # since they only exist on metrics, which are never DIMENSION nodes.
+    def _linking_dimension_ids(model):
+        return (
+            select(Node.id.label("source_node_id"))
+            .select_from(model)
+            .join(NodeRevision, model.node_revision_id == NodeRevision.id)
+            .join(
+                Node,
+                (NodeRevision.node_id == Node.id)
+                & (Node.current_version == NodeRevision.version),
+            )
+            .where(model.dimension_id == dimension_graph.c.reachable_dim_id)
+            .where(Node.type == NodeType.DIMENSION)
+            .where(Node.deactivated_at.is_(None))
+        )
+
+    linking_dimensions = (
+        union_all(
+            _linking_dimension_ids(Column),
+            _linking_dimension_ids(DimensionLink),
+        )
+        .subquery("linking_dimensions")
+        .lateral()
+    )
     dimension_graph = dimension_graph.union_all(
         select(
             dimension_graph.c.target_dim_id,
-            Node.id.label("reachable_dim_id"),
+            linking_dimensions.c.source_node_id.label("reachable_dim_id"),
         )
-        .select_from(graph_branches)
-        .join(
-            NodeRevision,
-            graph_branches.c.node_revision_id == NodeRevision.id,
-        )
-        .join(
-            Node,
-            (NodeRevision.node_id == Node.id)
-            & (Node.current_version == NodeRevision.version),
-        )
-        .join(
-            dimension_graph,
-            graph_branches.c.dimension_id == dimension_graph.c.reachable_dim_id,
-        )
-        .where(Node.type == NodeType.DIMENSION)
-        .where(Node.deactivated_at.is_(None)),
+        .select_from(dimension_graph)
+        .join(linking_dimensions, true()),
     )
 
-    # Find all node revisions that link to any dimension in the expanded graph
-    nodes_linked_to_expanded_dims = (
-        select(
-            graph_branches.c.node_revision_id,
-            dimension_graph.c.target_dim_id,
+    if num_dimensions == 1:
+        # With a single target every reachable link qualifies, so a DISTINCT
+        # replaces the GROUP BY/HAVING and is computed once for both uses.
+        nodes_with_all_dims = (
+            select(graph_branches.c.node_revision_id)
+            .select_from(graph_branches)
+            .join(
+                dimension_graph,
+                graph_branches.c.dimension_id == dimension_graph.c.reachable_dim_id,
+            )
+            .distinct()
+            .cte("linked")
+            .prefix_with("MATERIALIZED")
         )
-        .select_from(graph_branches)
-        .join(
-            dimension_graph,
-            graph_branches.c.dimension_id == dimension_graph.c.reachable_dim_id,
-        )
-    ).subquery()
+    else:
+        nodes_linked_to_expanded_dims = (
+            select(
+                graph_branches.c.node_revision_id,
+                dimension_graph.c.target_dim_id,
+            )
+            .select_from(graph_branches)
+            .join(
+                dimension_graph,
+                graph_branches.c.dimension_id == dimension_graph.c.reachable_dim_id,
+            )
+        ).subquery()
 
-    # Find node_revisions linked to all target dimensions
-    nodes_with_all_dims = (
-        select(nodes_linked_to_expanded_dims.c.node_revision_id)
-        .group_by(nodes_linked_to_expanded_dims.c.node_revision_id)
-        .having(
-            func.count(func.distinct(nodes_linked_to_expanded_dims.c.target_dim_id))
-            >= num_dimensions,
-        )
-    ).subquery()
+        # Find node_revisions linked to all target dimensions
+        nodes_with_all_dims = (
+            select(nodes_linked_to_expanded_dims.c.node_revision_id)
+            .group_by(nodes_linked_to_expanded_dims.c.node_revision_id)
+            .having(
+                func.count(
+                    func.distinct(nodes_linked_to_expanded_dims.c.target_dim_id),
+                )
+                >= num_dimensions,
+            )
+        ).subquery()
 
     # Find parent node IDs that have all dimensions
     parents_with_all_dims = (
