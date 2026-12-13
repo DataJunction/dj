@@ -1522,9 +1522,7 @@ def _make_node(
         current_version="1",
         created_by_id=user.id,
         deactivated_at=(
-            datetime.datetime(2024, 1, 1, tzinfo=datetime.timezone.utc)
-            if deactivated
-            else None
+            datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC) if deactivated else None
         ),
     )
     rev = NodeRevision(
