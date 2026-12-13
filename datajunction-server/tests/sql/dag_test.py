@@ -3,6 +3,7 @@ Tests for ``datajunction_server.sql.dag``.
 """
 
 import datetime
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -1503,6 +1504,220 @@ class TestGetNodesWithCommonDimensions:
 
         # dim_c is after dim_b in the chain, so shouldn't be found
         assert "default.dim_c" not in result_names
+
+
+def _make_node(
+    user: User,
+    name: str,
+    node_type: NodeType,
+    *,
+    parents: list[Node] | None = None,
+    columns: list[Column] | None = None,
+    required_dimensions: list[RequiredDimension] | None = None,
+    deactivated: bool = False,
+) -> tuple[Node, NodeRevision]:
+    node = Node(
+        name=name,
+        type=node_type,
+        current_version="1",
+        created_by_id=user.id,
+        deactivated_at=(
+            datetime.datetime(2024, 1, 1, tzinfo=datetime.timezone.utc)
+            if deactivated
+            else None
+        ),
+    )
+    rev = NodeRevision(
+        node=node,
+        name=name,
+        type=node_type,
+        version="1",
+        display_name=name,
+        query="SELECT 1" if node_type != NodeType.SOURCE else None,
+        parents=parents or [],
+        columns=columns or [Column(name="id", type=IntegerType(), order=0)],
+        required_dimensions=required_dimensions or [],
+        created_by_id=user.id,
+    )
+    node.current = rev
+    return node, rev
+
+
+@pytest.fixture
+async def dimension_nodes_regression_graph(
+    session: AsyncSession,
+    current_user: User,
+) -> dict[str, Node]:
+    """
+    dim_a -> dim_b -> dim_c (dimension links), dim_d -> dim_c (column
+    reference), dim_up -> dim_dead (deactivated) -> dim_c, plus an unrelated
+    dim_x. t_* transforms link to the dimension with the same suffix.
+    """
+    nodes: dict[str, Node] = {}
+    revs: dict[str, NodeRevision] = {}
+
+    def add(name: str, node_type: NodeType, **kwargs) -> None:
+        nodes[name], revs[name] = _make_node(
+            current_user,
+            f"default.{name}",
+            node_type,
+            **kwargs,
+        )
+        session.add_all([nodes[name], revs[name]])
+
+    for dim in ("dim_a", "dim_b", "dim_c", "dim_x", "dim_up"):
+        add(dim, NodeType.DIMENSION)
+    add("dim_dead", NodeType.DIMENSION, deactivated=True)
+    await session.flush()
+    add(
+        "dim_d",
+        NodeType.DIMENSION,
+        columns=[
+            Column(
+                name="c_id",
+                type=IntegerType(),
+                order=0,
+                dimension=nodes["dim_c"],
+                dimension_column="id",
+            ),
+        ],
+    )
+    for suffix in ("a", "b", "c", "x"):
+        add(f"t_{suffix}", NodeType.TRANSFORM)
+    add("t_up", NodeType.TRANSFORM)
+    await session.flush()
+    add("m_via_parent", NodeType.METRIC, parents=[nodes["t_a"]])
+    add(
+        "m_req_only",
+        NodeType.METRIC,
+        parents=[nodes["t_x"]],
+        required_dimensions=[
+            RequiredDimension(ref="default.dim_c.id", dimension_id=nodes["dim_c"].id),
+        ],
+    )
+    await session.flush()
+
+    links = [
+        ("dim_a", "dim_b"),
+        ("dim_b", "dim_c"),
+        ("dim_dead", "dim_c"),
+        ("dim_up", "dim_dead"),
+        ("t_a", "dim_a"),
+        ("t_b", "dim_b"),
+        ("t_c", "dim_c"),
+        ("t_x", "dim_x"),
+        ("t_up", "dim_up"),
+    ]
+    session.add_all(
+        [
+            DimensionLink(
+                node_revision_id=revs[src].id,
+                dimension_id=nodes[dst].id,
+                join_sql=f"default.{src}.id = default.{dst}.id",
+            )
+            for src, dst in links
+        ],
+    )
+    await session.commit()
+    return nodes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "dims, node_types, expected",
+    [
+        # chain via links, a column reference, parent inheritance and
+        # required_dimensions; nothing from the unrelated or deactivated branches
+        (
+            ["dim_c"],
+            None,
+            {
+                "dim_a",
+                "dim_b",
+                "dim_d",
+                "t_a",
+                "t_b",
+                "t_c",
+                "m_via_parent",
+                "m_req_only",
+            },
+        ),
+        (["dim_c"], [NodeType.METRIC], {"m_via_parent", "m_req_only"}),
+        (["dim_c"], [NodeType.DIMENSION], {"dim_a", "dim_b", "dim_d"}),
+        (["dim_b"], None, {"dim_a", "t_a", "t_b", "m_via_parent"}),
+        (["dim_a"], None, {"t_a", "m_via_parent"}),
+        # a deactivated dimension is not a valid target
+        (["dim_dead"], None, set()),
+        # two dimensions use the HAVING >= 2 path; only nodes reaching both
+        (["dim_b", "dim_c"], None, {"dim_a", "t_a", "t_b", "m_via_parent"}),
+        (["dim_x", "dim_c"], None, set()),
+    ],
+)
+async def test_nodes_with_common_dimensions_regression(
+    session: AsyncSession,
+    dimension_nodes_regression_graph: dict[str, Node],
+    dims: list[str],
+    node_types: list[NodeType] | None,
+    expected: set[str],
+) -> None:
+    """
+    Pins exact result sets so the query rewrite cannot change semantics.
+    """
+    graph = dimension_nodes_regression_graph
+    result = await get_nodes_with_common_dimensions(
+        session,
+        [graph[d] for d in dims],
+        node_types,
+    )
+    assert {n.name for n in result} == {f"default.{n}" for n in expected}
+    assert len(result) == len(expected)
+
+
+async def _compile_common_dimensions_sql(num_dimensions: int) -> str:
+    """
+    Capture the SQL ``get_nodes_with_common_dimensions`` would run, without a DB.
+    """
+    from types import SimpleNamespace
+
+    from sqlalchemy.dialects import postgresql
+
+    class _Captured(Exception):
+        pass
+
+    class _FakeSession:
+        statement: Any = None
+
+        async def execute(self, statement):
+            self.statement = statement
+            raise _Captured
+
+    fake = _FakeSession()
+    with pytest.raises(_Captured):
+        await get_nodes_with_common_dimensions(
+            fake,  # type: ignore[arg-type]
+            [SimpleNamespace(id=i + 1) for i in range(num_dimensions)],  # type: ignore[misc]
+        )
+    return str(fake.statement.compile(dialect=postgresql.dialect()))
+
+
+@pytest.mark.asyncio
+async def test_common_dimensions_sql_shape() -> None:
+    """
+    The recursive step is a LATERAL index lookup (no graph_branches), and a
+    single dimension needs no HAVING while several do.
+    """
+    single = await _compile_common_dimensions_sql(1)
+    recursive_step = single.split("UNION ALL SELECT dimension_graph.target_dim_id")[1]
+    recursive_step = recursive_step.split("CYCLE")[0]
+    assert "LATERAL" in recursive_step
+    assert "graph_branches" not in recursive_step
+    assert "CYCLE reachable_dim_id SET is_cycle USING path" in single
+    assert "AS MATERIALIZED" in single
+    assert "HAVING" not in single
+
+    multi = await _compile_common_dimensions_sql(2)
+    assert "HAVING" in multi
+    assert "MATERIALIZED" not in multi
 
 
 @pytest.mark.asyncio
