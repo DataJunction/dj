@@ -1304,7 +1304,7 @@ DJHTTPBearer
 
 `GET /nodes`
 
-List the available nodes.
+List the available nodes, sorted by name.
 
 <h3 id="list-nodes-parameters">Parameters</h3>
 
@@ -1312,6 +1312,8 @@ List the available nodes.
 |---|---|---|---|---|
 |node_type|query|[NodeType](#schemanodetype)|false|none|
 |prefix|query|string|false|none|
+|limit|query|integer|false|Maximum number of names to return. Omit to return all.|
+|offset|query|integer|false|Number of names to skip, in name order, before returning.|
 
 #### Enumerated Values
 

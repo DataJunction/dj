@@ -7,7 +7,7 @@ import os
 import time
 from collections.abc import Callable
 from http import HTTPStatus
-from typing import cast
+from typing import Annotated, cast
 
 from fastapi import BackgroundTasks, Depends, Query, Response
 from fastapi.responses import JSONResponse
@@ -294,12 +294,29 @@ async def set_column_attributes(
 async def list_nodes(
     node_type: NodeType | None = None,
     prefix: str | None = None,
+    limit: Annotated[
+        int | None,
+        Query(
+            ge=1,
+            description="Maximum number of names to return. Omit to return all.",
+        ),
+    ] = None,
+    offset: Annotated[
+        int,
+        Query(
+            ge=0,
+            description="Number of names to skip, in name order, before returning.",
+        ),
+    ] = 0,
     *,
     session: AsyncSession = Depends(get_session),
     access_checker: AccessChecker = Depends(get_access_checker),
 ) -> list[str]:
     """
-    List the available nodes.
+    List the available nodes, sorted by name.
+
+    Use `limit` and `offset` to page through the results. Without `limit`, all
+    matching nodes are returned.
     """
     # Only the names are needed, here and for the access check.
     start = time.perf_counter()
@@ -309,16 +326,20 @@ async def list_nodes(
         node_names,
         access.ResourceAction.READ,
     )
+    # Page after the access filter (not in SQL) so denied names take no slots.
+    approved = sorted(approved)
+    page = approved[offset:] if limit is None else approved[offset : offset + limit]
     done = time.perf_counter()
     _logger.info(
-        "list_nodes user=%s names=%d approved=%d query_ms=%.0f authorize_ms=%.0f",
+        "list_nodes user=%s names=%d approved=%d returned=%d query_ms=%.0f authorize_ms=%.0f",
         access_checker.auth_context.username,
         len(node_names),
         len(approved),
+        len(page),
         (queried - start) * 1000,
         (done - queried) * 1000,
     )
-    return approved
+    return page
 
 
 @router.get("/nodes/details/", response_model=list[NodeIndexItem])

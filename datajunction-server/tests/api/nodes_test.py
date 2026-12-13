@@ -34,8 +34,12 @@ from datajunction_server.sql.parsing.types import (
     StringType,
     TimestampType,
 )
-from datajunction_server.models.access import ResourceAction
-from tests.authz import VALIDATOR_AUTH_SERVICE, deny
+from datajunction_server.models.access import AccessDecision, ResourceAction
+from tests.authz import (
+    VALIDATOR_AUTH_SERVICE,
+    RecordingAuthorizationService,
+    deny,
+)
 from tests.sql.utils import compare_query_strings
 
 
@@ -82,6 +86,99 @@ async def test_read_node(client_with_roads: AsyncClient) -> None:
         "default.hard_hat",
         "default.hard_hat_2",
     }
+
+
+@pytest.mark.asyncio
+async def test_list_nodes_pagination(client_with_roads: AsyncClient) -> None:
+    """
+    Test ``limit`` and ``offset`` on ``GET /nodes/``.
+    """
+    full = (await client_with_roads.get("/nodes/")).json()
+    assert len(full) > 5
+    assert full == sorted(full)
+
+    response = await client_with_roads.get("/nodes/?limit=3")
+    assert response.status_code == 200
+    assert response.json() == full[:3]
+
+    response = await client_with_roads.get("/nodes/?limit=3&offset=3")
+    assert response.status_code == 200
+    assert response.json() == full[3:6]
+
+    response = await client_with_roads.get(f"/nodes/?offset={len(full) - 2}")
+    assert response.json() == full[-2:]
+
+    response = await client_with_roads.get(f"/nodes/?limit=5&offset={len(full)}")
+    assert response.status_code == 200
+    assert response.json() == []
+
+    response = await client_with_roads.get(f"/nodes/?limit=5&offset={len(full) + 100}")
+    assert response.json() == []
+
+    assert (await client_with_roads.get("/nodes/?limit=0")).status_code == 422
+    assert (await client_with_roads.get("/nodes/?offset=-1")).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_list_nodes_pagination_with_filters(
+    client_with_roads: AsyncClient,
+) -> None:
+    """
+    Test ``limit`` and ``offset`` combined with ``prefix`` and ``node_type``.
+    """
+    by_prefix = (await client_with_roads.get("/nodes/?prefix=default.ha")).json()
+    assert by_prefix == sorted(by_prefix)
+    assert len(by_prefix) == 5
+
+    response = await client_with_roads.get("/nodes/?prefix=default.ha&limit=2&offset=2")
+    assert response.json() == by_prefix[2:4]
+
+    metrics = (await client_with_roads.get("/nodes/?node_type=metric")).json()
+    assert len(metrics) > 2
+    assert metrics == sorted(metrics)
+
+    response = await client_with_roads.get("/nodes/?node_type=metric&limit=2&offset=1")
+    assert response.json() == metrics[1:3]
+
+    response = await client_with_roads.get(
+        "/nodes/?node_type=metric&prefix=default.ha&limit=10",
+    )
+    assert response.status_code == 200
+    assert all(name in metrics and name in by_prefix for name in response.json())
+
+
+@pytest.mark.asyncio
+async def test_list_nodes_pagination_skips_denied_names(
+    client_with_roads: AsyncClient,
+    mocker: MockerFixture,
+) -> None:
+    """
+    Names the caller cannot READ are excluded and do not consume page slots.
+    """
+    full = (await client_with_roads.get("/nodes/")).json()
+    allowed = set(full[::2])
+
+    class AllowSome(RecordingAuthorizationService):
+        """Approves READ only for an allowed set of names."""
+
+        def authorize(self, auth_context, requests):
+            return [
+                AccessDecision(
+                    request=request,
+                    approved=request.access_object.name in allowed,
+                )
+                for request in requests
+            ]
+
+    mocker.patch(VALIDATOR_AUTH_SERVICE, lambda: AllowSome())
+    visible = (await client_with_roads.get("/nodes/")).json()
+    assert visible == full[::2]
+
+    response = await client_with_roads.get("/nodes/?limit=2&offset=1")
+    assert response.json() == visible[1:3]
+
+    response = await client_with_roads.get(f"/nodes/?offset={len(visible)}")
+    assert response.json() == []
 
 
 @pytest.mark.asyncio
