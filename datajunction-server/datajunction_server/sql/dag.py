@@ -1435,21 +1435,7 @@ async def get_nodes_with_common_dimensions(
     if not common_dimensions:
         return []
 
-    statement = _nodes_with_common_dimensions_statement(
-        [d.id for d in common_dimensions],
-        node_types,
-    )
-    results = await session.execute(statement)
-    return [NodeNameVersion(name=row[0], version=row[1]) for row in results.all()]
-
-
-def _nodes_with_common_dimensions_statement(
-    dimension_ids: list[int],
-    node_types: list[NodeType] | None = None,
-):
-    """
-    Build the SELECT behind ``get_nodes_with_common_dimensions``.
-    """
+    dimension_ids = [d.id for d in common_dimensions]
     num_dimensions = len(dimension_ids)
 
     # Build a CTE that merges column -> dimension, dimension link -> dimension,
@@ -1473,38 +1459,6 @@ def _nodes_with_common_dimensions_statement(
         ).where(RequiredDimension.dimension_id.isnot(None)),
     ).cte("graph_branches")
 
-    # Edges whose source is the current revision of an active dimension node, built
-    # once. Required dimensions belong to metrics, so they can't be in the recursion.
-    dimension_edges = union_all(
-        select(
-            Column.dimension_id.label("dimension_id"),
-            Node.id.label("source_node_id"),
-        )
-        .select_from(Column)
-        .join(NodeRevision, Column.node_revision_id == NodeRevision.id)
-        .join(
-            Node,
-            (NodeRevision.node_id == Node.id)
-            & (Node.current_version == NodeRevision.version),
-        )
-        .where(Column.dimension_id.isnot(None))
-        .where(Node.type == NodeType.DIMENSION)
-        .where(Node.deactivated_at.is_(None)),
-        select(
-            DimensionLink.dimension_id.label("dimension_id"),
-            Node.id.label("source_node_id"),
-        )
-        .select_from(DimensionLink)
-        .join(NodeRevision, DimensionLink.node_revision_id == NodeRevision.id)
-        .join(
-            Node,
-            (NodeRevision.node_id == Node.id)
-            & (Node.current_version == NodeRevision.version),
-        )
-        .where(Node.type == NodeType.DIMENSION)
-        .where(Node.deactivated_at.is_(None)),
-    ).cte("dimension_edges")
-
     # Recursive CTE: find all dimensions that lead to each target dimension
     # Base case: the target dimensions themselves
     dimension_graph = (
@@ -1525,13 +1479,24 @@ def _nodes_with_common_dimensions_statement(
     dimension_graph = dimension_graph.union_all(
         select(
             dimension_graph.c.target_dim_id,
-            dimension_edges.c.source_node_id.label("reachable_dim_id"),
+            Node.id.label("reachable_dim_id"),
         )
-        .select_from(dimension_edges)
+        .select_from(graph_branches)
+        .join(
+            NodeRevision,
+            graph_branches.c.node_revision_id == NodeRevision.id,
+        )
+        .join(
+            Node,
+            (NodeRevision.node_id == Node.id)
+            & (Node.current_version == NodeRevision.version),
+        )
         .join(
             dimension_graph,
-            dimension_edges.c.dimension_id == dimension_graph.c.reachable_dim_id,
-        ),
+            graph_branches.c.dimension_id == dimension_graph.c.reachable_dim_id,
+        )
+        .where(Node.type == NodeType.DIMENSION)
+        .where(Node.deactivated_at.is_(None)),
     )
 
     # Find all node revisions that link to any dimension in the expanded graph
@@ -1620,7 +1585,8 @@ def _nodes_with_common_dimensions_statement(
     if node_types:
         statement = statement.where(NodeRevision.type.in_(node_types))
 
-    return statement
+    results = await session.execute(statement)
+    return [NodeNameVersion(name=row[0], version=row[1]) for row in results.all()]
 
 
 def topological_sort(nodes: list[Node]) -> list[Node]:
