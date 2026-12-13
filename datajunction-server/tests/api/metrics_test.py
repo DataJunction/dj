@@ -1720,6 +1720,22 @@ async def test_create_invalid_metric(module__client_with_roads: AsyncClient):
 
 
 @pytest.mark.asyncio
+async def test_read_metrics_uncached_returns_names(
+    module__client_with_roads: AsyncClient,
+) -> None:
+    """
+    ``GET /metrics/`` with the cache bypassed calls ``list_nodes`` directly
+    and still returns names.
+    """
+    response = await module__client_with_roads.get(
+        "/metrics/",
+        headers={"Cache-Control": "no-cache"},
+    )
+    assert response.status_code == 200
+    assert "default.num_repair_orders" in response.json()
+
+
+@pytest.mark.asyncio
 async def test_read_metrics_when_cached(
     module__client: AsyncClient,
 ) -> None:

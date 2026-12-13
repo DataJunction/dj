@@ -54,6 +54,19 @@ async def test_main_branch_names_with_no_names(session: AsyncSession) -> None:
 
 
 @pytest.mark.asyncio
+async def test_list_dimension_calls_list_nodes_directly(
+    client_with_roads: AsyncClient,
+) -> None:
+    """
+    ``GET /dimensions/`` calls ``list_nodes`` without ``limit``/``offset``,
+    which must fall back to plain defaults rather than ``Query`` objects.
+    """
+    response = await client_with_roads.get("/dimensions/")
+    assert response.status_code == 200
+    assert "default.hard_hat" in {dim["name"] for dim in response.json()}
+
+
+@pytest.mark.asyncio
 async def test_list_dimension_limit(client_with_roads: AsyncClient) -> None:
     """
     ``limit`` caps the response to the highest-ranked dimensions, and omitting it

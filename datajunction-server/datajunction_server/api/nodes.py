@@ -7,7 +7,7 @@ import os
 import time
 from collections.abc import Callable
 from http import HTTPStatus
-from typing import cast
+from typing import Annotated, cast
 
 from fastapi import BackgroundTasks, Depends, Query, Response
 from fastapi.responses import JSONResponse
@@ -294,16 +294,20 @@ async def set_column_attributes(
 async def list_nodes(
     node_type: NodeType | None = None,
     prefix: str | None = None,
-    limit: int | None = Query(
-        default=None,
-        ge=1,
-        description="Maximum number of names to return. Omit to return all.",
-    ),
-    offset: int = Query(
-        default=0,
-        ge=0,
-        description="Number of names to skip, in name order, before returning.",
-    ),
+    limit: Annotated[
+        int | None,
+        Query(
+            ge=1,
+            description="Maximum number of names to return. Omit to return all.",
+        ),
+    ] = None,
+    offset: Annotated[
+        int,
+        Query(
+            ge=0,
+            description="Number of names to skip, in name order, before returning.",
+        ),
+    ] = 0,
     *,
     session: AsyncSession = Depends(get_session),
     access_checker: AccessChecker = Depends(get_access_checker),
