@@ -1470,6 +1470,10 @@ class Node(Base):
                 f"request sorts by '{order_by.key}'. Restart from the first page "
                 "when changing the sort.",
             )
+        if order_by is Node.created_at and not ascending:
+            # Same order as the tie-break, so the row comparison alone is the
+            # filter, and the index on (created_at, id) can serve it.
+            return in_tie_order
         value = decode_sort_value(cursor.sort_value, order_by)
         # Moving ascending forward, or descending backward, heads toward larger values.
         toward_larger = ascending != backward

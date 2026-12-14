@@ -47,6 +47,7 @@ from datajunction_server.database.dimensionlink import (
 from datajunction_server.database.dimensionlink import JoinType as JoinType_
 from datajunction_server.database.node import Node as DBNode
 from datajunction_server.database.node import NodeRevision as DBNodeRevision
+from datajunction_server.models.attribute import ColumnAttributes
 from datajunction_server.models.engine import Dialect
 from datajunction_server.models.node import NodeMode as NodeMode_
 from datajunction_server.models.node import NodeStatus as NodeStatus_
@@ -331,6 +332,26 @@ class NodeRevision:
         """
         The columns of the node
         """
+        raw_columns = getattr(root, "_graphql_columns", None)
+        if raw_columns is not None:
+            # Only name and type were requested; see ``_attach_graphql_columns``.
+            return [
+                Column(  # type: ignore
+                    name=name,
+                    display_name=None,
+                    description=None,
+                    type=col_type,
+                    attributes=[],
+                    dimension=None,
+                    partition=None,
+                )
+                for name, col_type, attribute_names in raw_columns
+                if (
+                    any(attr in attribute_names for attr in attributes)
+                    if attributes
+                    else True
+                )
+            ]
         # Pre-seed Partition.column back-ref so temporal_expression()'s
         # self.column.type access doesn't trip DetachedInstanceError during
         # post-resolver serialization. The joined-eager load on
@@ -586,6 +607,13 @@ class NodeRevision:
         """
         The primary key of the node
         """
+        raw_columns = getattr(root, "_graphql_columns", None)
+        if raw_columns is not None:
+            return [
+                name
+                for name, _, attribute_names in raw_columns
+                if ColumnAttributes.PRIMARY_KEY.value in attribute_names
+            ]
         return [col.name for col in root.primary_key()]
 
     @strawberry.field

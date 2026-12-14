@@ -23,8 +23,9 @@ from datajunction_server.api.graphql.utils import (
     extract_fields,
     resolver_session,
 )
+from datajunction_server.database.attributetype import AttributeType, ColumnAttribute
 from datajunction_server.database.dimensionlink import DimensionLink
-from datajunction_server.database.node import Column, ColumnAttribute, CubeRelationship
+from datajunction_server.database.node import Column, CubeRelationship
 from datajunction_server.database.node import Node as DBNode
 from datajunction_server.database.node import NodeRevision as DBNodeRevision
 from datajunction_server.errors import DJNodeNotFound
@@ -151,6 +152,62 @@ async def _attach_raw_columns(session, nodes):
         node.current._cube_metric_scalars = metric_scalars_by_rev.get(rev_id, {})
 
 
+_RAW_COLUMN_FIELDS = {"name", "type"}
+
+
+def _is_raw_columns_request(node_fields: dict) -> bool:
+    """
+    Whether ``current`` only needs each column's name and type (and optionally the
+    primary key), which ``_attach_graphql_columns`` serves without ORM Columns.
+    """
+    current_fields = node_fields.get("current") or {}
+    if "revisions" in node_fields:
+        return False  # shares revision objects with ``current``; keep the ORM path
+    if "columns" not in current_fields and "primary_key" not in current_fields:
+        return False
+    if "cube_metrics" in current_fields or "cube_dimensions" in current_fields:
+        return False
+    column_fields = current_fields.get("columns") or {}
+    return set(column_fields) <= _RAW_COLUMN_FIELDS
+
+
+async def _attach_graphql_columns(session, nodes):
+    """
+    Fetch each current revision's columns as plain rows (name, type, attribute
+    names) and attach them for the ``columns`` and ``primaryKey`` resolvers.
+    """
+    revisions = [node.current for node in nodes if node.current is not None]
+    result = await session.execute(
+        sa_select(
+            Column.node_revision_id,
+            Column.id,
+            Column.name,
+            Column.type,
+            AttributeType.name,
+        )
+        .select_from(Column)
+        .outerjoin(ColumnAttribute, ColumnAttribute.column_id == Column.id)
+        .outerjoin(
+            AttributeType,
+            AttributeType.id == ColumnAttribute.attribute_type_id,
+        )
+        .where(Column.node_revision_id.in_([rev.id for rev in revisions]))
+        .order_by(Column.node_revision_id, Column.order, Column.id),
+    )
+    columns_by_rev: dict[int, dict[int, tuple[str, Any, set[str]]]] = {}
+    for rev_id, column_id, name, col_type, attribute in result:
+        _, _, attributes = columns_by_rev.setdefault(rev_id, {}).setdefault(
+            column_id,
+            (name, col_type, set()),
+        )
+        if attribute is not None:
+            attributes.add(attribute)
+    for revision in revisions:
+        revision._graphql_columns = list(  # type: ignore[attr-defined]
+            columns_by_rev.get(revision.id, {}).values(),
+        )
+
+
 async def _attach_git_info(info: Info, nodes: list[DBNode]) -> None:
     """
     Pre-resolve gitInfo for all nodes via the DataLoader and attach the built
@@ -255,7 +312,8 @@ async def find_nodes_by(
             # The pagination cursor records each node's sort value, which lives
             # on the current revision.
             node_fields = {**node_fields, "current": {}}
-        options = load_node_options(node_fields)
+        raw_columns = _is_raw_columns_request(node_fields)
+        options = load_node_options(node_fields, raw_columns=raw_columns)
 
         # Decide whether to attach raw cube scalars to current below. The cube
         # resolvers gate the fast path on the per-revision ``_cube_raw_columns``
@@ -311,6 +369,9 @@ async def find_nodes_by(
         # of ORM objects.  This avoids hydrating ~20k Column instances.
         if is_cube_scalar_only and result:
             await _attach_raw_columns(session, result)
+
+        if raw_columns and result:
+            await _attach_graphql_columns(session, result)
 
         # Pre-resolve gitInfo at the parent level when requested. Per-item async
         # resolvers cost ~0.7ms each in asyncio scheduling overhead — at N=1000
@@ -421,7 +482,7 @@ async def get_node_by_name(
     )
 
 
-def load_node_options(fields):
+def load_node_options(fields, raw_columns: bool = False):
     """
     Based on the GraphQL query input fields, builds a list of node load options.
     Uses noload() to prevent lazy loading for unrequested fields.
@@ -438,7 +499,10 @@ def load_node_options(fields):
         options.append(noload(DBNode.revisions))
 
     if "current" in fields:
-        node_revision_options = load_node_revision_options(fields["current"] or {})
+        node_revision_options = load_node_revision_options(
+            fields["current"] or {},
+            raw_columns=raw_columns,
+        )
         options.append(joinedload(DBNode.current).options(*node_revision_options))
     else:
         options.append(noload(DBNode.current))
@@ -554,7 +618,11 @@ def build_cube_dimensions_node_revision_options():
     ]
 
 
-def load_node_revision_options(node_revision_fields, is_current: bool = True):
+def load_node_revision_options(
+    node_revision_fields,
+    is_current: bool = True,
+    raw_columns: bool = False,
+):
     """
     Based on the GraphQL query input fields, builds a list of node revision
     load options. Uses noload() to prevent lazy loading for unrequested fields.
@@ -563,6 +631,9 @@ def load_node_revision_options(node_revision_fields, is_current: bool = True):
     attachment (``_attach_raw_columns``) only populates ``node.current``, so for
     the ``revisions`` subtree we must keep loading ``cube_elements`` as ORM
     objects, otherwise cubeMetrics/cubeDimensions resolve empty.
+
+    ``raw_columns`` skips loading ``columns`` as ORM objects; the caller must then
+    run ``_attach_graphql_columns``.
     """
     # Defer heavy columns not needed for most GraphQL queries
     options = [
@@ -607,7 +678,10 @@ def load_node_revision_options(node_revision_fields, is_current: bool = True):
     )
 
     # Handle columns
-    if "columns" in node_revision_fields or "primary_key" in node_revision_fields:
+    if raw_columns:
+        # Served from the rows ``_attach_graphql_columns`` fetches after the query.
+        options.append(noload(DBNodeRevision.columns))
+    elif "columns" in node_revision_fields or "primary_key" in node_revision_fields:
         columns_sub = node_revision_fields.get("columns")
         requested_col_sub: dict = columns_sub if isinstance(columns_sub, dict) else {}
         needs_attributes = (
