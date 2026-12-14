@@ -2123,6 +2123,7 @@ def build_grain_group_from_preagg(
                     cast(str, scan_alias),
                     dim_aliases,
                     output_alias,
+                    ctx=ctx,
                 ),
             )
             group_by.append(make_column_ref(dim.column_name, dim_table))

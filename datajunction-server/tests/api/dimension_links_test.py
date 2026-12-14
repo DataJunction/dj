@@ -2106,3 +2106,33 @@ async def test_default_value_still_applies_to_every_column(
     sql = await _typed_projection(dimensions_link_client, "/sql/measures/v3/")
     for column in TYPED_PLAN_COLUMNS:
         assert f"COALESCE(t2.{column}, " in sql
+
+
+@pytest.mark.asyncio
+async def test_default_values_apply_to_single_node_sql(
+    dimensions_link_client: AsyncClient,
+):
+    """The single-node query picks the default by the column's type too."""
+    await _link_typed_dimension(
+        dimensions_link_client,
+        {"default_values": {"string": "Unknown", "integer": -1}},
+    )
+    response = await dimensions_link_client.get(
+        "/sql/default.events/",
+        params={
+            "dimensions": ["default.plans.plan_name", "default.plans.tier"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    final_query = response.json()["sql"].split("\n\n")[-1]
+    assert final_query == (
+        "SELECT  t1.user_id,\n"
+        "\tt1.event_start_date,\n"
+        "\tt1.event_end_date,\n"
+        "\tt1.elapsed_secs,\n"
+        "\tt1.user_registration_country,\n"
+        "\tCOALESCE(t2.plan_name, 'Unknown') AS plan_name,\n"
+        "\tCOALESCE(t2.tier, -1) AS tier \n"
+        " FROM default_events t1 LEFT OUTER JOIN default_plans t2 "
+        "ON t1.user_id = t2.plan_id\n"
+    )

@@ -3805,6 +3805,58 @@ class TestPreAggJoinBack:
         )
 
     @pytest.mark.asyncio
+    async def test_join_back_applies_the_link_default_values(
+        self,
+        client_with_build_v3,
+    ):
+        """The attribute read through the join back falls back to the link's
+        default for its type, as it does when the query builds from source."""
+        response = await client_with_build_v3.post(
+            "/nodes/v3.order_details/link",
+            json={
+                "dimension_node": "v3.customer",
+                "join_type": "left",
+                "join_on": "v3.order_details.customer_id = v3.customer.customer_id",
+                "role": "customer",
+                "default_values": {"string": "Unknown"},
+            },
+        )
+        assert response.status_code == 201, response.text
+        await _register_external_preagg(
+            client_with_build_v3,
+            metrics=["v3.total_revenue"],
+            dimensions=[
+                "v3.customer.customer_id[customer]",
+                "v3.order_details.status",
+            ],
+            table_ref=self.TABLE,
+            measure_columns={"v3.total_revenue": "rev_sum"},
+            dimension_columns={"v3.customer.customer_id[customer]": "cust_key"},
+            table_columns={"cust_key": "int", "status": "string", "rev_sum": "double"},
+        )
+        params = {
+            "metrics": ["v3.total_revenue"],
+            "dimensions": ["v3.customer.name[customer]"],
+        }
+        assert_sql_equal(
+            await self._measures_sql(client_with_build_v3, params),
+            """
+            WITH v3_customer AS (
+                SELECT customer_id, name FROM default.v3.customers
+            ),
+            v3_order_details_preagg AS (
+                SELECT cust_key customer_id, rev_sum
+                FROM default.analytics.rev_by_cust
+            )
+            SELECT COALESCE(t2.name, 'Unknown') AS name_customer,
+                   SUM(t1.rev_sum) rev_sum
+            FROM v3_order_details_preagg t1
+            LEFT OUTER JOIN v3_customer t2 ON t1.customer_id = t2.customer_id
+            GROUP BY t2.name
+            """,
+        )
+
+    @pytest.mark.asyncio
     async def test_direct_match_beats_a_joining_one(self, client_with_build_v3):
         """A pre-agg covering the request outright wins even when it is at the
         larger grain -- joins rank ahead of grain size, so no join is emitted."""
