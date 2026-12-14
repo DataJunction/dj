@@ -2050,5 +2050,5 @@ async def test_common_dimensions_query_count(
             "\n".join(q[:150] for q in queries)
         )
     assert counts["same_parent"] == counts["one"], counts
-    assert counts["one"] <= 8, counts
-    assert counts["two_parents"] <= 13, counts
+    assert counts["one"] <= 11, counts
+    assert counts["two_parents"] <= 16, counts

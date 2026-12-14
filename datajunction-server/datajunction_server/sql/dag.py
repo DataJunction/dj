@@ -8,7 +8,7 @@ import logging
 import time
 from collections import namedtuple
 from dataclasses import dataclass, field
-from typing import NamedTuple, cast
+from typing import cast
 
 from sqlalchemy import (
     and_,
@@ -601,22 +601,10 @@ async def get_dimension_nodes(
     ]
 
 
-class _DagSeed(NamedTuple):
-    """
-    What the dimensions walk reads from its starting revision. A plain tuple, not
-    an ORM entity, so no partially loaded revision enters the session.
-    """
-
-    id: int
-    node_id: int
-    name: str
-    type: NodeType
-
-
 @_dag_timed("get_dimensions_dag")
 async def get_dimensions_dag(
     session: AsyncSession,
-    node_revision: NodeRevision | _DagSeed,
+    node_revision: NodeRevision,
     with_attributes: bool = True,
     depth: int = 30,
 ) -> list[DimensionAttributeOutput | Node]:
@@ -639,7 +627,7 @@ async def get_dimensions_dag(
 
 async def _get_dimensions_dag_bfs(
     session: AsyncSession,
-    node_revision: NodeRevision | _DagSeed,
+    node_revision: NodeRevision,
     with_attributes: bool = True,
     depth: int = 30,
 ) -> list[DimensionAttributeOutput | Node]:
@@ -936,28 +924,23 @@ async def _get_dimensions_dag_bfs(
 async def _get_current_revisions(
     session: AsyncSession,
     nodes: list[Node],
-) -> dict[int, _DagSeed]:
+) -> dict[int, NodeRevision]:
     """
-    Return the walk seed for the current revision of each node, keyed by node id,
-    in one query.
+    Return the current revision of each node, keyed by node id, in one query.
+    Loaded in full: callers later read these revisions from the session.
     """
     if not nodes:
         return {}
     statement = (
-        select(
-            NodeRevision.id,
-            NodeRevision.node_id,
-            NodeRevision.name,
-            NodeRevision.type,
-        )
+        select(NodeRevision)
         .join(Node, NodeRevision.node_id == Node.id)
         .where(
             Node.id.in_([node.id for node in nodes]),
             NodeRevision.version == Node.current_version,
         )
     )
-    rows = (await session.execute(statement)).all()
-    return {row.node_id: _DagSeed(*row) for row in rows}
+    revisions = (await session.execute(statement)).scalars().all()
+    return {revision.node_id: revision for revision in revisions}
 
 
 async def get_dimensions(
