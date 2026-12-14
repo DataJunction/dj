@@ -2689,3 +2689,132 @@ async def test_loading_a_cube_to_schedule_it_does_not_fan_out_through_its_owners
     # Hand every node back, so nothing later in this module inherits an extra owner.
     await module__session.execute(delete(NodeOwner).where(NodeOwner.user_id == busy.id))
     await module__session.commit()
+
+
+async def _add_materialization(client: AsyncClient, node: str, strategy: str):
+    response = await client.post(
+        f"/nodes/{node}/materialization/",
+        json={
+            "job": "spark_sql",
+            "strategy": strategy,
+            "config": {},
+            "schedule": "0 * * * *",
+        },
+    )
+    assert response.status_code in (200, 201), response.json()
+
+
+@pytest.mark.asyncio
+async def test_list_node_materializations_behavior(
+    client_with_query_service_example_loader,
+    query_service_client: QueryServiceClient,
+):
+    """
+    Pins the response of listing a node's materializations: no materializations,
+    several, inactive ones, all revisions, and a missing node.
+    """
+    client = await client_with_query_service_example_loader(["BASIC"])
+    await client.post(
+        "/engines/",
+        json={"name": "spark", "version": "2.4.4", "dialect": "spark"},
+    )
+    node = "basic.transform.country_agg"
+    url = f"/nodes/{node}/materializations/"
+
+    # No materializations, and no query service calls
+    query_service_client.get_materialization_info.reset_mock()  # type: ignore
+    response = await client.get(url)
+    assert response.status_code == 200
+    assert response.json() == []
+    query_service_client.get_materialization_info.assert_not_called()  # type: ignore
+
+    # Missing node
+    response = await client.get("/nodes/basic.does_not_exist/materializations/")
+    assert response.status_code == 404
+    assert "does not exist" in response.json()["message"]
+
+    # Two materializations on the current revision
+    await _add_materialization(client, node, "full")
+    await _add_materialization(client, node, "snapshot")
+    response = await client.get(url)
+    assert response.status_code == 200
+    data = response.json()
+    assert sorted(m["name"] for m in data) == ["spark_sql__full", "spark_sql__snapshot"]
+    for materialization in data:
+        assert set(materialization) == {
+            "node_revision_id",
+            "name",
+            "config",
+            "schedule",
+            "job",
+            "backfills",
+            "strategy",
+            "deactivated_at",
+            "output_tables",
+            "urls",
+            "workflow_names",
+            "node_version",
+        }
+        assert materialization["urls"] == ["http://fake.url/job"]
+        assert materialization["output_tables"] == ["common.a", "common.b"]
+        assert materialization["node_version"] == "v1.0"
+        assert materialization["backfills"] == []
+    assert query_service_client.get_materialization_info.call_count == 2  # type: ignore
+
+    # Deactivated ones only show up with show_inactive
+    response = await client.delete(
+        f"/nodes/{node}/materializations/?materialization_name=spark_sql__snapshot",
+    )
+    assert response.status_code == 200
+    response = await client.get(url)
+    assert [m["name"] for m in response.json()] == ["spark_sql__full"]
+    response = await client.get(url, params={"show_inactive": True})
+    inactive = {m["name"]: m["deactivated_at"] for m in response.json()}
+    assert inactive["spark_sql__full"] is None
+    assert inactive["spark_sql__snapshot"] is not None
+
+    # A new revision starts without materializations, old ones need include_all_revisions
+    response = await client.patch(f"/nodes/{node}/", json={"description": "changed"})
+    assert response.status_code == 200
+    new_version = response.json()["version"]
+    assert new_version != "v1.0"
+    response = await client.get(url)
+    assert [m for m in response.json() if m["node_version"] == "v1.0"] == []
+    response = await client.get(
+        url,
+        params={"include_all_revisions": True, "show_inactive": True},
+    )
+    assert {(m["name"], m["node_version"]) for m in response.json()} >= {
+        ("spark_sql__full", "v1.0"),
+        ("spark_sql__snapshot", "v1.0"),
+    }
+
+
+@pytest.mark.asyncio
+async def test_list_node_materializations_query_count(
+    client_with_query_service_example_loader,
+    session,
+    capture_queries: list[str],
+):
+    """
+    Listing materializations should take a couple of queries, regardless of how
+    much the node has hanging off of it.
+    """
+    client = await client_with_query_service_example_loader(["BASIC"])
+    await client.post(
+        "/engines/",
+        json={"name": "spark", "version": "2.4.4", "dialect": "spark"},
+    )
+    node = "basic.transform.country_agg"
+    await _add_materialization(client, node, "full")
+    await _add_materialization(client, node, "snapshot")
+
+    # Ignoring the per-request user and permission lookups
+    auth_tables = ("FROM users", "FROM group_members", "FROM role_assignments")
+    for node_name, expected in ((node, 1), ("basic.source.users", 1)):
+        session.expunge_all()
+        del capture_queries[:]
+        response = await client.get(f"/nodes/{node_name}/materializations/")
+        assert response.status_code == 200
+        queries = [q for q in capture_queries if not any(t in q for t in auth_tables)]
+        assert len(queries) <= expected, "\n".join(q[:150] for q in queries)
