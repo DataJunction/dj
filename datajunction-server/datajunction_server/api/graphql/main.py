@@ -23,7 +23,7 @@ from strawberry.extensions import SchemaExtension
 from strawberry.fastapi import GraphQLRouter
 from strawberry.http import GraphQLRequestData
 from starlette.concurrency import run_in_threadpool
-from strawberry.types import Info
+from strawberry.types import ExecutionResult, Info
 from strawberry.types.unset import UNSET
 
 from datajunction_server.api.graphql.dataloaders import (
@@ -34,6 +34,8 @@ from datajunction_server.api.graphql.dataloaders import (
     create_node_by_name_loader,
     create_node_with_fields_loader,
 )
+from datajunction_server.api.graphql.fast_response import FastResponder, RootField
+from datajunction_server.api.graphql.planner import plan_page
 from datajunction_server.api.graphql.queries.catalogs import list_catalogs
 from datajunction_server.api.graphql.queries.collections import list_collections
 from datajunction_server.api.graphql.queries.dag import (
@@ -83,6 +85,11 @@ from datajunction_server.internal.caching.data_version import read_data_version
 from datajunction_server.utils import get_session, get_settings
 
 from cross_web import HTTPException
+
+try:  # optional: faster JSON for fast-path responses
+    import orjson
+except ImportError:  # pragma: no cover
+    orjson = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 _warned_unshared: set[type] = set()
@@ -428,6 +435,33 @@ def _cacheable_request(data: GraphQLRequestData) -> CacheableRequest | None:
     )
 
 
+class _FastResult(ExecutionResult):
+    """An execution result built by the fast path."""
+
+
+class _FastData(dict):
+    """A response body built by the fast path."""
+
+
+fast_responder = FastResponder(
+    schema._schema,
+    {
+        "findNodesPaginated": RootField(
+            resolver=log_resolver(find_nodes_paginated),
+            plan=plan_page,
+            arguments={
+                "limit": "limit",
+                "after": "after",
+                "names": "names",
+                "nodeTypes": "node_types",
+                "namespace": "namespace",
+            },
+        ),
+    },
+    slow_ms=SLOW_RESOLVER_THRESHOLD_MS,
+)
+
+
 class CachingGraphQLRouter(GraphQLRouter):
     """
     GraphQL router that can serve the whole response of an allowed operation
@@ -442,6 +476,42 @@ class CachingGraphQLRouter(GraphQLRouter):
     with errors are not cached. The request's cache (which honors
     ``Cache-Control: no-cache``) does the storing.
     """
+
+    async def execute_operation(  # type: ignore[no-untyped-def]
+        self,
+        request,
+        request_adapter,
+        request_data,
+        context,
+        root_value,
+        sub_response,
+    ):
+        if (
+            isinstance(request_data, GraphQLRequestData)
+            and request_data.protocol == "http"
+            and isinstance(context, dict)
+        ):
+            result = await fast_responder.serve(request_data, context)
+            if result is not None:
+                return _FastResult(result.data, None)
+        return await super().execute_operation(
+            request,
+            request_adapter,
+            request_data,
+            context,
+            root_value,
+            sub_response,
+        )
+
+    async def process_result(self, request, result):  # type: ignore[no-untyped-def]
+        if isinstance(result, _FastResult):
+            return _FastData(data=result.data)
+        return await super().process_result(request, result)
+
+    def encode_json(self, data):  # type: ignore[no-untyped-def]
+        if isinstance(data, _FastData) and orjson is not None:
+            return orjson.dumps(data)
+        return super().encode_json(data)
 
     async def run(self, request, context=UNSET, root_value=UNSET):  # type: ignore[no-untyped-def]
         if request.method != "POST":

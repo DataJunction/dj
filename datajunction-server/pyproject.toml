@@ -30,6 +30,7 @@ dependencies = [
     "SQLAlchemy-Utils<1.0.0,>=0.40.0",
     "sqlalchemy>=2",
     "psycopg>=3.1.16",
+    "orjson>=3.10",
 
     # FastAPI and web framework
     "fastapi>=0.110.0",

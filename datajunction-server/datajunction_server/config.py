@@ -294,6 +294,11 @@ class Settings(BaseSettings):  # pragma: no cover
     # query planner (prototype); anything it does not support uses the ORM path.
     graphql_query_planner: bool = True
 
+    # Prototype: answer planner-supported queries without the graphql-core
+    # executor. Needs ``graphql_query_planner``; anything unsupported still
+    # runs the normal executor.
+    graphql_fast_response: bool = True
+
     # How long a cached GraphQL response may be kept, in seconds. A response is
     # only served while no node, link or tag has changed since it was stored, so
     # this is a backstop, not the staleness bound.
