@@ -355,6 +355,33 @@ def field_names(node_type: type) -> tuple[tuple[str, ...], tuple[str, ...]]:
     return all_names, public
 
 
+_ATOMIC_FIELD_TYPES = frozenset({type(None), bool, int, float, str, bytes})
+
+
+def _copy_field(value: Any, memo: dict) -> Any:
+    """
+    ``copy.deepcopy`` for one AST field, skipping its dispatch for common cases.
+    """
+    cls = type(value)
+    if cls in _ATOMIC_FIELD_TYPES:
+        return value
+    copied = memo.get(id(value))
+    if copied is not None:
+        return copied
+    if cls is list:
+        copied = memo[id(value)] = []
+        copied.extend([_copy_field(item, memo) for item in value])
+        return copied
+    if cls is tuple:
+        items = [_copy_field(item, memo) for item in value]
+        if all(new is old for new, old in zip(items, value)):
+            return value
+        return tuple(items)
+    if isinstance(value, Node):
+        return value.__deepcopy__(memo)
+    return deepcopy(value, memo)
+
+
 class Node(ABC):
     """Base class for all DJ AST nodes.
 
@@ -376,6 +403,16 @@ class Node(ABC):
     def __post_init__(self):
         if not _fast_parse:
             self.add_self_as_parent()
+
+    def __deepcopy__(self, memodict):
+        # Bypass __new__, whose required arguments include children with parent
+        # links back to this node. Register the clone before copying those
+        # cycles, and preserve all compiled state without rebinding parents.
+        copied = object.__new__(type(self))
+        memodict[id(self)] = copied
+        for name, value in self.__dict__.items():
+            object.__setattr__(copied, name, _copy_field(value, memodict))
+        return copied
 
     @property
     def depth(self) -> int:
@@ -2449,16 +2486,6 @@ class Function(Named, Operation):
 
     def __getnewargs__(self):
         return self.name, self.args
-
-    def __deepcopy__(self, memodict):
-        # Bypass __new__, whose required arguments include children with parent
-        # links back to this function. Register the clone before copying those
-        # cycles, and preserve all compiled state without rebinding parents.
-        copied = object.__new__(type(self))
-        memodict[id(self)] = copied
-        for name, value in self.__dict__.items():
-            object.__setattr__(copied, name, deepcopy(value, memodict))
-        return copied
 
     def __str__(self) -> str:
         if self.name.name.upper() in function_registry and self.is_runtime():
