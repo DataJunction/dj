@@ -1,3 +1,5 @@
+"""Conservative version 2 fallback dependencies remain complete."""
+
 import pytest
 
 from datajunction_server.models.deployment import (
@@ -57,6 +59,55 @@ def test_unsupported_derived_metric_depends_on_its_named_metric():
 
     assert _full(before, "ns.derived").precision == "conservative"
     assert _full(before, "ns.derived").digest != _full(after, "ns.derived").digest
+
+
+def test_unsupported_metric_fallback_keeps_required_dimension_dependency():
+    source = _source().model_copy(
+        update={
+            "dimension_links": [
+                DimensionJoinLinkSpec(
+                    dimension_node="ns.region",
+                    join_on="ns.source.amount = ns.region.amount",
+                ),
+            ],
+        },
+    )
+    region_source = SourceSpec(
+        name="ns.region_source",
+        catalog="warehouse",
+        schema_="sales",
+        table="regions",
+        columns=[ColumnSpec(name="amount", type="double")],
+    )
+    dimension = DimensionSpec(
+        name="ns.region",
+        query="SELECT amount, 'US' AS country FROM ns.region_source",
+        columns=[
+            ColumnSpec(name="amount", type="double"),
+            ColumnSpec(name="country", type="string"),
+        ],
+        primary_key=["amount"],
+    )
+    metric = MetricSpec(
+        name="ns.metric",
+        query="SELECT unknown_udf(amount) FROM ns.source",
+        required_dimensions=["ns.region.country"],
+    )
+    before = _results(_snapshot(source, region_source, dimension, metric))
+
+    changed_dimension = DimensionSpec(
+        name="ns.region",
+        query="SELECT amount + 1 AS amount, 'US' AS country FROM ns.region_source",
+        columns=[
+            ColumnSpec(name="amount", type="double"),
+            ColumnSpec(name="country", type="string"),
+        ],
+        primary_key=["amount"],
+    )
+    after = _results(_snapshot(source, region_source, changed_dimension, metric))
+
+    assert _full(before, "ns.metric").precision == "conservative"
+    assert _full(before, "ns.metric").digest != _full(after, "ns.metric").digest
 
 
 @pytest.mark.parametrize(
