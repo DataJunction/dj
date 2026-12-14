@@ -14,6 +14,7 @@ from pydantic import Discriminator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload, load_only, noload, raiseload, selectinload
+from sqlalchemy.sql.operators import is_
 
 from datajunction_server.api.helpers import (
     get_materialization_info,
@@ -21,12 +22,20 @@ from datajunction_server.api.helpers import (
     resolve_column,
 )
 from datajunction_server.database import Node, NodeRevision
+from datajunction_server.database.availabilitystate import (
+    AvailabilityState,
+    NodeAvailabilityState,
+)
 from datajunction_server.database.backfill import Backfill
 from datajunction_server.database.column import Column, ColumnAttribute
 from datajunction_server.database.materialization import Materialization
 from datajunction_server.database.history import History
 from datajunction_server.database.user import User
-from datajunction_server.errors import DJDoesNotExistException, DJInvalidInputException
+from datajunction_server.errors import (
+    DJDoesNotExistException,
+    DJInvalidInputException,
+    DJNodeNotFound,
+)
 from datajunction_server.internal.access.authentication.http import SecureAPIRouter
 from datajunction_server.internal.access.authorization import (
     AccessChecker,
@@ -602,43 +611,62 @@ async def list_node_availability_states(
     """
     Retrieve all availability states for a given node across all revisions.
     """
-    # Get all revisions with their availability states
-    node = await Node.get_by_name(
-        session,
-        node_name,
-        options=[
-            joinedload(Node.revisions).options(
-                selectinload(NodeRevision.availability),
-            ),
-        ],
-        raise_if_not_exists=True,
-    )
-
-    # Collect availability states from all revisions
-    availability_states = []
-    for revision in node.revisions:  # type: ignore
-        if revision.availability:
-            availability_state = AvailabilityStateInfo(
-                id=revision.availability.id,
-                catalog=revision.availability.catalog,
-                schema_=revision.availability.schema_,
-                table=revision.availability.table,
-                valid_through_ts=revision.availability.valid_through_ts,
-                url=revision.availability.url,
-                links=revision.availability.links,
-                categorical_partitions=revision.availability.categorical_partitions,
-                temporal_partitions=revision.availability.temporal_partitions,
-                min_temporal_partition=revision.availability.min_temporal_partition,
-                max_temporal_partition=revision.availability.max_temporal_partition,
-                partitions=revision.availability.partitions,
-                updated_at=revision.availability.updated_at.isoformat(),
-                node_revision_id=revision.id,
-                node_version=revision.version,
-                total_size_bytes=revision.availability.total_size_bytes,
-                total_row_count=revision.availability.total_row_count,
-                total_partitions=revision.availability.total_partitions,
-                ttl_days=revision.availability.ttl_days,
+    # One statement: the node (active only) left-joined to its revisions' availability
+    rows = (
+        await session.execute(
+            select(
+                NodeRevision.id,
+                NodeRevision.version,
+                AvailabilityState,
             )
-            availability_states.append(availability_state)
+            .select_from(Node)
+            .outerjoin(NodeRevision, NodeRevision.node_id == Node.id)
+            .outerjoin(
+                NodeAvailabilityState,
+                NodeAvailabilityState.node_id == NodeRevision.id,
+            )
+            .outerjoin(
+                AvailabilityState,
+                AvailabilityState.id == NodeAvailabilityState.availability_id,
+            )
+            .where(Node.name == node_name, is_(Node.deactivated_at, None))
+            .order_by(NodeRevision.updated_at, NodeRevision.id, AvailabilityState.id),
+        )
+    ).all()
+    if not rows:
+        raise DJNodeNotFound(
+            message=f"A node with name `{node_name}` does not exist.",
+            http_status_code=404,
+        )
 
+    # A revision has at most one availability state, and revisions without one are skipped
+    availability_states = []
+    seen_revisions: set[int] = set()
+    for revision_id, version, availability in rows:
+        if availability is None or revision_id in seen_revisions:
+            continue
+        seen_revisions.add(revision_id)
+        availability_states.append(
+            AvailabilityStateInfo(
+                id=availability.id,
+                catalog=availability.catalog,
+                schema_=availability.schema_,
+                table=availability.table,
+                valid_through_ts=availability.valid_through_ts,
+                url=availability.url,
+                links=availability.links,
+                categorical_partitions=availability.categorical_partitions,
+                temporal_partitions=availability.temporal_partitions,
+                min_temporal_partition=availability.min_temporal_partition,
+                max_temporal_partition=availability.max_temporal_partition,
+                partitions=availability.partitions,
+                updated_at=availability.updated_at.isoformat(),
+                node_revision_id=revision_id,
+                node_version=version,
+                total_size_bytes=availability.total_size_bytes,
+                total_row_count=availability.total_row_count,
+                total_partitions=availability.total_partitions,
+                ttl_days=availability.ttl_days,
+            ),
+        )
     return availability_states
