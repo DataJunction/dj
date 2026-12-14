@@ -9,16 +9,21 @@ from datajunction_server.models.deployment import (
     DimensionJoinLinkSpec,
     DimensionReferenceLinkSpec,
     DimensionSpec,
+    MetricSpec,
     SourceSpec,
     TransformSpec,
 )
 from datajunction_server.semantic_fingerprints import v2_dependencies
-from datajunction_server.semantic_fingerprints.v2 import ComponentKey
+from datajunction_server.semantic_fingerprints.v2 import (
+    ComponentKey,
+    SemanticGraphSnapshot,
+)
 from datajunction_server.semantic_fingerprints.v2_dependencies import (
     _implicit_dimension_link_context,
     _join_column_type,
     _join_columns,
     _opaque_dimension_output_dependencies,
+    build_component_definitions,
 )
 from datajunction_server.sql.parsing.backends.antlr4 import SqlBaseParser
 
@@ -276,3 +281,39 @@ def test_implicit_dimension_ancestry_detects_cycles():
     )
 
     assert unresolved
+
+
+def test_component_build_reuses_link_graph_and_refreshes_it_per_snapshot(monkeypatch):
+    specs = _route_specs()
+    specs["ns.grouped"] = TransformSpec(
+        name="ns.grouped",
+        query="SELECT ns.region.name, SUM(amount) FROM ns.fact GROUP BY ns.region.name",
+    )
+    specs["ns.metric"] = MetricSpec(
+        name="ns.metric",
+        query="SELECT SUM(amount) FROM ns.fact WHERE ns.region.name = 'north'",
+    )
+    build_graph = v2_dependencies._dimension_link_graph
+    graphs = []
+    monkeypatch.setattr(
+        v2_dependencies,
+        "_dimension_link_graph",
+        lambda current: graphs.append(build_graph(current)) or graphs[-1],
+    )
+    before = build_component_definitions(SemanticGraphSnapshot(specs))[0]
+    assert len(graphs) == 1
+
+    changed = dict(specs)
+    fact = changed["ns.fact"]
+    links = list(fact.dimension_links)
+    links[1] = links[1].model_copy(
+        update={"join_on": "ns.fact.bridge_id = ns.region.id"},
+    )
+    changed["ns.fact"] = fact.model_copy(
+        update={"dimension_links": links},
+    )
+    after = build_component_definitions(SemanticGraphSnapshot(changed))[0]
+    key = ComponentKey("ns.grouped", "opaque").token
+
+    assert len(graphs) == 2
+    assert before[key].payload != after[key].payload

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -121,6 +122,10 @@ _LOSSY_TOKENS = frozenset(
     getattr(SqlBaseParser, clause) for clause in _LOSSY_CLAUSES if clause != "TRIM"
 )
 _DimensionLink = DimensionJoinLinkSpec | DimensionReferenceLinkSpec
+_DimensionLinkGraph = tuple[
+    dict[str, list[tuple[str, str, _DimensionLink]]],
+    dict[str, list[str]],
+]
 _JoinColumnCache = dict[
     tuple[str, str, str, str],
     tuple[frozenset[tuple[str, str]], bool],
@@ -942,6 +947,7 @@ def _opaque_dimension_output_dependencies(
     references: Iterable[str],
     specs: Mapping[str, NodeSpec],
 ) -> list[tuple[str, ComponentKey]]:
+    """Track dimension outputs referenced by SQL we cannot analyze precisely."""
     dependencies = set()
     for reference in references:
         matching_dimensions = [
@@ -1005,6 +1011,21 @@ def _join_columns(
     return set(result[0]), result[1]
 
 
+def _dimension_link_graph(specs: Mapping[str, NodeSpec]) -> _DimensionLinkGraph:
+    outgoing: dict[str, list[tuple[str, str, _DimensionLink]]] = {}
+    incoming: dict[str, list[str]] = {}
+    for source, source_spec in specs.items():
+        if not isinstance(source_spec, LinkableNodeSpec):
+            continue
+        for link in source_spec.dimension_links:
+            target = _resolve_node_name(link.rendered_dimension_node, specs)
+            if target is None:
+                continue
+            outgoing.setdefault(source, []).append((source, target, link))
+            incoming.setdefault(target, []).append(source)
+    return outgoing, incoming
+
+
 def _implicit_dimension_link_context(
     query: ast.Query | None,
     specs: Mapping[str, NodeSpec],
@@ -1015,6 +1036,7 @@ def _implicit_dimension_link_context(
     *,
     narrow_dependencies: bool = False,
     join_column_cache: _JoinColumnCache | None = None,
+    link_graph: _DimensionLinkGraph | None = None,
 ) -> tuple[list[dict[str, object]], list[tuple[str, ComponentKey]], bool]:
     if query is None:
         return [], [], False
@@ -1098,23 +1120,13 @@ def _implicit_dimension_link_context(
     if not complete_ancestry or not route_sources:
         return [], [], True
 
-    outgoing: dict[str, list[tuple[str, str, _DimensionLink]]] = {}
-    incoming: dict[str, list[str]] = {}
-    for source, source_spec in specs.items():
-        if not isinstance(source_spec, LinkableNodeSpec):
-            continue
-        for link in source_spec.dimension_links:
-            target = _resolve_node_name(link.rendered_dimension_node, specs)
-            if target is None:
-                continue
-            edge = (source, target, link)
-            outgoing.setdefault(source, []).append(edge)
-            incoming.setdefault(target, []).append(source)
-
+    outgoing, incoming = (
+        link_graph if link_graph is not None else _dimension_link_graph(specs)
+    )
     reachable = set(route_sources)
-    queue = list(sorted(route_sources))
+    queue = deque(sorted(route_sources))
     while queue:
-        source = queue.pop(0)
+        source = queue.popleft()
         for _, target, _ in outgoing.get(source, ()):
             if target not in reachable:
                 reachable.add(target)
@@ -1134,9 +1146,9 @@ def _implicit_dimension_link_context(
         )
     for target in sorted(targets & reachable):
         can_reach = {target}
-        queue = [target]
+        queue = deque([target])
         while queue:
-            node = queue.pop(0)
+            node = queue.popleft()
             for source in incoming.get(node, ()):
                 if source not in can_reach:
                     can_reach.add(source)
@@ -1796,6 +1808,7 @@ def _opaque_definitions(
     schema_cache: Mapping[str, tuple[ColumnSpec, ...]] | None = None,
     relation_cache: dict[str, tuple[frozenset[str], bool]] | None = None,
     ancestry_cache: dict[str, frozenset[str] | None] | None = None,
+    link_graph: _DimensionLinkGraph | None = None,
 ) -> list[ComponentDefinition]:
     query = None
     opaque_relations: set[str] = set()
@@ -1832,6 +1845,7 @@ def _opaque_definitions(
             opaque_relations,
             relation_cache,
             ancestry_cache,
+            link_graph=link_graph,
         )
     )
     parents, missing_parent = _fallback_parent_names(
@@ -1940,6 +1954,7 @@ def _query_definitions(
     relation_cache: dict[str, tuple[frozenset[str], bool]],
     ancestry_cache: dict[str, frozenset[str] | None],
     join_column_cache: _JoinColumnCache,
+    link_graph: _DimensionLinkGraph | None = None,
 ) -> list[ComponentDefinition]:
     if isinstance(spec, MetricSpec) and (
         spec.rendered_required_dimensions
@@ -2012,6 +2027,7 @@ def _query_definitions(
                     ancestry_cache=ancestry_cache,
                     narrow_dependencies=True,
                     join_column_cache=join_column_cache,
+                    link_graph=link_graph,
                 )
             )
             if unresolved:
@@ -2243,6 +2259,7 @@ def build_component_definitions(
     relation_cache: dict[str, tuple[frozenset[str], bool]] = {}
     ancestry_cache: dict[str, frozenset[str] | None] = {}
     join_column_cache: _JoinColumnCache = {}
+    link_graph = _dimension_link_graph(specs)
     for name, spec in specs.items():
         names = output_names[name]
         if name in reasons_by_node:
@@ -2256,6 +2273,7 @@ def build_component_definitions(
                 schemas,
                 relation_cache,
                 ancestry_cache,
+                link_graph,
             )
         elif isinstance(spec, SourceSpec):
             node_definitions = _source_definitions(name, spec, snapshot, names)
@@ -2270,6 +2288,7 @@ def build_component_definitions(
                 schemas,
                 relation_cache,
                 ancestry_cache,
+                link_graph,
             )
         else:
             try:
@@ -2283,6 +2302,7 @@ def build_component_definitions(
                     relation_cache,
                     ancestry_cache,
                     join_column_cache,
+                    link_graph,
                 )
             except _Unsupported as exc:
                 reasons_by_node[name] = (exc.reason,)
@@ -2296,6 +2316,7 @@ def build_component_definitions(
                     schemas,
                     relation_cache,
                     ancestry_cache,
+                    link_graph,
                 )
             except (DJParseException, TypeError, ValueError) as exc:
                 reason = (
@@ -2314,6 +2335,7 @@ def build_component_definitions(
                     schemas,
                     relation_cache,
                     ancestry_cache,
+                    link_graph,
                 )
         for definition in node_definitions:
             definitions[definition.key.token] = definition
