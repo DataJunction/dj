@@ -1,6 +1,7 @@
 """A filter and a required dimension on one cube column select it once."""
 
 from types import SimpleNamespace
+from typing import cast
 
 from datajunction_server.construction.build_v3.cube_matcher import (
     build_synthetic_grain_group,
@@ -9,6 +10,7 @@ from datajunction_server.construction.build_v3.types import (
     BuildContext,
     DecomposedMetricInfo,
 )
+from datajunction_server.database.node import Node
 from datajunction_server.models.decompose import (
     Aggregability,
     AggregationRule,
@@ -18,8 +20,23 @@ from datajunction_server.models.dialect import Dialect
 from datajunction_server.models.node import NodeType
 from datajunction_server.sql.parsing.backends.antlr4 import parse
 from datajunction_server.sql.parsing.types import DoubleType
+from tests.construction.build_v3 import assert_sql_equal
 
 QUERY = "SELECT SUM(views) FROM test.fact"
+
+
+def _metric_node() -> Node:
+    return cast(
+        Node,
+        SimpleNamespace(
+            name="views",
+            type=NodeType.METRIC,
+            current=SimpleNamespace(
+                query=QUERY,
+                columns=[SimpleNamespace(type=DoubleType())],
+            ),
+        ),
+    )
 
 
 def _cube():
@@ -51,30 +68,14 @@ def _context(dimensions: list[str], filter_dimensions: set[str]) -> BuildContext
         dialect=Dialect.DRUID,
     )
     ctx.filter_dimensions = filter_dimensions
-    ctx.nodes = {
-        "views": SimpleNamespace(
-            name="views",
-            type=NodeType.METRIC,
-            current=SimpleNamespace(
-                query=QUERY,
-                columns=[SimpleNamespace(type=DoubleType())],
-            ),
-        ),
-    }
+    ctx.nodes = {"views": _metric_node()}
     ctx.parent_map = {"views": ["test.fact"]}
     return ctx
 
 
 def _decomposed() -> DecomposedMetricInfo:
     return DecomposedMetricInfo(
-        metric_node=SimpleNamespace(
-            name="views",
-            type=NodeType.METRIC,
-            current=SimpleNamespace(
-                query=QUERY,
-                columns=[SimpleNamespace(type=DoubleType())],
-            ),
-        ),
+        metric_node=_metric_node(),
         components=[
             MetricComponent(
                 name="views_sum",
@@ -101,9 +102,12 @@ def test_filter_dimension_on_same_cube_column_is_selected_once():
 
     grain_group = build_synthetic_grain_group(ctx, {"views": _decomposed()}, _cube())
 
-    assert (
-        str(grain_group.query)
-        == "SELECT  geo_rollup_code rollup_code,\n\tviews_sum \n FROM cube_table\n"
+    assert_sql_equal(
+        str(grain_group.query),
+        """
+        SELECT geo_rollup_code AS rollup_code, views_sum
+        FROM cube_table
+        """,
     )
     assert grain_group.grain == ["rollup_code"]
     assert [
@@ -123,9 +127,13 @@ def test_filter_on_same_cube_column_still_filters_on_it():
 
     grain_group = build_synthetic_grain_group(ctx, {"views": _decomposed()}, _cube())
 
-    assert str(grain_group.query) == (
-        "SELECT  geo_rollup_code rollup_code,\n\tviews_sum \n"
-        " FROM cube_table \n WHERE  geo_rollup_code = 'country'\n"
+    assert_sql_equal(
+        str(grain_group.query),
+        """
+        SELECT geo_rollup_code AS rollup_code, views_sum
+        FROM cube_table
+        WHERE geo_rollup_code = 'country'
+        """,
     )
 
 
