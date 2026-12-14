@@ -1915,21 +1915,6 @@ async def test_dimension_link_with_default_values(
     assert response.status_code == 201
     assert (await stored_link())["default_values"] == {"boolean": False}
 
-    # GraphQL carries it too.
-    gql = await dimensions_link_client.post(
-        "/graphql",
-        json={
-            "query": """
-            { findNodes(names: ["default.events"]) {
-                current { dimensionLinks { defaultValue defaultValues } }
-            } }
-            """,
-        },
-    )
-    assert gql.json()["data"]["findNodes"][0]["current"]["dimensionLinks"] == [
-        {"defaultValue": None, "defaultValues": {"boolean": False}},
-    ]
-
     # Switching to default_value clears default_values.
     response = await link_with(default_value="N/A")
     assert response.status_code == 201
@@ -1946,6 +1931,21 @@ async def test_dimension_link_with_default_values(
     )
     assert response.status_code == 200
     assert (await stored_link())["default_values"] == {"integer": 0}
+
+    # GraphQL carries it too.
+    gql = await dimensions_link_client.post(
+        "/graphql",
+        json={
+            "query": """
+            { findNodes(names: ["default.events"]) {
+                current { dimensionLinks { defaultValue defaultValues } }
+            } }
+            """,
+        },
+    )
+    assert gql.json()["data"]["findNodes"][0]["current"]["dimensionLinks"] == [
+        {"defaultValue": None, "defaultValues": {"integer": 0}},
+    ]
 
 
 @pytest.mark.asyncio
