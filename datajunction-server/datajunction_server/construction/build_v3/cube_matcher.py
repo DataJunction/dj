@@ -1119,9 +1119,6 @@ def build_synthetic_grain_group(
             dim_ref,
             short_name,
         )
-        # Use the physical column name for WHERE clause resolution:
-        # the WHERE is applied directly on the cube table, so we must reference
-        # the physical column (e.g. common_DOT_..._DOT_dateint) not the alias.
         dimension_aliases[dim_ref] = physical_name
         dimension_to_alias[dim_ref] = short_name
         # Two refs can name one cube column through different nodes (a filter
