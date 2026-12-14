@@ -1,0 +1,527 @@
+"""
+SPIKE (prototype): a selection-set-driven query planner for ``findNodesPaginated``.
+
+The SQL issued is a pure function of the selection set: one main statement that
+selects only the requested columns (to-one fields are joins), plus one keyed
+statement per to-many field (``WHERE parent_key = ANY(:page_ids)``), nested
+recursively. Rows are returned as plain objects, never ORM entities, so lazy
+loads and shared-session partial loads cannot happen.
+
+The planner declines (returns ``None``) for anything it does not declare, and
+the caller falls back to the existing ORM path unchanged.
+"""
+
+import logging
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+from typing import Any
+from collections.abc import Callable
+
+import sqlalchemy as sa
+from sqlalchemy import BigInteger
+from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.sql import Select
+from strawberry.types import Info
+from strawberry.types.nodes import FragmentSpread, InlineFragment
+
+from datajunction_server.api.graphql.utils import (
+    _merge_fields,
+    convert_camel_case,
+    resolver_session,
+)
+from datajunction_server.database.attributetype import AttributeType
+from datajunction_server.database.catalog import Catalog
+from datajunction_server.database.dimensionlink import DimensionLink
+from datajunction_server.database.node import (
+    Column,
+    ColumnAttribute,
+    Node,
+    NodeRevision,
+    _name_in,
+)
+from datajunction_server.database.nodeowner import NodeOwner
+from datajunction_server.database.tag import Tag, TagNodeRelationship
+from datajunction_server.database.user import User
+from datajunction_server.models.node import NodeCursor
+from datajunction_server.utils import execute_with_retry
+
+logger = logging.getLogger(__name__)
+
+
+class Decline(Exception):
+    """Raised when the planner does not support a request."""
+
+
+class PlannedRow(SimpleNamespace):
+    """A plain row object handed to the existing resolvers instead of an ORM entity."""
+
+
+# --- Declarations: how each GraphQL field is fetched ---------------------------
+
+
+@dataclass(frozen=True)
+class ToOne:
+    """Fetched by joining ``target`` into the parent statement."""
+
+    target: Any
+    on: Any
+    type: "FieldType"
+    outer: bool = True
+    where: tuple = ()
+
+
+@dataclass(frozen=True)
+class ToMany:
+    """Fetched by a separate query keyed on the parent's id."""
+
+    type: "FieldType"
+    root: Any
+    child_key: Any
+    joins: tuple = ()
+    order_by: tuple = ()
+
+
+@dataclass(frozen=True)
+class Derived:
+    """A field computed from other fields (``needs`` is a sub-selection)."""
+
+    needs: dict
+
+
+@dataclass(frozen=True)
+class FieldType:
+    """The fetch declarations for one GraphQL object type."""
+
+    key: Any
+    scalars: dict[str, Any]
+    to_one: dict[str, ToOne] = field(default_factory=dict)
+    to_many: dict[str, ToMany] = field(default_factory=dict)
+    derived: dict[str, Derived] = field(default_factory=dict)
+    # Attributes the existing resolvers read that the planner never fetches.
+    defaults: dict[str, Any] = field(default_factory=dict)
+    finish: Callable[[PlannedRow], None] | None = None
+
+
+USER = FieldType(
+    key=User.id,
+    scalars={
+        "id": User.id,
+        "username": User.username,
+        "email": User.email,
+        "name": User.name,
+    },
+)
+
+TAG = FieldType(
+    key=Tag.id,
+    scalars={
+        "name": Tag.name,
+        "tag_type": Tag.tag_type,
+        "description": Tag.description,
+        "display_name": Tag.display_name,
+        "tag_metadata": Tag.tag_metadata,
+    },
+)
+
+CATALOG = FieldType(
+    key=Catalog.id,
+    scalars={"name": Catalog.name},
+    defaults={"engines": []},
+)
+
+# Joined only when ``primaryKey`` is selected: a column's primary_key attribute, if any.
+PRIMARY_KEY_ATTRIBUTE = ToOne(
+    ColumnAttribute,
+    sa.and_(
+        ColumnAttribute.column_id == Column.id,
+        ColumnAttribute.attribute_type_id.in_(
+            sa.select(AttributeType.id).where(AttributeType.name == "primary_key"),
+        ),
+    ),
+    FieldType(key=ColumnAttribute.id, scalars={"id": ColumnAttribute.id}),
+)
+
+COLUMN = FieldType(
+    key=Column.id,
+    scalars={
+        "name": Column.name,
+        "display_name": Column.display_name,
+        "description": Column.description,
+        "type": Column.type,
+    },
+    to_one={"_primary_key_attribute": PRIMARY_KEY_ATTRIBUTE},
+    # The columns resolver reads every attribute while building its output.
+    defaults={
+        "display_name": None,
+        "description": None,
+        "type": None,
+        "attributes": [],
+        "dimension": None,
+        "partition": None,
+    },
+)
+
+DIMENSION_NODE = FieldType(key=Node.id, scalars={"name": Node.name})
+
+DIMENSION_LINK = FieldType(
+    key=DimensionLink.id,
+    scalars={
+        "role": DimensionLink.role,
+        "join_type": DimensionLink.join_type,
+        "join_cardinality": DimensionLink.join_cardinality,
+        "join_sql": DimensionLink.join_sql,
+    },
+    to_one={
+        # Inner join: links to deleted or deactivated dimensions are dropped.
+        "dimension": ToOne(
+            Node,
+            DimensionLink.dimension_id == Node.id,
+            DIMENSION_NODE,
+            outer=False,
+            where=(Node.deactivated_at.is_(None),),
+        ),
+    },
+)
+
+
+def _set_primary_key(revision: PlannedRow) -> None:
+    """The existing ``primaryKey`` resolver calls ``primary_key()`` on its root."""
+    pk_columns = [c for c in revision.columns if c._primary_key_attribute]
+    revision.primary_key = lambda: pk_columns
+
+
+REVISION = FieldType(
+    key=NodeRevision.id,
+    scalars={
+        "id": NodeRevision.id,
+        "type": NodeRevision.type,
+        "name": NodeRevision.name,
+        "display_name": NodeRevision.display_name,
+        "version": NodeRevision.version,
+        "status": NodeRevision.status,
+        "mode": NodeRevision.mode,
+        "description": NodeRevision.description,
+        "updated_at": NodeRevision.updated_at,
+        "custom_metadata": NodeRevision.custom_metadata,
+        "schema_": NodeRevision.schema_,
+        "table": NodeRevision.table,
+    },
+    to_one={
+        "catalog": ToOne(Catalog, Catalog.id == NodeRevision.catalog_id, CATALOG),
+    },
+    to_many={
+        "columns": ToMany(
+            COLUMN,
+            root=Column,
+            child_key=Column.node_revision_id,
+            order_by=(Column.order, Column.id),
+        ),
+        "dimension_links": ToMany(
+            DIMENSION_LINK,
+            root=DimensionLink,
+            child_key=DimensionLink.node_revision_id,
+            order_by=(DimensionLink.id,),
+        ),
+    },
+    derived={
+        "primary_key": Derived(
+            needs={"columns": {"name": None, "_primary_key_attribute": {"id": None}}},
+        ),
+    },
+    finish=_set_primary_key,
+)
+
+NODE = FieldType(
+    key=Node.id,
+    scalars={
+        "id": Node.id,
+        "name": Node.name,
+        "type": Node.type,
+        "current_version": Node.current_version,
+        "created_at": Node.created_at,
+        "deactivated_at": Node.deactivated_at,
+        "namespace": Node.namespace,
+    },
+    to_one={
+        "created_by": ToOne(User, User.id == Node.created_by_id, USER),
+        # The same join the ORM's ``Node.current`` relationship uses.
+        "current": ToOne(
+            NodeRevision,
+            sa.and_(
+                NodeRevision.node_id == Node.id,
+                NodeRevision.version == Node.current_version,
+            ),
+            REVISION,
+        ),
+    },
+    to_many={
+        "owners": ToMany(
+            USER,
+            root=NodeOwner,
+            child_key=NodeOwner.node_id,
+            joins=((User, User.id == NodeOwner.user_id),),
+        ),
+        "tags": ToMany(
+            TAG,
+            root=TagNodeRelationship,
+            child_key=TagNodeRelationship.node_id,
+            joins=((Tag, Tag.id == TagNodeRelationship.tag_id),),
+        ),
+    },
+    # Resolved at the list level by the existing git-info loader.
+    derived={"git_info": Derived(needs={"namespace": None})},
+)
+
+
+# --- Selection set -> plan -----------------------------------------------------
+
+
+def selection_tree(selections) -> dict[str, Any]:
+    """
+    Flatten selections into ``{snake_name: subtree or None}``. Unlike
+    ``extract_fields`` this refuses arguments and directives on nested fields,
+    since the plan cannot honour them.
+    """
+    out: dict[str, Any] = {}
+    for sel in selections:
+        if sel.directives:
+            raise Decline("directive")
+        if isinstance(sel, (FragmentSpread, InlineFragment)):
+            _merge_fields(out, selection_tree(sel.selections))
+            continue
+        if sel.arguments:
+            raise Decline(f"argument on {sel.name}")
+        sub = selection_tree(sel.selections) if sel.selections else None
+        _merge_fields(out, {convert_camel_case(sel.name): sub})
+    return out
+
+
+@dataclass
+class Level:
+    """A compiled selection for one object type."""
+
+    type: FieldType
+    scalars: list[tuple[str, Any]] = field(default_factory=list)
+    ones: list[tuple[str, ToOne, "Level"]] = field(default_factory=list)
+    many: list[tuple[str, ToMany, "Level"]] = field(default_factory=list)
+    derived: list[str] = field(default_factory=list)
+    # Column positions in the statement, filled in by ``_layout``.
+    scalar_pos: list[tuple[str, int]] = field(default_factory=list)
+    one_pos: list[tuple[str, int, "Level"]] = field(default_factory=list)
+    key_pos: int | None = None
+
+
+def _compile(ftype: FieldType, selection: dict[str, Any]) -> Level:
+    """Match a selection against the declarations, or raise ``Decline``."""
+    selection = dict(selection)
+    for name in list(selection):
+        derived = ftype.derived.get(name)
+        if derived:
+            _merge_fields(selection, derived.needs)
+
+    level = Level(ftype)
+    for name, sub in selection.items():
+        if name in ftype.scalars and sub is None:
+            level.scalars.append((name, ftype.scalars[name]))
+        elif name in ftype.to_one and sub:
+            level.ones.append(
+                (name, ftype.to_one[name], _compile(ftype.to_one[name].type, sub)),
+            )
+        elif name in ftype.to_many and sub:
+            level.many.append(
+                (name, ftype.to_many[name], _compile(ftype.to_many[name].type, sub)),
+            )
+        elif name in ftype.derived:
+            level.derived.append(name)
+        else:
+            raise Decline(f"unsupported field {name}")
+    return level
+
+
+def _layout(
+    level: Level,
+    cols: list,
+    prefix: str = "",
+    key_pos: int | None = None,
+) -> None:
+    """
+    Append this level's labelled columns to ``cols`` and record their positions.
+    ``key_pos`` is where the level's key is already selected (a joined to-one's
+    presence column), so it is not selected twice.
+    """
+    if level.many:
+        if key_pos is None:
+            key_pos = len(cols)
+            cols.append(level.type.key.label(f"{prefix}_key"))
+        level.key_pos = key_pos
+    for name, expr in level.scalars:
+        level.scalar_pos.append((name, len(cols)))
+        cols.append(expr.label(f"{prefix}{name}"))
+    for name, _, sub in level.ones:
+        presence = len(cols)
+        cols.append(sub.type.key.label(f"{prefix}{name}__key"))
+        level.one_pos.append((name, presence, sub))
+        _layout(sub, cols, f"{prefix}{name}__", key_pos=presence)
+
+
+def _join_ones(stmt: Select, level: Level) -> Select:
+    for _, to_one, sub in level.ones:
+        stmt = stmt.join(to_one.target, to_one.on, isouter=to_one.outer)
+        if to_one.where:
+            stmt = stmt.where(*to_one.where)
+        stmt = _join_ones(stmt, sub)
+    return stmt
+
+
+def _hydrate(level: Level, row) -> PlannedRow:
+    values = dict(level.type.defaults)
+    for name, pos in level.scalar_pos:
+        values[name] = row[pos]
+    for name, presence, sub in level.one_pos:
+        values[name] = None if row[presence] is None else _hydrate(sub, row)
+    if level.key_pos is not None:
+        values["_key"] = row[level.key_pos]
+    return PlannedRow(**values)
+
+
+async def _load_level(session, level: Level, rows: list[PlannedRow]) -> None:
+    """
+    Load everything below ``rows``: one keyed query per to-many field (nested
+    to-many fields recurse), then per-type post-processing.
+    """
+    for name, _, sub in level.ones:
+        joined = [getattr(r, name) for r in rows if getattr(r, name) is not None]
+        if joined:
+            await _load_level(session, sub, joined)
+
+    for name, to_many, sub in level.many:
+        cols = [to_many.child_key.label("_parent")]
+        _layout(sub, cols)
+        stmt = sa.select(*cols).select_from(to_many.root)
+        for target, on in to_many.joins:
+            stmt = stmt.join(target, on)
+        stmt = _join_ones(stmt, sub)
+        ids = sa.bindparam("page_ids", [r._key for r in rows], type_=ARRAY(BigInteger))
+        stmt = stmt.where(to_many.child_key == sa.any_(ids)).order_by(*to_many.order_by)
+
+        grouped: dict[int, list[PlannedRow]] = {}
+        children: list[PlannedRow] = []
+        for row in (await session.execute(stmt)).all():
+            child = _hydrate(sub, row)
+            grouped.setdefault(row[0], []).append(child)
+            children.append(child)
+        if children:
+            await _load_level(session, sub, children)
+        for parent in rows:
+            setattr(parent, name, grouped.get(parent._key, []))
+
+    if level.type.finish and level.derived:
+        for row in rows:
+            level.type.finish(row)
+
+
+@dataclass
+class PagePlan:
+    """A plan for one page of nodes."""
+
+    node: Level
+    wants_git_info: bool
+
+    def main_statement(
+        self,
+        limit: int,
+        cursor: NodeCursor | None = None,
+        names: list[str] | None = None,
+        node_types: list | None = None,
+        namespace: str | None = None,
+    ) -> Select:
+        """The single statement for the page (default order: created_at DESC, id DESC)."""
+        cols: list = []
+        _layout(self.node, cols)
+        stmt = sa.select(*cols).select_from(Node)
+        stmt = _join_ones(stmt, self.node)
+        stmt = stmt.where(Node.deactivated_at.is_(None))
+        if namespace:
+            stmt = stmt.where(
+                (Node.namespace.like(f"{namespace}.%")) | (Node.namespace == namespace),
+            )
+        if names:
+            stmt = stmt.where(_name_in(names))
+        if node_types:
+            stmt = stmt.where(Node.type.in_(node_types))
+        if cursor is not None:
+            # Inclusive of the cursor row, as the existing path's cursor is.
+            stmt = stmt.where(
+                sa.tuple_(Node.created_at, Node.id)
+                <= sa.tuple_(cursor.created_at, cursor.id),
+            )
+        return stmt.order_by(Node.created_at.desc(), Node.id.desc()).limit(limit)
+
+
+_TOP_LEVEL_FIELDS = {"page_info", "edges", "total_count"}
+
+
+def plan_page(info: Info) -> PagePlan:
+    """Plan the connection selection of ``findNodesPaginated`` or raise ``Decline``."""
+    tree: dict[str, Any] = {}
+    for selected in info.selected_fields:
+        _merge_fields(tree, selection_tree(selected.selections))
+    if not set(tree) <= _TOP_LEVEL_FIELDS:
+        raise Decline("unsupported connection field")
+    node_selection = ((tree.get("edges") or {}).get("node")) or None
+    if node_selection is None or set(tree["edges"]) != {"node"}:
+        raise Decline("no node selection")
+    # The cursor of each node is built from its id and created_at.
+    node_selection = {**node_selection, "id": None, "created_at": None}
+    return PagePlan(
+        node=_compile(NODE, node_selection),
+        wants_git_info="git_info" in node_selection,
+    )
+
+
+async def find_nodes_planned(
+    info: Info,
+    *,
+    limit: int,
+    after: str | None,
+    names: list[str] | None,
+    node_types: list | None,
+    namespace: str | None,
+    unsupported: dict[str, Any],
+) -> list[PlannedRow] | None:
+    """
+    Fetch a page of nodes via the planner, or return ``None`` to decline so the
+    caller uses the ORM path. ``unsupported`` holds the arguments the planner
+    cannot honour; any truthy value declines.
+    """
+    if not info.context["settings"].graphql_query_planner:
+        return None
+    try:
+        if any(unsupported.values()):
+            raise Decline("unsupported argument")
+        cursor = None
+        if after:
+            try:
+                cursor = NodeCursor.decode(after)
+            except Exception:  # let the ORM path report the bad cursor
+                raise Decline("undecodable cursor") from None
+            if cursor.sort_by not in (None, "created_at"):
+                raise Decline("cursor for another sort")
+        plan = plan_page(info)
+    except Decline as reason:
+        logger.debug("graphql planner declined: %s", reason)
+        return None
+
+    stmt = plan.main_statement(limit, cursor, names, node_types, namespace)
+    async with resolver_session(info) as session:
+        result = await execute_with_retry(session, stmt)
+        nodes = [_hydrate(plan.node, row) for row in result.all()]
+        if nodes:
+            await _load_level(session, plan.node, nodes)
+        if nodes and plan.wants_git_info:
+            from datajunction_server.api.graphql.resolvers.nodes import (
+                _attach_git_info,
+            )
+
+            await _attach_git_info(info, nodes)  # type: ignore[arg-type]
+    return nodes

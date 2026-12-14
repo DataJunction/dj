@@ -290,6 +290,10 @@ class Settings(BaseSettings):  # pragma: no cover
     # server process; with the default in-process one, responses are not cached.
     graphql_cacheable_fields: list[str] = []
 
+    # Serve supported findNodesPaginated selections from the selection-set
+    # query planner (prototype); anything it does not support uses the ORM path.
+    graphql_query_planner: bool = True
+
     # How long a cached GraphQL response may be kept, in seconds. A response is
     # only served while no node, link or tag has changed since it was stored, so
     # this is a backstop, not the staleness bound.

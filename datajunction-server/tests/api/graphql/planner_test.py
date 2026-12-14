@@ -1,0 +1,455 @@
+"""
+Tests for the selection-set query planner behind ``findNodesPaginated``.
+"""
+
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from unittest import mock
+
+import pytest
+import pytest_asyncio
+import sqlalchemy as sa
+from httpx import AsyncClient
+from sqlalchemy import event
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.engine import Engine
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from datajunction_server.api.graphql.planner import plan_page
+from datajunction_server.api.graphql.queries import nodes as nodes_queries
+from datajunction_server.database.namespace import NodeNamespace
+from datajunction_server.database.node import Node, NodeRevision
+from datajunction_server.database.nodeowner import NodeOwner
+from datajunction_server.database.user import OAuthProvider, User
+from datajunction_server.models.node import NodeCursor
+from datajunction_server.utils import get_settings
+
+INDEXER_QUERY = """
+query Nodes($limit: Int, $after: String) {
+  findNodesPaginated(limit: $limit, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    edges {
+      node {
+        name type currentVersion createdAt deactivatedAt
+        createdBy { username }
+        owners { username }
+        tags { name }
+        gitInfo { repo branch parentNamespace }
+        current {
+          customMetadata displayName description status mode updatedAt
+          schema_ table
+          catalog { name }
+          primaryKey
+          columns { name type }
+          dimensionLinks { dimension { name } }
+        }
+      }
+    }
+  }
+}
+"""
+
+# Every to-many field in INDEXER_QUERY: owners, tags, columns, dimensionLinks.
+# primaryKey rides along with columns; gitInfo uses the namespace loader.
+TO_MANY_FIELDS = 4
+
+
+@contextmanager
+def planner(enabled: bool):
+    """Switch the planner on or off for the duration of a request."""
+    settings = get_settings()
+    previous = settings.graphql_query_planner
+    settings.graphql_query_planner = enabled
+    try:
+        yield
+    finally:
+        settings.graphql_query_planner = previous
+
+
+@contextmanager
+def captured_statements():
+    """Collect every SQL statement issued while the block runs."""
+    statements: list[str] = []
+
+    def capture(_conn, _cursor, statement, *_args):
+        statements.append(statement)
+
+    event.listen(Engine, "before_cursor_execute", capture)
+    try:
+        yield statements
+    finally:
+        event.remove(Engine, "before_cursor_execute", capture)
+
+
+AUTH_STATEMENTS = (
+    "SELECT users.id, users.username, users.password",
+    "SELECT group_members",
+    "SELECT role_assignments",
+)
+
+
+def data_statements(statements: list[str]) -> list[str]:
+    """Drop the per-request authentication lookups."""
+    return [s for s in statements if not s.startswith(AUTH_STATEMENTS)]
+
+
+async def graphql(client: AsyncClient, query: str, variables: dict | None = None):
+    response = await client.post(
+        "/graphql",
+        json={"query": query, "variables": variables or {}},
+    )
+    assert response.status_code == 200
+    return response.json()
+
+
+async def both_paths(client, query, variables=None):
+    """Run a query on the ORM path and on the planner path."""
+    with planner(False):
+        orm = await graphql(client, query, variables)
+    with planner(True):
+        planned = await graphql(client, query, variables)
+    return orm, planned
+
+
+@pytest_asyncio.fixture
+async def seeded(client_with_roads: AsyncClient, session: AsyncSession):
+    """Roads plus tags, a second owner, an ownerless node, git info and a deactivated node."""
+    client = client_with_roads
+    for name in ("alpha", "beta"):
+        response = await client.post(
+            "/tags/",
+            json={
+                "name": name,
+                "display_name": name.title(),
+                "description": f"{name} tag",
+                "tag_type": "report",
+                "tag_metadata": {"k": name},
+            },
+        )
+        assert response.status_code < 300, response.text
+    await client.post(
+        "/nodes/default.repair_orders/tags/?tag_names=alpha&tag_names=beta",
+    )
+    await client.post("/nodes/default.hard_hat/tags/?tag_names=beta")
+
+    response = await client.delete("/nodes/default.municipality_dim")
+    assert response.status_code < 300, response.text
+
+    second = User(username="second.owner", oauth_provider=OAuthProvider.BASIC)
+    session.add(second)
+    await session.flush()
+    hard_hat = (
+        await session.execute(sa.select(Node).where(Node.name == "default.hard_hat"))
+    ).scalar_one()
+    session.add(NodeOwner(node_id=hard_hat.id, user_id=second.id))
+    # A node nobody owns.
+    ownerless = (
+        await session.execute(sa.select(Node).where(Node.name == "default.contractor"))
+    ).scalar_one()
+    await session.execute(sa.delete(NodeOwner).where(NodeOwner.node_id == ownerless.id))
+    await session.execute(  # a revision with no catalog
+        sa.update(NodeRevision)
+        .where(NodeRevision.name == "default.contractor")
+        .values(catalog_id=None),
+    )
+    namespace = (
+        await session.execute(
+            sa.select(NodeNamespace).where(NodeNamespace.namespace == "default"),
+        )
+    ).scalar_one()
+    namespace.github_repo_path = "org/repo"
+    namespace.git_branch = "main"
+    namespace.default_branch = "main"
+    await session.commit()
+    session.expunge_all()  # the app may share this session; start from an empty identity map
+    return client
+
+
+@pytest.mark.asyncio
+async def test_planner_matches_orm_path(seeded: AsyncClient) -> None:
+    """Same JSON from both paths, across owners, tags, git info, keys and links."""
+    orm, planned = await both_paths(seeded, INDEXER_QUERY, {"limit": 500})
+    assert "errors" not in planned
+    nodes = [e["node"] for e in planned["data"]["findNodesPaginated"]["edges"]]
+    names = {n["name"] for n in nodes}
+    assert "default.municipality_dim" not in names  # deactivated nodes are excluded
+    by_name = {n["name"]: n for n in nodes}
+    assert [o["username"] for o in by_name["default.hard_hat"]["owners"]] and len(
+        by_name["default.hard_hat"]["owners"],
+    ) == 2
+    assert by_name["default.contractor"]["owners"] == []
+    assert [t["name"] for t in by_name["default.repair_orders"]["tags"]] == [
+        "alpha",
+        "beta",
+    ]
+    assert by_name["default.hard_hat"]["gitInfo"]["repo"] == "org/repo"
+    assert any(n["current"]["primaryKey"] for n in nodes)
+    assert any(n["current"]["dimensionLinks"] for n in nodes)
+    assert any(n["current"]["catalog"] is None for n in nodes)
+    assert any(n["current"]["catalog"] is not None for n in nodes)
+    assert planned == orm
+
+
+@pytest.mark.asyncio
+async def test_planner_matches_orm_path_for_more_fields(seeded: AsyncClient) -> None:
+    """Parity for the remaining declared scalars and the supported filters."""
+    query = """
+    query Q($names: [String!], $types: [NodeType!], $ns: String) {
+      findNodesPaginated(limit: 50, names: $names, nodeTypes: $types, namespace: $ns) {
+        edges { node {
+          id name type
+          createdBy { id username email name }
+          owners { id username email name }
+          tags { name tagType description displayName tagMetadata }
+          current {
+            id name type version displayName
+            columns { name displayName description type }
+            dimensionLinks { role joinType joinCardinality joinSql dimension { name } }
+          }
+        } }
+      }
+    }
+    """
+    variables = {"names": None, "types": ["DIMENSION", "SOURCE"], "ns": "default"}
+    orm, planned = await both_paths(seeded, query, variables)
+    assert planned["data"]["findNodesPaginated"]["edges"]
+    assert planned == orm
+
+    variables = {
+        "names": ["default.hard_hat", "default.repair_orders"],
+        "types": None,
+        "ns": None,
+    }
+    orm, planned = await both_paths(seeded, query, variables)
+    assert len(planned["data"]["findNodesPaginated"]["edges"]) == 2
+    assert planned == orm
+
+
+@pytest.mark.asyncio
+async def test_planner_statement_count(seeded: AsyncClient) -> None:
+    """One main statement plus one keyed statement per to-many field."""
+    with planner(True), captured_statements() as statements:
+        data = await graphql(seeded, INDEXER_QUERY, {"limit": 100})
+    assert data["data"]["findNodesPaginated"]["edges"]
+
+    issued = data_statements(statements)
+    keyed = [s for s in issued if "= ANY" in s]
+    assert len(keyed) == TO_MANY_FIELDS
+    main = [s for s in issued if s.startswith("SELECT node.id AS _key")]
+    assert len(main) == 1
+    namespace_lookups = [s for s in issued if "FROM nodenamespace" in s]
+    assert len(issued) == 1 + TO_MANY_FIELDS + len(namespace_lookups), issued
+    # Nothing loads whole ORM entities or the heavy query columns.
+    assert not [s for s in issued if "query_ast" in s or "noderevision.query" in s]
+
+
+@pytest.mark.asyncio
+async def test_planner_statement_count_follows_selection(
+    seeded: AsyncClient,
+) -> None:
+    """Dropping to-many fields from the selection drops their statements."""
+    query = """
+    { findNodesPaginated(limit: 20) { edges { node {
+        name createdBy { username } current { displayName catalog { name } }
+    } } } }
+    """
+    with planner(True), captured_statements() as statements:
+        data = await graphql(seeded, query)
+    assert data["data"]["findNodesPaginated"]["edges"]
+    assert len(data_statements(statements)) == 1
+
+
+@pytest.mark.asyncio
+async def test_planner_main_sql_snapshot() -> None:
+    """The main statement is a pure function of the selection set."""
+    from strawberry.types.nodes import SelectedField
+
+    def field(name, *selections):
+        return SelectedField(
+            name=name,
+            directives={},
+            arguments={},
+            selections=list(selections),
+            alias=None,
+        )
+
+    node = field(
+        "node",
+        field("name"),
+        field("type"),
+        field("currentVersion"),
+        field("createdBy", field("username")),
+        field("owners", field("username")),
+        field(
+            "current",
+            field("displayName"),
+            field("catalog", field("name")),
+            field("columns", field("name")),
+            field("primaryKey"),
+        ),
+    )
+    info = mock.Mock()
+    info.selected_fields = [field("findNodesPaginated", field("edges", node))]
+    plan = plan_page(info)
+    cursor = NodeCursor(
+        created_at=datetime(2024, 1, 1, tzinfo=UTC),  # type: ignore[arg-type]
+        id=7,
+    )
+    sql = str(
+        plan.main_statement(limit=101, cursor=cursor).compile(
+            dialect=postgresql.dialect(),
+        ),
+    )
+    assert sql == (
+        "SELECT node.id AS _key, node.name AS name, node.type AS type, "
+        "node.current_version AS current_version, node.id AS id, "
+        "node.created_at AS created_at, users.id AS created_by__key, "
+        "users.username AS created_by__username, noderevision.id AS current__key, "
+        "noderevision.display_name AS current__display_name, "
+        "catalog.id AS current__catalog__key, catalog.name AS current__catalog__name \n"
+        "FROM node LEFT OUTER JOIN users ON users.id = node.created_by_id "
+        "LEFT OUTER JOIN noderevision ON noderevision.node_id = node.id "
+        "AND noderevision.version = node.current_version "
+        "LEFT OUTER JOIN catalog ON catalog.id = noderevision.catalog_id \n"
+        "WHERE node.deactivated_at IS NULL "
+        "AND (node.created_at, node.id) <= (%(param_1)s, %(param_2)s) "
+        "ORDER BY node.created_at DESC, node.id DESC \n"
+        " LIMIT %(param_3)s"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query,variables",
+    [
+        # A selection the planner has no declaration for.
+        (
+            "{ findNodesPaginated(limit: 5) { edges { node { name current { query } } } } }",
+            None,
+        ),
+        (
+            "{ findNodesPaginated(limit: 5) { edges { node { name revisions { version } } } } }",
+            None,
+        ),
+        # A nested argument it cannot honour.
+        (
+            "{ findNodesPaginated(limit: 5) { edges { node { name current { "
+            'columns(attributes: ["primary_key"]) { name } } } } } }',
+            None,
+        ),
+        # Arguments it does not support.
+        (
+            '{ findNodesPaginated(limit: 5, fragment: "repair") { edges { node { name } } } }',
+            None,
+        ),
+        (
+            "{ findNodesPaginated(limit: 5, ascending: true) { edges { node { name } } } }",
+            None,
+        ),
+        (
+            "{ findNodesPaginated(limit: 5, orderBy: NAME) { edges { node { name } } } }",
+            None,
+        ),
+        (
+            '{ findNodesPaginated(limit: 5, tags: ["alpha"]) { edges { node { name tags { name } } } } }',
+            None,
+        ),
+    ],
+)
+async def test_planner_falls_back(
+    seeded: AsyncClient,
+    query: str,
+    variables: dict | None,
+) -> None:
+    """Unsupported selections and arguments return the ORM path's result."""
+    with planner(False):
+        expected = await graphql(seeded, query, variables)
+    assert "errors" not in expected
+    with (
+        planner(True),
+        mock.patch.object(
+            nodes_queries,
+            "find_nodes_by",
+            wraps=nodes_queries.find_nodes_by,
+        ) as orm_path,
+    ):
+        actual = await graphql(seeded, query, variables)
+    assert orm_path.call_count == 1
+    assert actual == expected
+
+
+@pytest.mark.asyncio
+async def test_planner_is_used_when_supported_and_switchable(
+    seeded: AsyncClient,
+) -> None:
+    """The ORM path is skipped when the planner serves the request, and is the kill switch."""
+    with (
+        planner(True),
+        mock.patch.object(
+            nodes_queries,
+            "find_nodes_by",
+            wraps=nodes_queries.find_nodes_by,
+        ) as orm_path,
+    ):
+        await graphql(seeded, INDEXER_QUERY, {"limit": 5})
+    assert orm_path.call_count == 0
+    with (
+        planner(False),
+        mock.patch.object(
+            nodes_queries,
+            "find_nodes_by",
+            wraps=nodes_queries.find_nodes_by,
+        ) as orm_path,
+    ):
+        await graphql(seeded, INDEXER_QUERY, {"limit": 5})
+    assert orm_path.call_count == 1
+
+
+async def crawl(client, enabled_per_page, limit=7):
+    """Follow endCursor, choosing the path per page; return pages of names."""
+    pages, cursors, after = [], [], None
+    for enabled in enabled_per_page:
+        with planner(enabled):
+            data = await graphql(
+                client,
+                INDEXER_QUERY,
+                {"limit": limit, "after": after},
+            )
+        page = data["data"]["findNodesPaginated"]
+        pages.append([e["node"]["name"] for e in page["edges"]])
+        cursors.append(page["pageInfo"])
+        if not page["pageInfo"]["hasNextPage"]:
+            break
+        after = page["pageInfo"]["endCursor"]
+    return pages, cursors
+
+
+@pytest.mark.asyncio
+async def test_planner_pagination_visits_every_node_once(seeded: AsyncClient) -> None:
+    """Pages chain by cursor with no gaps or repeats, and match the ORM path."""
+    planned_pages, planned_info = await crawl(seeded, [True] * 100)
+    orm_pages, orm_info = await crawl(seeded, [False] * 100)
+    flat = [name for page in planned_pages for name in page]
+    assert len(flat) == len(set(flat))
+    assert planned_pages == orm_pages
+    assert planned_info == orm_info
+    assert [len(p) for p in planned_pages[:-1]] == [7] * (len(planned_pages) - 1)
+    assert planned_info[-1]["hasNextPage"] is False
+    assert all(info["hasNextPage"] for info in planned_info[:-1])
+
+    everything = await graphql(seeded, INDEXER_QUERY, {"limit": 1000})
+    all_names = [
+        e["node"]["name"] for e in everything["data"]["findNodesPaginated"]["edges"]
+    ]
+    assert flat == all_names
+
+
+@pytest.mark.asyncio
+async def test_planner_cursors_work_across_paths(seeded: AsyncClient) -> None:
+    """A crawl can switch between the planner and the ORM path at any page."""
+    reference, _ = await crawl(seeded, [False] * 100)
+    alternating = [i % 2 == 0 for i in range(100)]
+    mixed, _ = await crawl(seeded, alternating)
+    assert mixed == reference
+    mixed, _ = await crawl(seeded, [not flag for flag in alternating])
+    assert mixed == reference
