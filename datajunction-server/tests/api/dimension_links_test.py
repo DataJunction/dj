@@ -2136,3 +2136,30 @@ async def test_default_values_apply_to_single_node_sql(
         " FROM default_events t1 LEFT OUTER JOIN default_plans t2 "
         "ON t1.user_id = t2.plan_id\n"
     )
+
+
+@pytest.mark.asyncio
+async def test_default_values_apply_when_the_join_is_skipped(
+    dimensions_link_client: AsyncClient,
+):
+    """Asking for the dimension's key reads the fact's foreign key, which still
+    falls back to the link's default for its type."""
+    await _link_typed_dimension(
+        dimensions_link_client,
+        {"default_values": {"integer": -1}},
+    )
+    response = await dimensions_link_client.get(
+        "/sql/measures/v3/",
+        params={
+            "metrics": ["default.elapsed_secs"],
+            "dimensions": ["default.plans.plan_id"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    final_query = response.json()["grain_groups"][0]["sql"].split("\n\n")[-1]
+    assert final_query == (
+        "SELECT  COALESCE(t1.user_id, -1) AS plan_id,\n"
+        "\tSUM(t1.elapsed_secs) elapsed_secs_sum_88a2603f \n"
+        " FROM default_events t1 \n"
+        " GROUP BY  t1.user_id\n"
+    )

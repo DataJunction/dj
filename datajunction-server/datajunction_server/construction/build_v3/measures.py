@@ -1031,8 +1031,11 @@ def build_dimension_col_expr(
     default_value = None
     default_values = None
     column_type = None
-    if resolved_dim.join_path and resolved_dim.join_path.links:
-        last_link = resolved_dim.join_path.links[-1]
+    # A requested key can be read off the fact's own foreign key, which skips
+    # the join but leaves the link to take the default from.
+    link_path = resolved_dim.join_path or resolved_dim.pre_skip_join_path
+    if link_path and link_path.links:
+        last_link = link_path.links[-1]
         default_value = last_link.default_value
         default_values = last_link.default_values
         if ctx and resolved_dim.node_name in ctx.nodes:
