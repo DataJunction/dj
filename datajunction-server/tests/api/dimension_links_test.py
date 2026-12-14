@@ -2163,3 +2163,34 @@ async def test_default_values_apply_when_the_join_is_skipped(
         " FROM default_events t1 \n"
         " GROUP BY  t1.user_id\n"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    ["/sql/default.events/", "/sql/measures/v3/", "/sql/metrics/v3/"],
+)
+async def test_filters_compare_the_default_a_query_shows(
+    dimensions_link_client: AsyncClient,
+    path: str,
+):
+    """A filter on a defaulted column matches the default, and is not pushed
+    into the dimension's own query, where it would drop the rows the default
+    fills in."""
+    await _link_typed_dimension(
+        dimensions_link_client,
+        {"default_values": {"string": "Unknown"}},
+    )
+    params: dict[str, Any] = {
+        "dimensions": ["default.plans.plan_name"],
+        "filters": ["default.plans.plan_name = 'Unknown'"],
+    }
+    if "events" not in path:
+        params["metrics"] = ["default.elapsed_secs"]
+    response = await dimensions_link_client.get(path, params=params)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    sql = body.get("sql") or body["grain_groups"][0]["sql"]
+    # The dimension's own query is not filtered.
+    assert "WHERE  plan_name = 'Unknown'" not in sql
+    assert "WHERE  COALESCE(t2.plan_name, 'Unknown') = 'Unknown'" in sql

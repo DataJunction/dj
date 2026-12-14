@@ -48,7 +48,9 @@ from datajunction_server.construction.build_v3.measures import (
     build_filter_column_aliases,
     build_outer_where,
     collect_cte_nodes,
+    defaulted_dimension_refs,
     outer_only_filter_refs,
+    without_defaulted_filters,
 )
 from datajunction_server.construction.build_v3.materialization import (
     get_table_reference_parts_with_materialization,
@@ -577,6 +579,13 @@ def _build_with_dimensions(
         outer_only_filter_refs(resolved_dims) if filter_list else set()
     )
 
+    # A filter on a column that shows a default stays above the join, where the
+    # default is applied; below it, the rows the default fills in are lost.
+    pushdown_filters = without_defaulted_filters(
+        filter_list,
+        defaulted_dimension_refs(resolved_dims, ctx),
+    )
+
     # ``collect_node_ctes`` skips sources (they get inlined as physical refs)
     # and produces bodies in dep order. We deliberately don't prune the
     # projections afterwards — the v3 metric path trims columns, but for
@@ -586,11 +595,11 @@ def _build_with_dimensions(
         ctx,
         nodes_for_ctes,
         pushdown=PushdownFilters(
-            filters=filter_list,
+            filters=pushdown_filters,
             column_aliases=filter_column_aliases,
             outer_only_refs=pushdown_outer_only_refs,
         )
-        if filter_list
+        if pushdown_filters
         else None,
     )
 
@@ -665,6 +674,7 @@ def _build_with_dimensions(
             main_alias,
             dim_aliases,
             starting,
+            ctx=ctx,
         )
         if filter_list
         else None
