@@ -599,6 +599,8 @@ Return common dimensions for a set of metrics.
 |Name|In|Type|Required|Description|
 |---|---|---|---|---|
 |metric|query|array[string]|false|none|
+|search|query|string|false|Case-insensitive substring matched against each attribute's full name, its dimension node's display name and its column display name|
+|limit|query|integer|false|Maximum number of attributes to return (at least 1), applied after `search` to the list sorted by name and then path|
 
 > Example responses
 

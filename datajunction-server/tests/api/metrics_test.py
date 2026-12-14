@@ -1840,8 +1840,11 @@ def _names_and_paths(response) -> list[tuple[str, list[str]]]:
     return [(dim["name"], dim["path"]) for dim in response.json()]
 
 
-async def _common_dimensions(client: AsyncClient, *metrics: str):
-    return await client.get("/metrics/common/dimensions/", params={"metric": metrics})
+async def _common_dimensions(client: AsyncClient, *metrics: str, **params):
+    return await client.get(
+        "/metrics/common/dimensions/",
+        params={"metric": metrics, **params},
+    )
 
 
 @pytest.mark.asyncio
@@ -2052,3 +2055,181 @@ async def test_common_dimensions_query_count(
     assert counts["same_parent"] == counts["one"], counts
     assert counts["one"] <= 11, counts
     assert counts["two_parents"] <= 16, counts
+
+
+def _matches(dim: dict, term: str) -> bool:
+    term = term.lower()
+    return any(
+        term in (dim[field] or "").lower()
+        for field in ("name", "node_display_name", "column_display_name")
+    )
+
+
+@pytest.mark.asyncio
+async def test_common_dimensions_search_is_case_insensitive_substring(
+    module__client_with_build_v3: AsyncClient,
+) -> None:
+    """
+    Search narrows the full list to attributes containing the term, in the same order.
+    """
+    client = module__client_with_build_v3
+    full = (await _common_dimensions(client, "v3.total_revenue")).json()
+
+    lower = await _common_dimensions(client, "v3.total_revenue", search="customer")
+    upper = await _common_dimensions(client, "v3.total_revenue", search="CuStOmEr")
+    assert lower.status_code == upper.status_code == 200
+    expected = [dim for dim in full if _matches(dim, "customer")]
+    assert 0 < len(expected) < len(full)
+    assert lower.json() == expected
+    assert upper.json() == expected
+
+    # Matches the full attribute name, including the role suffix
+    by_name = await _common_dimensions(
+        client,
+        "v3.total_revenue",
+        search="date_id[order]",
+    )
+    assert [d["name"] for d in by_name.json()] == ["v3.date.date_id[order]"]
+
+    # Matches the dimension node's display name
+    by_display = await _common_dimensions(client, "v3.total_revenue", search="Product")
+    assert by_display.json() == [dim for dim in full if _matches(dim, "product")]
+    assert any(dim["node_display_name"] == "Product" for dim in by_display.json())
+
+
+@pytest.mark.asyncio
+async def test_common_dimensions_search_without_match(
+    module__client_with_build_v3: AsyncClient,
+) -> None:
+    """
+    A search with no match returns an empty list.
+    """
+    response = await _common_dimensions(
+        module__client_with_build_v3,
+        "v3.total_revenue",
+        search="no_such_attribute",
+    )
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+@pytest.mark.asyncio
+async def test_common_dimensions_limit_is_a_stable_prefix(
+    module__client_with_build_v3: AsyncClient,
+) -> None:
+    """
+    Limit returns the first N of the sorted list, the same on every call.
+    """
+    client = module__client_with_build_v3
+    full = (await _common_dimensions(client, "v3.total_revenue")).json()
+    first = await _common_dimensions(client, "v3.total_revenue", limit=5)
+    second = await _common_dimensions(client, "v3.total_revenue", limit=5)
+    assert first.status_code == 200
+    assert first.json() == second.json() == full[:5]
+
+    larger = await _common_dimensions(client, "v3.total_revenue", limit=1000)
+    assert larger.json() == full
+    one = await _common_dimensions(client, "v3.total_revenue", limit=1)
+    assert one.json() == full[:1]
+
+
+@pytest.mark.asyncio
+async def test_common_dimensions_search_and_limit(
+    module__client_with_build_v3: AsyncClient,
+) -> None:
+    """
+    Limit applies after search.
+    """
+    client = module__client_with_build_v3
+    searched = (
+        await _common_dimensions(client, "v3.total_revenue", search="date")
+    ).json()
+    assert len(searched) > 3
+    response = await _common_dimensions(
+        client,
+        "v3.total_revenue",
+        search="date",
+        limit=3,
+    )
+    assert response.status_code == 200
+    assert response.json() == searched[:3]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [0, -1, "abc"])
+async def test_common_dimensions_invalid_limit(
+    module__client_with_build_v3: AsyncClient,
+    limit,
+) -> None:
+    """
+    A limit below one or a non-integer is rejected.
+    """
+    response = await _common_dimensions(
+        module__client_with_build_v3,
+        "v3.total_revenue",
+        limit=limit,
+    )
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_common_dimensions_search_and_limit_across_metrics(
+    module__client_with_build_v3: AsyncClient,
+) -> None:
+    """
+    Search and limit apply to the intersection, not to each metric on its own.
+    """
+    client = module__client_with_build_v3
+    metrics = ("v3.total_revenue", "v3.page_view_count")
+    full = (await _common_dimensions(client, *metrics)).json()
+
+    searched = await _common_dimensions(client, *metrics, search="location")
+    assert searched.json() == [dim for dim in full if _matches(dim, "location")]
+    assert searched.json()
+
+    # Only the first metric has these attributes, so the intersection is empty
+    only_first = (
+        await _common_dimensions(client, "v3.total_revenue", search="product")
+    ).json()
+    assert only_first
+    response = await _common_dimensions(
+        client,
+        "v3.total_revenue",
+        "v3.page_view_count",
+        search="page_views_enriched",
+    )
+    assert response.json() == []
+
+    limited = await _common_dimensions(client, *metrics, limit=4)
+    assert limited.json() == full[:4]
+
+    both = await _common_dimensions(client, *metrics, search="date", limit=4)
+    assert both.json() == [dim for dim in full if _matches(dim, "date")][:4]
+
+
+@pytest.mark.asyncio
+async def test_common_dimensions_search_and_limit_errors_unchanged(
+    module__client_with_build_v3: AsyncClient,
+) -> None:
+    """
+    Invalid metrics are still rejected when search or limit is given.
+    """
+    client = module__client_with_build_v3
+    response = await _common_dimensions(
+        client,
+        "v3.total_revenue",
+        "v3.order_details",
+        search="date",
+        limit=3,
+    )
+    assert response.status_code == 422
+    assert response.json()["message"] == "Not a metric node: v3.order_details"
+
+    response = await _common_dimensions(
+        client,
+        "v3.does_not_exist",
+        search="date",
+        limit=3,
+    )
+    assert response.status_code == 422
+    assert response.json()["errors"][0]["code"] == "UNKNOWN_NODE"
