@@ -8,7 +8,7 @@ import logging
 import time
 from collections import namedtuple
 from dataclasses import dataclass, field
-from typing import cast
+from typing import NamedTuple, cast
 
 from sqlalchemy import (
     and_,
@@ -28,7 +28,6 @@ from sqlalchemy.orm import (
     joinedload,
     load_only,
     noload,
-    raiseload,
     selectinload,
 )
 from sqlalchemy.sql.base import ExecutableOption
@@ -602,10 +601,22 @@ async def get_dimension_nodes(
     ]
 
 
+class _DagSeed(NamedTuple):
+    """
+    What the dimensions walk reads from its starting revision. A plain tuple, not
+    an ORM entity, so no partially loaded revision enters the session.
+    """
+
+    id: int
+    node_id: int
+    name: str
+    type: NodeType
+
+
 @_dag_timed("get_dimensions_dag")
 async def get_dimensions_dag(
     session: AsyncSession,
-    node_revision: NodeRevision,
+    node_revision: NodeRevision | _DagSeed,
     with_attributes: bool = True,
     depth: int = 30,
 ) -> list[DimensionAttributeOutput | Node]:
@@ -628,7 +639,7 @@ async def get_dimensions_dag(
 
 async def _get_dimensions_dag_bfs(
     session: AsyncSession,
-    node_revision: NodeRevision,
+    node_revision: NodeRevision | _DagSeed,
     with_attributes: bool = True,
     depth: int = 30,
 ) -> list[DimensionAttributeOutput | Node]:
@@ -922,42 +933,31 @@ async def _get_dimensions_dag_bfs(
     return sorted(results, key=lambda x: (x.name, ",".join(x.path)))
 
 
-def _dag_revision_options():
-    """
-    Options for loading a revision to seed the dimensions walk, which reads
-    only its id, node id, name and type.
-    """
-    return [
-        load_only(
-            NodeRevision.id,
-            NodeRevision.node_id,
-            NodeRevision.name,
-            NodeRevision.type,
-        ),
-        raiseload("*"),
-    ]
-
-
 async def _get_current_revisions(
     session: AsyncSession,
     nodes: list[Node],
-) -> dict[int, NodeRevision]:
+) -> dict[int, _DagSeed]:
     """
-    Return the current revision of each node, keyed by node id, in one query.
+    Return the walk seed for the current revision of each node, keyed by node id,
+    in one query.
     """
     if not nodes:
         return {}
     statement = (
-        select(NodeRevision)
+        select(
+            NodeRevision.id,
+            NodeRevision.node_id,
+            NodeRevision.name,
+            NodeRevision.type,
+        )
         .join(Node, NodeRevision.node_id == Node.id)
         .where(
             Node.id.in_([node.id for node in nodes]),
             NodeRevision.version == Node.current_version,
         )
-        .options(*_dag_revision_options())
     )
-    revisions = (await session.execute(statement)).scalars().all()
-    return {revision.node_id: revision for revision in revisions}
+    rows = (await session.execute(statement)).all()
+    return {row.node_id: _DagSeed(*row) for row in rows}
 
 
 async def get_dimensions(
@@ -975,20 +975,7 @@ async def get_dimensions(
     all non-metric parents.
     """
     if node.type != NodeType.METRIC:
-        node_revision = (
-            (
-                await session.execute(
-                    select(NodeRevision)
-                    .where(
-                        NodeRevision.node_id == node.id,
-                        NodeRevision.version == node.current_version,
-                    )
-                    .options(*_dag_revision_options()),
-                )
-            )
-            .scalars()
-            .first()
-        )
+        node_revision = (await _get_current_revisions(session, [node]))[node.id]
         return await get_dimensions_dag(
             session,
             node_revision,
@@ -1007,20 +994,7 @@ async def get_dimensions(
     # Get dimensions for all ultimate parents
     all_dimensions: list[list[DimensionAttributeOutput]] = []
     for parent in ultimate_parents:
-        node_revision = (
-            (
-                await session.execute(
-                    select(NodeRevision)
-                    .where(
-                        NodeRevision.node_id == parent.id,
-                        NodeRevision.version == parent.current_version,
-                    )
-                    .options(*_dag_revision_options()),
-                )
-            )
-            .scalars()
-            .first()
-        )
+        node_revision = (await _get_current_revisions(session, [parent]))[parent.id]
         parent_dims = await get_dimensions_dag(
             session,
             node_revision,
