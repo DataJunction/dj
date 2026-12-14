@@ -341,6 +341,7 @@ def _add_table_prefixes_to_filter(
     main_alias: str,
     dim_aliases: dict[tuple[str, str | None], str],
     parent_node: Node,
+    ctx: BuildContext | None = None,
 ) -> None:
     """
     Add table prefixes to column references in a filter AST.
@@ -358,6 +359,7 @@ def _add_table_prefixes_to_filter(
     """
     # Build a map from column alias to table alias
     col_to_table: dict[str, str] = {}
+    col_defaults: dict[str, ast.Expression] = {}
 
     for resolved_dim in resolved_dimensions:
         # Get the column name to use (parent's FK for local dimension refs, else dimension's column)
@@ -370,6 +372,11 @@ def _add_table_prefixes_to_filter(
         # first matching intermediate node for multi-hop join paths.
         table_alias = get_dimension_table_alias(resolved_dim, main_alias, dim_aliases)
         col_to_table[col_alias] = table_alias
+        # A filter compares what the query shows, so a column that shows a
+        # default is read through the same default.
+        default_literal = dimension_default_literal(resolved_dim, ctx)
+        if default_literal is not None:
+            col_defaults[col_alias] = default_literal
 
     def add_prefixes(node: ast.Expression) -> None:
         """Recursively add table prefixes to columns."""
@@ -391,6 +398,14 @@ def _add_table_prefixes_to_filter(
                 else:
                     # Default to main table for unknown columns (local fact columns)
                     node.name = ast.Name(col_name, namespace=ast.Name(main_alias))
+                if col_name in col_defaults:
+                    node.swap(
+                        ast.Function(
+                            ast.Name("COALESCE"),
+                            args=[deepcopy(node), deepcopy(col_defaults[col_name])],
+                        ),
+                    )
+                    return
 
         # Recursively process children
         for child in node.children:
@@ -625,6 +640,7 @@ def build_outer_where(
     dim_aliases: dict[tuple[str, str | None], str],
     parent_node: Node,
     nodes: dict[str, Node] | None = None,
+    ctx: BuildContext | None = None,
 ) -> ast.Expression | None:
     """Parse user filters and resolve column references for the outer WHERE clause.
 
@@ -653,6 +669,7 @@ def build_outer_where(
             main_alias,
             dim_aliases,
             parent_node,
+            ctx,
         )
     return where_clause
 
@@ -1007,6 +1024,61 @@ def _coalesce_partner_for_full_skipped_fk(
     return None
 
 
+def dimension_default_literal(
+    resolved_dim: ResolvedDimension,
+    ctx: BuildContext | None,
+) -> ast.Expression | None:
+    """The literal a dimension's link substitutes for a missing value, if any."""
+    # A requested key can be read off the fact's own foreign key, which skips
+    # the join but leaves the link to take the default from.
+    link_path = resolved_dim.join_path or resolved_dim.pre_skip_join_path
+    if not (link_path and link_path.links):
+        return None
+    last_link = link_path.links[-1]
+    column_type = None
+    if ctx and resolved_dim.node_name in ctx.nodes:
+        column_type = get_column_type(
+            ctx.nodes[resolved_dim.node_name],
+            resolved_dim.column_name,
+        )
+    return dimension_link_default_for_column(
+        last_link.default_value,
+        last_link.default_values,
+        column_type,
+    )
+
+
+def defaulted_dimension_refs(
+    resolved_dimensions: list[ResolvedDimension],
+    ctx: BuildContext,
+) -> set[str]:
+    """Requested dimension refs whose link substitutes a default."""
+    return {
+        resolved_dim.original_ref
+        for resolved_dim in resolved_dimensions
+        if dimension_default_literal(resolved_dim, ctx) is not None
+    }
+
+
+def without_defaulted_filters(
+    filters: list[str],
+    defaulted_refs: set[str],
+) -> list[str]:
+    """Filters that read no dimension showing a default."""
+    if not defaulted_refs:
+        return filters
+    from datajunction_server.construction.build_v3.cte import _filter_dim_refs
+
+    return [
+        filter_str
+        for filter_str in filters
+        if not any(
+            ref in defaulted_refs or ref.split("[")[0] in defaulted_refs
+            for ref in _filter_dim_refs(parse_filter(filter_str))
+        )
+    ]
+
+
 def build_dimension_col_expr(
     resolved_dim: ResolvedDimension,
     main_alias: str,
@@ -1028,27 +1100,7 @@ def build_dimension_col_expr(
     table_alias = get_dimension_table_alias(resolved_dim, main_alias, dim_aliases)
     col_ref = make_column_ref(resolved_dim.column_name, table_alias)
 
-    default_value = None
-    default_values = None
-    column_type = None
-    # A requested key can be read off the fact's own foreign key, which skips
-    # the join but leaves the link to take the default from.
-    link_path = resolved_dim.join_path or resolved_dim.pre_skip_join_path
-    if link_path and link_path.links:
-        last_link = link_path.links[-1]
-        default_value = last_link.default_value
-        default_values = last_link.default_values
-        if ctx and resolved_dim.node_name in ctx.nodes:
-            column_type = get_column_type(
-                ctx.nodes[resolved_dim.node_name],
-                resolved_dim.column_name,
-            )
-
-    default_literal = dimension_link_default_for_column(
-        default_value,
-        default_values,
-        column_type,
-    )
+    default_literal = dimension_default_literal(resolved_dim, ctx)
 
     # Full-skip + co-joined-dim COALESCE.  When the FK was substituted
     # in via full-skip but a sibling dim shares the same alignment,
@@ -1647,7 +1699,15 @@ def build_select_ast(
             dim_aliases,
             parent_node,
             nodes=ctx.nodes,
+            ctx=ctx,
         )
+
+    # A filter on a column that shows a default stays above the join, where the
+    # default is applied; below it, the rows the default fills in are lost.
+    pushdown_filters = without_defaulted_filters(
+        all_filters,
+        defaulted_dimension_refs(resolved_dimensions, ctx),
+    )
 
     # Build CTEs for all non-source nodes. Requested dimension filters and their
     # resolution map are passed through so each CTE can independently decide
@@ -1657,12 +1717,12 @@ def build_select_ast(
         nodes_for_ctes,
         injected_filters=injected_cte_filters or None,
         pushdown=PushdownFilters(
-            filters=all_filters,
+            filters=pushdown_filters,
             column_aliases=filter_column_aliases,
             outer_only_refs=pushdown_outer_only_refs,
             shared_read_nodes=_nodes_joined_more_than_once(dim_aliases),
         )
-        if all_filters
+        if pushdown_filters
         else None,
     )
     # Surface all CTE-consumed filters so the metrics layer's outer WHERE
@@ -1708,6 +1768,7 @@ def build_select_ast(
                 dim_aliases,
                 parent_node,
                 nodes=ctx.nodes,
+                ctx=ctx,
             )
             if remaining
             else None
@@ -2097,6 +2158,7 @@ def build_grain_group_from_preagg(
     dimension_group_by_positions: dict[str, int] = {}
     # Dimension ref -> (column, table alias) backing it, for the filter pushdown.
     ref_columns: dict[str, tuple[str, str | None]] = {}
+    joined_defaults: dict[tuple[str, str], ast.Expression] = {}
     for dim in resolved_dimensions:
         # Output name, via the alias registry so it matches what the source-built
         # path emits -- the metrics layer references grain columns by that alias.
@@ -2126,6 +2188,9 @@ def build_grain_group_from_preagg(
             )
             group_by.append(make_column_ref(dim.column_name, dim_table))
             ref_columns[dim.original_ref] = (dim.column_name, dim_table)
+            default_literal = dimension_default_literal(dim, ctx)
+            if default_literal is not None:
+                joined_defaults[(dim.column_name, dim_table)] = default_literal
         else:
             # Physical column read from the table, remapped via dimension_columns
             # if present. Independent of the output alias above.
@@ -2306,6 +2371,18 @@ def build_grain_group_from_preagg(
                 },
                 cte_alias=None,
             )
+            # A joined attribute is compared through its default, as in the
+            # source-built query.
+            for column in list(filter_ast.find_all(ast.Column)):
+                name = column.name
+                key = (name.name, name.namespace.name if name.namespace else "")
+                if key in joined_defaults:
+                    column.swap(
+                        ast.Function(
+                            ast.Name("COALESCE"),
+                            args=[deepcopy(column), deepcopy(joined_defaults[key])],
+                        ),
+                    )
             # ANDed straight into the WHERE rather than pushed onto a joined
             # dimension's side of its LEFT JOIN: excluding the fact rows that
             # don't match is the whole point of the predicate, and it matches
