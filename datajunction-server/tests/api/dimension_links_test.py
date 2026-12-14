@@ -2163,3 +2163,32 @@ async def test_default_values_apply_when_the_join_is_skipped(
         " FROM default_events t1 \n"
         " GROUP BY  t1.user_id\n"
     )
+
+
+@pytest.mark.asyncio
+async def test_default_values_with_key_and_attribute_group_by_the_same_value(
+    dimensions_link_client: AsyncClient,
+):
+    """The key skips its join while the attribute keeps it, so GROUP BY must
+    cover what the key's default wraps."""
+    await _link_typed_dimension(
+        dimensions_link_client,
+        {"default_values": {"integer": -1}},
+    )
+    response = await dimensions_link_client.get(
+        "/sql/measures/v3/",
+        params={
+            "metrics": ["default.elapsed_secs"],
+            "dimensions": ["default.plans.plan_id", "default.plans.plan_name"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    final_query = response.json()["grain_groups"][0]["sql"].split("\n\n")[-1]
+    assert final_query == (
+        "SELECT  COALESCE(COALESCE(t1.user_id, t2.plan_id), -1) AS plan_id,\n"
+        "\tt2.plan_name,\n"
+        "\tSUM(t1.elapsed_secs) elapsed_secs_sum_88a2603f \n"
+        " FROM default_events t1 LEFT OUTER JOIN default_plans t2 "
+        "ON t1.user_id = t2.plan_id \n"
+        " GROUP BY  COALESCE(t1.user_id, t2.plan_id), t2.plan_name\n"
+    )

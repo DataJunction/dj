@@ -1050,15 +1050,6 @@ def build_dimension_col_expr(
         column_type,
     )
 
-    if default_literal is not None:
-        coalesce_func = ast.Function(
-            ast.Name("COALESCE"),
-            args=[col_ref, default_literal],
-        )
-        col_expr = coalesce_func.set_alias(ast.Name(clean_alias))
-        col_expr.set_as(True)
-        return col_expr
-
     # Full-skip + co-joined-dim COALESCE.  When the FK was substituted
     # in via full-skip but a sibling dim shares the same alignment,
     # wrap the projection so OUTER JOINs that preserve the sibling
@@ -1070,6 +1061,10 @@ def build_dimension_col_expr(
         dim_aliases,
         parent_node_name,
     )
+    # The default wraps the sibling fallback, so GROUP BY can use the fallback
+    # alone and still cover everything the SELECT reads.
+    if default_literal is not None:
+        expr = ast.Function(ast.Name("COALESCE"), args=[expr, default_literal])
     if expr is not col_ref:
         aliased = expr.set_alias(ast.Name(clean_alias))
         aliased.set_as(True)
