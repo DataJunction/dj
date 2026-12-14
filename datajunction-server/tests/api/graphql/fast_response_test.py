@@ -5,7 +5,6 @@ graphql-core executor must match the executor's output exactly.
 
 import json
 import random
-from contextlib import contextmanager
 from typing import Any
 from unittest import mock
 
@@ -15,9 +14,8 @@ from httpx import AsyncClient
 from datajunction_server.api.graphql import main as graphql_main
 from datajunction_server.api.graphql import planner as planner_module
 from datajunction_server.api.graphql.fast_response import Compiled, NullViolation
-from datajunction_server.utils import get_settings
 
-from .planner_test import INDEXER_QUERY, planner, seeded  # noqa: F401
+from .planner_test import INDEXER_QUERY, planner, seeded, settings_override  # noqa: F401
 
 responder = graphql_main.fast_responder
 
@@ -64,16 +62,13 @@ NODE = (
 PAGE_INFO = ["hasNextPage", "hasPrevPage", "startCursor", "endCursor"]
 
 
-@contextmanager
 def fast(enabled: bool):
-    """Switch the fast response path on or off."""
-    settings = get_settings()
-    previous = settings.graphql_fast_response
-    settings.graphql_fast_response = enabled
-    try:
-        yield
-    finally:
-        settings.graphql_fast_response = previous
+    """The planner on for every caller, with the fast response path on or off."""
+    return settings_override(
+        graphql_query_planner=True,
+        graphql_fast_path_clients="*",
+        graphql_fast_response=enabled,
+    )
 
 
 def selection(spec, rng: random.Random, depth: int = 0) -> str:
@@ -264,10 +259,14 @@ async def test_fast_path_kill_switches(seeded: AsyncClient) -> None:  # noqa: F8
     before = responder.served
     with fast(False):
         await post(seeded, INDEXER_QUERY, {"limit": 3})
-    with fast(True), planner(False):
+    with settings_override(
+        graphql_query_planner=False,
+        graphql_fast_response=True,
+        graphql_fast_path_clients="*",
+    ):
         await post(seeded, INDEXER_QUERY, {"limit": 3})
     assert responder.served == before
-    with fast(True), planner(True):
+    with fast(True):
         await post(seeded, INDEXER_QUERY, {"limit": 3})
     assert responder.served == before + 1
 

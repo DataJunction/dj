@@ -290,14 +290,26 @@ class Settings(BaseSettings):  # pragma: no cover
     # server process; with the default in-process one, responses are not cached.
     graphql_cacheable_fields: list[str] = []
 
-    # Serve supported findNodesPaginated selections from the selection-set
-    # query planner (prototype); anything it does not support uses the ORM path.
+    # Prototype selection-set query planner for findNodesPaginated; unsupported
+    # selections and arguments always use the ORM path. Applies when enabled here
+    # and the caller is allowed (see ``graphql_fast_path_clients``).
     graphql_query_planner: bool = True
 
     # Prototype: answer planner-supported queries without the graphql-core
     # executor. Needs ``graphql_query_planner``; anything unsupported still
     # runs the normal executor.
     graphql_fast_response: bool = True
+
+    # Comma-separated caller names the planner and fast path apply to: ``*`` is
+    # everyone, empty is nobody. The name is the first non-empty header listed
+    # in ``graphql_caller_headers``.
+    graphql_fast_path_clients: str = "*"
+    graphql_caller_headers: str = "x-client-name"
+
+    # Fraction (0..1) of requests from allowed callers whose executor result is
+    # also computed on the fast path in the background and compared. The
+    # executor result is always the one served.
+    graphql_fast_response_shadow_rate: float = 0.0
 
     # How long a cached GraphQL response may be kept, in seconds. A response is
     # only served while no node, link or tag has changed since it was stored, so

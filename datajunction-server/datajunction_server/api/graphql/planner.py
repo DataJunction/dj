@@ -12,6 +12,7 @@ the caller falls back to the existing ORM path unchanged.
 """
 
 import logging
+import time
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -24,6 +25,7 @@ from sqlalchemy.sql import Select
 from strawberry.types import Info
 from strawberry.types.nodes import FragmentSpread, InlineFragment
 
+from datajunction_server.api.graphql.rollout import count, planner_enabled, timer
 from datajunction_server.api.graphql.utils import (
     _merge_fields,
     convert_camel_case,
@@ -49,7 +51,14 @@ logger = logging.getLogger(__name__)
 
 
 class Decline(Exception):
-    """Raised when the planner does not support a request."""
+    """
+    Raised when a request is not supported. ``reason`` is a small fixed set of
+    codes safe to use as a metric tag; ``detail`` is for logs.
+    """
+
+    def __init__(self, reason: str, detail: str = ""):
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+        self.reason = reason
 
 
 class PlannedRow(SimpleNamespace):
@@ -290,7 +299,7 @@ def selection_tree(selections) -> dict[str, Any]:
             _merge_fields(out, selection_tree(sel.selections))
             continue
         if sel.arguments:
-            raise Decline(f"argument on {sel.name}")
+            raise Decline("nested_argument", sel.name)
         sub = selection_tree(sel.selections) if sel.selections else None
         _merge_fields(out, {convert_camel_case(sel.name): sub})
     return out
@@ -334,7 +343,7 @@ def _compile(ftype: FieldType, selection: dict[str, Any]) -> Level:
         elif name in ftype.derived:
             level.derived.append(name)
         else:
-            raise Decline(f"unsupported field {name}")
+            raise Decline("unsupported_field", name)
     return level
 
 
@@ -467,16 +476,38 @@ def plan_page(info: Info) -> PagePlan:
     for selected in info.selected_fields:
         _merge_fields(tree, selection_tree(selected.selections))
     if not set(tree) <= _TOP_LEVEL_FIELDS:
-        raise Decline("unsupported connection field")
+        raise Decline("connection_field")
     node_selection = ((tree.get("edges") or {}).get("node")) or None
     if node_selection is None or set(tree["edges"]) != {"node"}:
-        raise Decline("no node selection")
+        raise Decline("no_node_selection")
     # The cursor of each node is built from its id and created_at.
     node_selection = {**node_selection, "id": None, "created_at": None}
     return PagePlan(
         node=_compile(NODE, node_selection),
         wants_git_info="git_info" in node_selection,
     )
+
+
+def precheck_page(
+    info: Info,
+    after: str | None,
+    unsupported: dict[str, Any],
+) -> tuple[PagePlan, NodeCursor | None]:
+    """
+    Everything that can make the planner decline, decided before any query runs:
+    unsupported arguments, a cursor it cannot use, and the selection set.
+    """
+    if any(unsupported.values()):
+        raise Decline("unsupported_argument")
+    cursor = None
+    if after:
+        try:
+            cursor = NodeCursor.decode(after)
+        except Exception:  # let the ORM path report the bad cursor
+            raise Decline("bad_cursor") from None
+        if cursor.sort_by not in (None, "created_at"):
+            raise Decline("cursor_other_sort")
+    return plan_page(info), cursor
 
 
 async def find_nodes_planned(
@@ -494,34 +525,35 @@ async def find_nodes_planned(
     caller uses the ORM path. ``unsupported`` holds the arguments the planner
     cannot honour; any truthy value declines.
     """
-    if not info.context["settings"].graphql_query_planner:
+    if not planner_enabled(info.context):
         return None
+    shadow = str(bool(info.context.get("planner_forced")))
     try:
-        if any(unsupported.values()):
-            raise Decline("unsupported argument")
-        cursor = None
-        if after:
-            try:
-                cursor = NodeCursor.decode(after)
-            except Exception:  # let the ORM path report the bad cursor
-                raise Decline("undecodable cursor") from None
-            if cursor.sort_by not in (None, "created_at"):
-                raise Decline("cursor for another sort")
-        plan = plan_page(info)
+        plan, cursor = precheck_page(info, after, unsupported)
     except Decline as reason:
         logger.debug("graphql planner declined: %s", reason)
+        count(
+            "dj.graphql.planner", result="declined", reason=reason.reason, shadow=shadow,
+        )
         return None
 
+    start = time.monotonic()
     stmt = plan.main_statement(limit, cursor, names, node_types, namespace)
-    async with resolver_session(info) as session:
-        result = await execute_with_retry(session, stmt)
-        nodes = [_hydrate(plan.node, row) for row in result.all()]
-        if nodes:
-            await _load_level(session, plan.node, nodes)
-        if nodes and plan.wants_git_info:
-            from datajunction_server.api.graphql.resolvers.nodes import (
-                _attach_git_info,
-            )
+    try:
+        async with resolver_session(info) as session:
+            result = await execute_with_retry(session, stmt)
+            nodes = [_hydrate(plan.node, row) for row in result.all()]
+            if nodes:
+                await _load_level(session, plan.node, nodes)
+            if nodes and plan.wants_git_info:
+                from datajunction_server.api.graphql.resolvers.nodes import (
+                    _attach_git_info,
+                )
 
-            await _attach_git_info(info, nodes)  # type: ignore[arg-type]
+                await _attach_git_info(info, nodes)  # type: ignore[arg-type]
+    except Exception:
+        count("dj.graphql.planner", result="errored", shadow=shadow)
+        raise
+    count("dj.graphql.planner", result="served", shadow=shadow)
+    timer("dj.graphql.planner_ms", (time.monotonic() - start) * 1000)
     return nodes

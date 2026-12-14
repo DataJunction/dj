@@ -55,15 +55,26 @@ TO_MANY_FIELDS = 4
 
 
 @contextmanager
-def planner(enabled: bool):
-    """Switch the planner on or off for the duration of a request."""
+def settings_override(**values):
+    """Set settings for the duration of a request, then restore them."""
     settings = get_settings()
-    previous = settings.graphql_query_planner
-    settings.graphql_query_planner = enabled
+    previous = {key: getattr(settings, key) for key in values}
+    for key, value in values.items():
+        setattr(settings, key, value)
     try:
         yield
     finally:
-        settings.graphql_query_planner = previous
+        for key, value in previous.items():
+            setattr(settings, key, value)
+
+
+def planner(enabled: bool):
+    """Switch the planner on or off, for every caller."""
+    return settings_override(
+        graphql_query_planner=enabled,
+        graphql_fast_path_clients="*",
+        graphql_fast_response=False,
+    )
 
 
 @contextmanager
