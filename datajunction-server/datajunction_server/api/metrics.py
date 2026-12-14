@@ -7,7 +7,7 @@ from http import HTTPStatus
 from fastapi import BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import load_only, raiseload, selectinload
 from sqlalchemy.sql.operators import is_
 
 from datajunction_server.api.nodes import list_nodes
@@ -132,6 +132,7 @@ async def get_common_dimensions(
         select(Node)
         .where(Node.name.in_(metric))  # type: ignore
         .where(is_(Node.deactivated_at, None))
+        .options(load_only(Node.id, Node.name, Node.type), raiseload("*"))
     )
     metric_nodes = (await session.execute(statement)).scalars().all()
     for node in metric_nodes:

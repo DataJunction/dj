@@ -23,7 +23,13 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import array
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased, joinedload, load_only, noload, selectinload
+from sqlalchemy.orm import (
+    aliased,
+    joinedload,
+    load_only,
+    noload,
+    selectinload,
+)
 from sqlalchemy.sql.base import ExecutableOption
 from sqlalchemy.sql.operators import is_
 
@@ -915,6 +921,28 @@ async def _get_dimensions_dag_bfs(
     return sorted(results, key=lambda x: (x.name, ",".join(x.path)))
 
 
+async def _get_current_revisions(
+    session: AsyncSession,
+    nodes: list[Node],
+) -> dict[int, NodeRevision]:
+    """
+    Return the current revision of each node, keyed by node id, in one query.
+    Loaded in full: callers later read these revisions from the session.
+    """
+    if not nodes:  # pragma: no cover
+        return {}
+    statement = (
+        select(NodeRevision)
+        .join(Node, NodeRevision.node_id == Node.id)
+        .where(
+            Node.id.in_([node.id for node in nodes]),
+            NodeRevision.version == Node.current_version,
+        )
+    )
+    revisions = (await session.execute(statement)).scalars().all()
+    return {revision.node_id: revision for revision in revisions}
+
+
 async def get_dimensions(
     session: AsyncSession,
     node: Node,
@@ -930,18 +958,7 @@ async def get_dimensions(
     all non-metric parents.
     """
     if node.type != NodeType.METRIC:
-        node_revision = (
-            (
-                await session.execute(
-                    select(NodeRevision).where(
-                        NodeRevision.node_id == node.id,
-                        NodeRevision.version == node.current_version,
-                    ),
-                )
-            )
-            .scalars()
-            .first()
-        )
+        node_revision = (await _get_current_revisions(session, [node]))[node.id]
         return await get_dimensions_dag(
             session,
             node_revision,
@@ -960,18 +977,7 @@ async def get_dimensions(
     # Get dimensions for all ultimate parents
     all_dimensions: list[list[DimensionAttributeOutput]] = []
     for parent in ultimate_parents:
-        node_revision = (
-            (
-                await session.execute(
-                    select(NodeRevision).where(
-                        NodeRevision.node_id == parent.id,
-                        NodeRevision.version == parent.current_version,
-                    ),
-                )
-            )
-            .scalars()
-            .first()
-        )
+        node_revision = (await _get_current_revisions(session, [parent]))[parent.id]
         parent_dims = await get_dimensions_dag(
             session,
             node_revision,
@@ -1172,10 +1178,14 @@ async def get_shared_dimensions(
                 unique_parents[parent.id] = parent
 
     # Compute dimensions once per unique parent
+    revisions = await _get_current_revisions(session, list(unique_parents.values()))
     parent_dims_cache: dict[int, dict[str, list[DimensionAttributeOutput]]] = {}
-    for parent_id, parent in unique_parents.items():
-        parent_dims = await group_dimensions_by_name(session, parent)
-        parent_dims_cache[parent_id] = parent_dims
+    for parent_id in unique_parents:
+        dimensions = await get_dimensions_dag(session, revisions[parent_id])
+        parent_dims_cache[parent_id] = {
+            k: list(v)
+            for k, v in itertools.groupby(dimensions, key=lambda dim: dim.name)
+        }
 
     # Map cached results back to each metric, keyed by metric name
     per_metric: dict[str, dict[str, list[DimensionAttributeOutput]]] = {}
