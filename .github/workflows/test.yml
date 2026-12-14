@@ -379,7 +379,9 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             ./gradlew build -x test && exit 0
-            echo "Build failed (attempt $attempt of 3), retrying in 30s"
-            sleep 30
+            if [ "$attempt" -lt 3 ]; then
+              echo "Build failed (attempt $attempt of 3), retrying in 30s"
+              sleep 30
+            fi
           done
           exit 1
