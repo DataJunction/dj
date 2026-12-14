@@ -53,6 +53,7 @@ class QueryCreate(BaseQuery):
 
     submitted_query: str = ""
     async_: bool = False
+    druid_cluster: str | None = None  # ignored here
 
 
 @dataclass

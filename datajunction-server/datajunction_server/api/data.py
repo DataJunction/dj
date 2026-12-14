@@ -377,6 +377,7 @@ async def get_data(
         catalog_name=node.current.catalog.name,  # type: ignore
         engine_version=engine.version,
         submitted_query=generated_sql.sql,
+        druid_cluster=generated_sql.druid_cluster,
         async_=async_,
         engine_uri=engine.uri,
     )
@@ -456,6 +457,7 @@ async def get_data_stream_for_node(
         catalog_name=node.current.catalog.name,  # type: ignore
         engine_version=engine.version,
         submitted_query=translated_sql.sql,
+        druid_cluster=translated_sql.druid_cluster,
         async_=True,
         engine_uri=engine.uri,
     )
@@ -583,6 +585,7 @@ async def get_data_for_metrics(
         catalog_name=execution_ctx.catalog_name,
         engine_version=execution_ctx.engine.version,
         submitted_query=generated_sql.sql,
+        druid_cluster=generated_sql.druid_cluster,
         async_=async_,
         engine_uri=execution_ctx.engine.uri,
     )
@@ -661,6 +664,7 @@ async def get_data_stream_for_metrics(
         catalog_name=execution_ctx.catalog_name,
         engine_version=execution_ctx.engine.version,
         submitted_query=generated_sql.sql,
+        druid_cluster=generated_sql.druid_cluster,
         async_=True,
         engine_uri=execution_ctx.engine.uri,
     )
