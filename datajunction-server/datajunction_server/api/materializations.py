@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse
 from pydantic import Discriminator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import joinedload, noload, selectinload
+from sqlalchemy.orm import joinedload, load_only, noload, raiseload, selectinload
 
 from datajunction_server.api.helpers import (
     get_materialization_info,
@@ -314,25 +314,39 @@ async def list_node_materializations(
     """
     request_headers = dict(request.headers)
 
-    # If materializations from all revisions are requested,
-    # this includes the joined load to pull all node revisions
+    # Load only what the response needs; anything else raises if touched.
+    # All revisions are only loaded when asked for.
+    materializations = selectinload(NodeRevision.materializations).selectinload(
+        Materialization.backfills,
+    )
+    current_materializations = joinedload(NodeRevision.materializations).joinedload(
+        Materialization.backfills,
+    )
     node = await Node.get_by_name(
         session,
         node_name,
         options=[
+            raiseload("*"),
             joinedload(Node.revisions).options(
-                selectinload(NodeRevision.materializations).selectinload(
-                    Materialization.backfills,
-                ),
+                materializations,
                 noload(NodeRevision.created_by),
+            )
+            if include_all_revisions
+            else joinedload(Node.current).options(
+                load_only(
+                    NodeRevision.id,
+                    NodeRevision.name,
+                    NodeRevision.version,
+                    NodeRevision.type,
+                ),
+                current_materializations,
+                raiseload("*"),
             ),
-        ]
-        if include_all_revisions
-        else [],
+        ],
         raise_if_not_exists=True,
     )
 
-    return get_materialization_info(
+    return await get_materialization_info(
         query_service_client=query_service_client,
         node=node,  # type: ignore
         include_all_revisions=include_all_revisions,

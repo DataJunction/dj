@@ -43,6 +43,7 @@ from datajunction_server.database.dimensionlink import DimensionLink
 from datajunction_server.database.engine import Engine
 from datajunction_server.database.history import History
 from datajunction_server.database.namespace import NodeNamespace
+from datajunction_server.database.materialization import Materialization
 from datajunction_server.database.node import (
     MissingParent,
     Node,
@@ -69,6 +70,7 @@ from datajunction_server.models.history import status_change_history
 from datajunction_server.models.materialization import (
     MaterializationConfigInfoUnified,
     MaterializationConfigOutput,
+    MaterializationInfo,
     MaterializationStrategy,
 )
 from datajunction_server.models.node import NodeStatus
@@ -1330,7 +1332,7 @@ async def get_save_history(notify: Callable = Depends(get_notifier)) -> Callable
     return save_history_with_notify
 
 
-def get_materialization_info(
+async def get_materialization_info(
     query_service_client: QueryServiceClient,
     node: Node,
     include_all_revisions: bool,
@@ -1345,59 +1347,57 @@ def get_materialization_info(
 
     If show_inactive=true this also returns materializations with a deactivated_at timestamp
     """
-    return (
-        [
-            materialization
-            for node_revision in node.revisions  # type: ignore
-            for materialization in get_node_revision_materialization(
-                query_service_client=query_service_client,
-                node_revision=node_revision,
-                show_inactive=show_inactive,
-                request_headers=request_headers,
-            )
-        ]
-        if include_all_revisions
-        else get_node_revision_materialization(
-            query_service_client=query_service_client,
-            node_revision=node.current,  # type: ignore
-            show_inactive=show_inactive,
-            request_headers=request_headers,
-        )
+    node_revisions = (
+        node.revisions if include_all_revisions else [node.current]  # type: ignore
     )
+    # Only materializations that will be shown need the query service
+    pending = [
+        (node_revision, materialization)
+        for node_revision in node_revisions
+        for materialization in node_revision.materializations
+        if not materialization.deactivated_at or show_inactive
+    ]
+    if not pending:
+        return []
 
-
-def get_node_revision_materialization(
-    query_service_client: QueryServiceClient,
-    node_revision: NodeRevision,
-    show_inactive: bool,
-    request_headers: dict[str, str] | None = None,
-) -> list[MaterializationConfigInfoUnified]:
-    """Merge in materialization info from the query service for a node revision"""
-    materializations = []
-    for materialization in node_revision.materializations:
-        if not materialization.deactivated_at or show_inactive:
-            info = query_service_client.get_materialization_info(
+    # The query service client is synchronous, so run its calls in threads
+    infos = await asyncio.gather(
+        *(
+            asyncio.to_thread(
+                query_service_client.get_materialization_info,
                 node_revision.name,
                 node_revision.version,
                 node_revision.type,
                 materialization.name,
                 request_headers=request_headers,
             )
-            if materialization.strategy != MaterializationStrategy.INCREMENTAL_TIME:
-                info.urls = [info.urls[0]] if info.urls else []
-            materialization_config_output = MaterializationConfigOutput.model_validate(
-                materialization,
-            )
-            # Use workflow_urls from V3 config if available, otherwise fall back to
-            # query service urls
-            config_dict = materialization_config_output.config
-            if config_dict.get("workflow_urls"):  # pragma: no cover
-                info.urls = config_dict["workflow_urls"]
-            materializations.append(
-                MaterializationConfigInfoUnified(
-                    **materialization_config_output.model_dump(),
-                    **info.model_dump(),
-                    node_version=node_revision.version,
-                ),
-            )
-    return materializations
+            for node_revision, materialization in pending
+        ),
+    )
+    return [
+        _materialization_with_info(node_revision, materialization, info)
+        for (node_revision, materialization), info in zip(pending, infos)
+    ]
+
+
+def _materialization_with_info(
+    node_revision: NodeRevision,
+    materialization: Materialization,
+    info: MaterializationInfo,
+) -> MaterializationConfigInfoUnified:
+    """Merge the query service info into a materialization's config output"""
+    if materialization.strategy != MaterializationStrategy.INCREMENTAL_TIME:
+        info.urls = [info.urls[0]] if info.urls else []
+    materialization_config_output = MaterializationConfigOutput.model_validate(
+        materialization,
+    )
+    # Use workflow_urls from V3 config if available, otherwise fall back to
+    # query service urls
+    config_dict = materialization_config_output.config
+    if config_dict.get("workflow_urls"):  # pragma: no cover
+        info.urls = config_dict["workflow_urls"]
+    return MaterializationConfigInfoUnified(
+        **materialization_config_output.model_dump(),
+        **info.model_dump(),
+        node_version=node_revision.version,
+    )
