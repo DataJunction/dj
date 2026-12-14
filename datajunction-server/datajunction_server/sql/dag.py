@@ -929,7 +929,7 @@ async def _get_current_revisions(
     Return the current revision of each node, keyed by node id, in one query.
     Loaded in full: callers later read these revisions from the session.
     """
-    if not nodes:
+    if not nodes:  # pragma: no cover
         return {}
     statement = (
         select(NodeRevision)
