@@ -2976,6 +2976,51 @@ async def test_cube_with_invalid_metric_respects_publication_mode(
 
 
 @pytest.mark.asyncio
+async def test_deploy_join_link_on_invalid_draft(client, session, current_user):
+    """An invalid draft retains its join link and reports that it may not work yet."""
+    namespace = "aspirational_link"
+    join_on = f"{namespace}.broken.hard_hat_id = default.hard_hat.hard_hat_id"
+    orchestrator = DeploymentOrchestrator(
+        deployment_spec=DeploymentSpec(
+            namespace=namespace,
+            nodes=[
+                TransformSpec(
+                    name="broken",
+                    mode="draft",
+                    query="SELECT missing_column FROM default.repair_orders",
+                    dimension_links=[
+                        DimensionJoinLinkSpec(
+                            dimension_node="default.hard_hat",
+                            join_on=join_on,
+                        ),
+                    ],
+                ),
+            ],
+        ),
+        deployment_id=str(uuid4()),
+        session=session,
+        context=DeploymentContext(current_user=current_user),
+    )
+
+    result = await orchestrator.execute()
+
+    link_result = next(
+        r for r in result.results if r.deploy_type == DeploymentResult.Type.LINK
+    )
+    assert link_result.status == DeploymentResult.Status.SUCCESS
+    assert (
+        f"[invalid] Node '{namespace}.broken' is INVALID — "
+        "link may not function until the node is fixed"
+    ) in link_result.message
+    saved = await Node.get_by_name(session, f"{namespace}.broken")
+    assert saved.current.status == NodeStatus.INVALID
+    assert saved.current.mode.value == "draft"
+    assert len(saved.current.dimension_links) == 1
+    assert saved.current.dimension_links[0].join_sql == join_on
+    assert saved.current.dimension_links[0].dimension.name == "default.hard_hat"
+
+
+@pytest.mark.asyncio
 async def test_deploy_reference_link_on_invalid_node(
     session,
     current_user,

@@ -4659,7 +4659,8 @@ class DeploymentOrchestrator:
         validation_results: list[NodeValidationResult],
     ) -> tuple[list[Node], list[NodeRevision], list[DeploymentResult]]:
         """Create cube nodes and revisions from validation results without re-validation"""
-        require_valid_published_nodes(validation_results)
+        if not self.dry_run:
+            require_valid_published_nodes(validation_results)
         nodes, revisions = [], []
         deployment_results = []
         await self._lock_versions(
@@ -5793,7 +5794,8 @@ class DeploymentOrchestrator:
         dependency_nodes: dict[str, Node],
         node_graph: dict[str, list[str]],
     ) -> tuple[list[Node], list[NodeRevision], list[DeploymentResult]]:
-        require_valid_published_nodes(validation_results)
+        if not self.dry_run:
+            require_valid_published_nodes(validation_results)
         nodes, revisions = [], []
         deployment_results = []
         await self._lock_versions(

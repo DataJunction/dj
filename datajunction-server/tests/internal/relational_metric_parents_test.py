@@ -252,7 +252,7 @@ async def test_deployment_enforces_metric_inputs(
         context=DeploymentContext(current_user=current_user),
         dry_run=dry_run,
     )
-    if mode == "published":
+    if mode == "published" and not dry_run:
         with pytest.raises(DJInvalidDeploymentConfig) as exc:
             await orchestrator.execute()
         assert any(
@@ -266,8 +266,13 @@ async def test_deployment_enforces_metric_inputs(
         assert names.all() == []
         return
 
-    await orchestrator.execute()
+    result = await orchestrator.execute()
     if dry_run:
+        child_result = next(
+            item for item in result.results if item.name == f"{namespace}.child"
+        )
+        assert child_result.status.value == "invalid"
+        assert "cannot read metric nodes" in child_result.message
         names = await session.scalars(
             select(Node.name).where(Node.namespace == namespace),
         )

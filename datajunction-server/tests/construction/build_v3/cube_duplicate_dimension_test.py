@@ -9,6 +9,7 @@ from datajunction_server.construction.build_v3.cube_matcher import (
 from datajunction_server.construction.build_v3.types import (
     BuildContext,
     DecomposedMetricInfo,
+    DimensionUse,
 )
 from datajunction_server.database.node import Node
 from datajunction_server.models.decompose import (
@@ -64,10 +65,16 @@ def _context(dimensions: list[str], filter_dimensions: set[str]) -> BuildContext
     ctx = BuildContext(
         session=SimpleNamespace(),
         metrics=["views"],
-        dimensions=dimensions,
+        dimensions=[],
         dialect=Dialect.DRUID,
     )
-    ctx.filter_dimensions = filter_dimensions
+    for dimension in dimensions:
+        ctx.require_dimension(
+            dimension,
+            DimensionUse.FILTER
+            if dimension in filter_dimensions
+            else DimensionUse.REQUIRED,
+        )
     ctx.nodes = {"views": _metric_node()}
     ctx.parent_map = {"views": ["test.fact"]}
     return ctx

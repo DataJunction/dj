@@ -132,30 +132,21 @@ async def test_role_checked_against_saved_links(client_with_build_v3):
         nodes=[_roled_metric("v3.date.date_id[nonexistent]")],
     )
     data = await deploy_and_wait(client, spec)
-    assert data["status"] == "success", data["results"]
-    assert data["results"] == [
-        {
-            "name": "rf_roles_bad.roled_total",
-            "deploy_type": "node",
-            "status": "invalid",
-            "operation": "create",
-            "message": "Created metric (v1.0)\n[invalid] Node definition "
-            "declares filter requirements that name attributes that could not "
-            "be resolved.",
-            "changed_fields": [],
-        },
-    ]
+    assert data["status"] == "failed", data["results"]
+    assert data["results"] == [_publication_failure("rf_roles_bad.roled_total")]
+    assert (await client.get("/nodes/rf_roles_bad.roled_total/")).status_code == 404
 
 
-def _invalid_result(name: str) -> dict:
+def _publication_failure(name: str) -> dict:
     return {
-        "name": name,
-        "deploy_type": "node",
-        "status": "invalid",
-        "operation": "create",
-        "message": "Created metric (v1.0)\n[invalid] Node definition "
+        "name": "DJInvalidDeploymentConfig",
+        "deploy_type": "general",
+        "status": "failed",
+        "operation": "unknown",
+        "message": f"Cannot publish invalid nodes: {name}\n"
+        f"The following error happened:\n- {name}: Node definition "
         "declares filter requirements that name attributes that could not "
-        "be resolved.",
+        "be resolved. (error code: 206)",
         "changed_fields": [],
     }
 
@@ -198,8 +189,8 @@ async def test_multi_hop_role_checked_against_saved_links(client_with_build_v3):
         ],
     )
     data = await deploy_and_wait(client, spec)
-    assert data["status"] == "success", data["results"]
-    assert data["results"] == [_invalid_result("rf_chain_bad.roled_total")]
+    assert data["status"] == "failed", data["results"]
+    assert data["results"] == [_publication_failure("rf_chain_bad.roled_total")]
 
 
 def _chain_nodes(attribute: str) -> list:
@@ -288,10 +279,8 @@ async def test_multi_hop_role_checked_against_declared_links(client):
         nodes=_chain_nodes("${prefix}city.name[buyer->away]"),
     )
     data = await deploy_and_wait(client, spec)
-    metric = next(
-        r for r in data["results"] if r["name"] == "rf_declared_bad.total_amount"
-    )
-    assert metric == _invalid_result("rf_declared_bad.total_amount")
+    assert data["status"] == "failed", data["results"]
+    assert data["results"] == [_publication_failure("rf_declared_bad.total_amount")]
 
 
 def _self_link_nodes() -> list:
@@ -354,8 +343,8 @@ def _self_link_nodes() -> list:
 async def test_chain_that_revisits_a_node_rejected(client):
     spec = DeploymentSpec(namespace="rf_self_link", nodes=_self_link_nodes())
     data = await deploy_and_wait(client, spec)
-    metric = next(r for r in data["results"] if r["name"] == "rf_self_link.total_sales")
-    assert metric == _invalid_result("rf_self_link.total_sales")
+    assert data["status"] == "failed", data["results"]
+    assert data["results"] == [_publication_failure("rf_self_link.total_sales")]
 
 
 def _quoted_default_nodes() -> list:
@@ -481,7 +470,7 @@ async def test_saved_reference_link_counts(client_with_build_v3, entry, status):
             ("rf_ref.total", "success"),
         ]
     else:
-        assert data["results"] == [_invalid_result("rf_ref.total")]
+        assert data["results"] == [_publication_failure("rf_ref.total")]
 
 
 @pytest.mark.asyncio
@@ -568,7 +557,7 @@ async def test_saved_upstream_link_counts(client_with_build_v3, entry, status):
             ("rf_upstream.event_total", "success"),
         ]
     else:
-        assert data["results"] == [_invalid_result("rf_upstream.event_total")]
+        assert data["results"] == [_publication_failure("rf_upstream.event_total")]
 
 
 def _declared_upstream_nodes(attribute: str, link_role: str | None) -> list:
@@ -649,11 +638,12 @@ async def test_declared_upstream_link_counts(
             nodes=_declared_upstream_nodes(attribute, link_role),
         ),
     )
-    metric = next(r for r in data["results"] if r["name"].endswith("event_total"))
     if valid:
+        metric = next(r for r in data["results"] if r["name"].endswith("event_total"))
         assert metric["status"] == "success", data["results"]
     else:
-        assert metric == _invalid_result(f"{namespace}.event_total")
+        assert data["status"] == "failed", data["results"]
+        assert data["results"] == [_publication_failure(f"{namespace}.event_total")]
 
 
 @pytest.mark.asyncio
@@ -674,14 +664,11 @@ async def test_removed_link_no_longer_counts(client):
         client,
         DeploymentSpec(namespace=namespace, nodes=nodes),
     )
-    result = next(r for r in data["results"] if r["name"].endswith("total_price"))
-    assert result == {
-        "name": f"{namespace}.total_price",
-        "deploy_type": "node",
-        "status": "invalid",
-        "operation": "update",
-        "message": "Updated metric (v1.1)\n└─ Updated description\n"
-        "[invalid] Node definition declares filter requirements that name "
-        "attributes that could not be resolved.",
-        "changed_fields": ["description"],
-    }
+    assert data["status"] == "failed", data["results"]
+    assert data["results"] == [_publication_failure(f"{namespace}.total_price")]
+    saved = (await client.get(f"/nodes/{namespace}.total_price/")).json()
+    assert saved["status"] == "valid"
+    assert saved["version"] == metric["version"]
+    assert saved["description"] == metric["description"]
+    source = (await client.get(f"/nodes/{namespace}.items/")).json()
+    assert len(source["dimension_links"]) == 1

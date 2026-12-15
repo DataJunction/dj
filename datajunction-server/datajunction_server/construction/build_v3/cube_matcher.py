@@ -1124,7 +1124,7 @@ def build_synthetic_grain_group(
         # name it after the output dimension.
         column_key = (short_name, physical_name)
         if column_key in selected_columns:
-            if dim_ref not in ctx.filter_dimensions:
+            if dim_ref not in ctx.input_dimensions:
                 grain_group_columns[
                     selected_columns[column_key]
                 ].semantic_name = dim_ref

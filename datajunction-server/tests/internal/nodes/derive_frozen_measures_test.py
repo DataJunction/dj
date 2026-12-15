@@ -38,6 +38,7 @@ from datajunction_server.sql.decompose import (
     decomposes_family,
     make_func,
 )
+from tests.construction.build_v3 import assert_sql_equal
 
 
 @pytest_asyncio.fixture
@@ -660,6 +661,32 @@ async def test_distinct_aggregation_component_is_skipped(
     )
     # Derivation still completed for the metric itself.
     assert metric.current.derived_expression is not None
+
+
+@pytest.mark.asyncio
+async def test_non_decomposable_metric_has_no_frozen_measures(
+    session: AsyncSession,
+    user: User,
+):
+    """A MEDIAN metric retains its SQL without creating frozen measures."""
+    source = await _make_source(
+        session,
+        user,
+        "src_median",
+        [Column(name="amount", type=ct.DoubleType(), order=0)],
+    )
+    query = "SELECT MEDIAN(amount) FROM src_median"
+    metric = await _make_metric(session, user, "m.median_amount", query, [source])
+    await session.refresh(metric, ["current"])
+    before = set((await session.scalars(select(FrozenMeasure.id))).all())
+
+    await derive_frozen_measures_bulk(session, [metric.current.id])
+    await session.commit()
+
+    await session.refresh(metric.current, ["frozen_measures"])
+    assert_sql_equal(metric.current.derived_expression, query)
+    assert metric.current.frozen_measures == []
+    assert set((await session.scalars(select(FrozenMeasure.id))).all()) == before
 
 
 @pytest.mark.asyncio
