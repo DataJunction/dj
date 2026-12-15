@@ -239,7 +239,15 @@ def require_valid_published_nodes(results: list[NodeValidationResult]) -> None:
         raise DJInvalidDeploymentConfig(
             message="Cannot publish invalid nodes: "
             + ", ".join(result.spec.rendered_name for result in invalid),
-            errors=[error for result in invalid for error in result.errors],
+            errors=[
+                error.model_copy(
+                    update={
+                        "message": f"{result.spec.rendered_name}: {error.message}",
+                    },
+                )
+                for result in invalid
+                for error in result.errors
+            ],
         )
 
 
@@ -625,6 +633,20 @@ class NodeSpecBulkValidator:
                 ]
                 if err is not None
             ]
+        # Copied dependencies come from database parents, so every name must
+        # resolve. Parsed queries check existence during SQL validation; their
+        # preliminary name graph can also contain namespace prefixes.
+        missing_parents = sorted(
+            set(self.context.node_graph.get(spec.rendered_name, []))
+            - self.context.dependency_nodes.keys(),
+        )
+        if missing_parents:
+            errors.append(
+                DJError(
+                    code=ErrorCode.MISSING_PARENT,
+                    message=f"References missing parent node(s) {', '.join(missing_parents)}",
+                ),
+            )
         return NodeValidationResult(
             spec=spec,
             status=NodeStatus.INVALID
@@ -805,7 +827,7 @@ class NodeSpecBulkValidator:
     def _check_inferred_columns(self, columns: list[ColumnSpec]) -> DJError | None:
         """Check that inferred columns are not empty"""
         if not columns:
-            return DJError(  # pragma: no cover
+            return DJError(
                 code=ErrorCode.INVALID_SQL_QUERY,
                 message="No columns could be inferred from the SQL query.",
             )

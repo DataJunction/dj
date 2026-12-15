@@ -5,6 +5,7 @@ Unit tests for DeploymentOrchestrator
 from datetime import UTC, date
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
@@ -2927,6 +2928,51 @@ async def test_validate_single_cube_with_invalid_metric(
     assert invalid_metric in result._cube_validation_data.metric_nodes
     # No valid metric columns could be extracted (all metrics were INVALID)
     assert result._cube_validation_data.metric_columns == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["draft", "published"])
+async def test_cube_with_invalid_metric_respects_publication_mode(
+    client,
+    session,
+    current_user,
+    mode,
+):
+    """Published cubes reject invalid metrics; drafts preserve the dependency."""
+    metric_name = "default.num_repair_orders"
+    metric = await Node.get_by_name(session, metric_name)
+    metric.current.status = NodeStatus.INVALID
+    await session.commit()
+
+    namespace = "cube_invalid_metric"
+    orchestrator = DeploymentOrchestrator(
+        deployment_spec=DeploymentSpec(
+            namespace=namespace,
+            nodes=[
+                CubeSpec(name="cube", metrics=[metric_name], dimensions=[], mode=mode),
+            ],
+        ),
+        deployment_id=str(uuid4()),
+        session=session,
+        context=DeploymentContext(current_user=current_user),
+    )
+    if mode == "published":
+        with pytest.raises(DJInvalidDeploymentConfig) as exc:
+            await orchestrator.execute()
+        assert any(
+            error.code == ErrorCode.INVALID_CUBE and metric_name in error.message
+            for error in exc.value.errors
+        )
+        saved = await session.scalar(
+            select(Node).where(Node.name == f"{namespace}.cube"),
+        )
+        assert saved is None
+    else:
+        await orchestrator.execute()
+        saved = await Node.get_by_name(session, f"{namespace}.cube")
+        assert saved.current.mode.value == "draft"
+        assert saved.current.status == NodeStatus.INVALID
+        assert metric_name in [parent.name for parent in saved.current.parents]
 
 
 @pytest.mark.asyncio

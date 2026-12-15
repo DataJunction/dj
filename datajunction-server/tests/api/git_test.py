@@ -4847,6 +4847,11 @@ async def test_branch_copy_validates_all_specs_match(
         copied_node = await Node.get_by_name(session, copied_name, options=options)
         assert copied_node is not None, f"Copied node {copied_name} not found"
         copied_spec = await copied_node.to_spec(session)
+        if node_type == "metric":
+            # Exclusion from YAML must not discard the in-memory copy metadata.
+            assert "columns" not in original_spec.model_dump()
+            assert copied_spec.columns
+            assert copied_node.current.status == "valid"
 
         # Compare specs with namespace transformation
         _assert_specs_equivalent(
