@@ -34,8 +34,8 @@ from datajunction_server.api.graphql.dataloaders import (
     create_node_by_name_loader,
     create_node_with_fields_loader,
 )
-from datajunction_server.api.graphql.fast_response import FastResponder, RootField
-from datajunction_server.api.graphql.planner import plan_page, precheck_page
+from datajunction_server.api.graphql.response_builder import ResponseBuilder, RootField
+from datajunction_server.api.graphql.sql_planner import plan_page, precheck_page
 from datajunction_server.api.graphql.queries.catalogs import list_catalogs
 from datajunction_server.api.graphql.queries.collections import list_collections
 from datajunction_server.api.graphql.queries.dag import (
@@ -432,15 +432,15 @@ def _cacheable_request(data: GraphQLRequestData) -> CacheableRequest | None:
     )
 
 
-class _FastResult(ExecutionResult):
-    """An execution result built by the fast path."""
+class _BuiltResult(ExecutionResult):
+    """An execution result built by the response builder."""
 
 
-class _FastData(dict):
-    """A response body built by the fast path."""
+class _BuiltData(dict):
+    """A response body built by the response builder."""
 
 
-fast_responder = FastResponder(
+response_builder = ResponseBuilder(
     schema._schema,
     {
         "findNodesPaginated": RootField(
@@ -490,9 +490,9 @@ class CachingGraphQLRouter(GraphQLRouter):
             and isinstance(context, dict)
         )
         if servable:
-            result = await fast_responder.serve(request_data, context)
+            result = await response_builder.serve(request_data, context)
             if result is not None:
-                return _FastResult(result.data, None)
+                return _BuiltResult(result.data, None)
         return await super().execute_operation(
             request,
             request_adapter,
@@ -503,12 +503,12 @@ class CachingGraphQLRouter(GraphQLRouter):
         )
 
     async def process_result(self, request, result):  # type: ignore[no-untyped-def]
-        if isinstance(result, _FastResult):
-            return _FastData(data=result.data)
+        if isinstance(result, _BuiltResult):
+            return _BuiltData(data=result.data)
         return await super().process_result(request, result)
 
     def encode_json(self, data):  # type: ignore[no-untyped-def]
-        if isinstance(data, _FastData):
+        if isinstance(data, _BuiltData):
             try:
                 return orjson.dumps(data)
             except TypeError:

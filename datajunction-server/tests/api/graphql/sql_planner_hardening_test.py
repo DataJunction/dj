@@ -1,6 +1,6 @@
 """
-Edge-case parity (ORM path vs planner vs fast path), ordering contracts, generated
-code safety, and guards against schema drift for the query planner.
+Edge-case parity (ORM path vs SQL planner vs response builder), ordering contracts, generated
+code safety, and guards against schema drift for the SQL planner.
 """
 
 import json
@@ -18,12 +18,12 @@ from sqlalchemy.orm import InstrumentedAttribute
 from strawberry.http import GraphQLRequestData
 
 from datajunction_server.api.graphql import main as graphql_main
-from datajunction_server.api.graphql import planner as planner_module
-from datajunction_server.api.graphql.fast_response import (
-    FastResponder,
+from datajunction_server.api.graphql import sql_planner as sql_planner_module
+from datajunction_server.api.graphql.response_builder import (
+    ResponseBuilder,
     _Compiler,
 )
-from datajunction_server.api.graphql.planner import (
+from datajunction_server.api.graphql.sql_planner import (
     CATALOG,
     COLUMN,
     DIMENSION_LINK,
@@ -39,17 +39,23 @@ from datajunction_server.database.base import Base
 from datajunction_server.utils import get_settings
 from datajunction_server.models.node import NodeCursor
 
-from .fast_response_test import (
+from .response_builder_test import (
     NODE as NODE_SPEC,
 )
-from .fast_response_test import (
+from .response_builder_test import (
     canonical,
-    fast,
+    with_builder,
     post,
 )
-from .planner_test import INDEXER_QUERY, graphql, planner, seeded, settings_override  # noqa: F401
+from .sql_planner_test import (  # noqa: F401
+    INDEXER_QUERY,
+    graphql,
+    seeded,
+    settings_override,
+    sql_planner,
+)
 
-responder = graphql_main.fast_responder
+builder = graphql_main.response_builder
 
 
 def full_selection(spec) -> str:
@@ -91,20 +97,20 @@ def unordered_sets(response) -> str:
 
 
 async def three_ways(client: AsyncClient, query: str, variables: dict | None = None):
-    """Run on the ORM path, the planner, and the fast path; all must agree."""
-    with planner(False):
+    """Run on the ORM path, the SQL planner, and the response builder; all must agree."""
+    with sql_planner(False):
         orm = await post(client, query, variables)
     with settings_override(
-        graphql_query_planner=True,
-        graphql_fast_response=False,
+        graphql_sql_planner=True,
+        graphql_response_builder=False,
     ):
         planned = await post(client, query, variables)
-    served = responder.served
-    with fast(True):
+    served = builder.served
+    with with_builder(True):
         quick = await post(client, query, variables)
     assert unordered_sets(planned) == unordered_sets(orm)
     assert unordered_sets(quick) == unordered_sets(orm)
-    return orm, responder.served - served
+    return orm, builder.served - served
 
 
 async def walk(client: AsyncClient, limit: int, query: str = FULL_QUERY):
@@ -274,7 +280,7 @@ async def nasty(seeded: AsyncClient, session: AsyncSession):  # noqa: F811
 
 @pytest.mark.asyncio
 async def test_edge_cases_agree_on_all_paths(nasty) -> None:
-    """Awkward data gives the same JSON on the ORM path, planner and fast path."""
+    """Awkward data gives the same JSON on the ORM path, SQL planner and response builder."""
     client, marks = nasty
     orm, served = await three_ways(client, FULL_QUERY, {"limit": 500})
     assert served == 1
@@ -315,7 +321,7 @@ async def test_ordering_contracts(nasty, session: AsyncSession) -> None:
     """
     Columns follow ``order`` (ids break ties) and dimension links follow id, as
     the ORM relationships declare. Owners and tags have no ORM ordering, so the
-    planner declares none either; they are compared as sets.
+    SQL planner declares none either; they are compared as sets.
     """
     client, marks = nasty
     for name, expected_owner_count in (("default.dispatcher", 3),):
@@ -429,7 +435,7 @@ async def test_invalid_documents_never_reach_code_generation(
         "{ findNodesPaginated(limit: 3) { edges { node { name } } } } { listTagTypes }",
     ]
     with (
-        fast(True),
+        with_builder(True),
         mock.patch.object(
             _Compiler,
             "__init__",
@@ -444,9 +450,9 @@ async def test_invalid_documents_never_reach_code_generation(
 def test_cache_is_bounded_and_keyed_by_everything_that_matters() -> None:
     """Entries are bounded by count and size; the key has query, operation and schema."""
     schema = graphql_main.schema._schema
-    root = graphql_main.fast_responder.roots["findNodesPaginated"]
-    one = FastResponder(schema, {"findNodesPaginated": root})
-    two = FastResponder(schema, {})
+    root = graphql_main.response_builder.roots["findNodesPaginated"]
+    one = ResponseBuilder(schema, {"findNodesPaginated": root})
+    two = ResponseBuilder(schema, {})
     query = "{ findNodesPaginated(limit: 3) { edges { node { name } } } }"
     assert not isinstance(one.compiled(query, None), str)
     assert two.compiled(query, None) == "root_field"  # separate caches and roots
@@ -458,12 +464,12 @@ def test_cache_is_bounded_and_keyed_by_everything_that_matters() -> None:
     assert one.compiled("{" + " " * 40_000 + "__typename }", None) == "query_too_large"
     wide = "{ findNodesPaginated(limit: 3) { edges { node { name } } } }"
     with mock.patch(
-        "datajunction_server.api.graphql.fast_response._MAX_SOURCE_CHARS",
+        "datajunction_server.api.graphql.response_builder._MAX_SOURCE_CHARS",
         10,
     ):
         assert one.compiled(wide + " ", None) == "source_too_large"
     with mock.patch(
-        "datajunction_server.api.graphql.fast_response._Compiler.build",
+        "datajunction_server.api.graphql.response_builder._Compiler.build",
         side_effect=ValueError("boom"),
     ):
         assert one.compiled(wide + "  ", None) == "compile_error"
@@ -482,7 +488,7 @@ GRAPHQL_TYPES = {
     "NodeName": DIMENSION_NODE,
 }
 
-# GraphQL fields the planner knowingly does not serve (the ORM path does). A new
+# GraphQL fields the SQL planner knowingly does not serve (the ORM path does). A new
 # field must be added here or declared, so the decision is explicit.
 DECLINED = {
     "Node": {"revisions", "edited_by"},
@@ -560,7 +566,7 @@ def test_every_graphql_field_is_declared_or_explicitly_declined() -> None:
 
 
 def test_planner_declines_every_declined_field() -> None:
-    """The declined list is not just documentation: the planner really declines them."""
+    """The declined list is not just documentation: the SQL planner really declines them."""
     from strawberry.types.nodes import SelectedField
 
     def info_for(path: list[str]):
@@ -606,8 +612,8 @@ def test_planner_declines_every_declined_field() -> None:
     for type_name, prefix in paths.items():
         for name in DECLINED[type_name]:
             path = [p if p != "{}" else to_camel_case(name) for p in prefix]
-            with pytest.raises(planner_module.Decline):
-                planner_module.plan_page(info_for(path))
+            with pytest.raises(sql_planner_module.Decline):
+                sql_planner_module.plan_page(info_for(path))
 
 
 def selection_of(text: str):
@@ -634,7 +640,7 @@ def test_compiler_declines_what_validation_would_normally_stop() -> None:
 
 
 @pytest.mark.asyncio
-async def test_other_protocols_skip_the_fast_path() -> None:
+async def test_other_protocols_skip_the_response_builder() -> None:
     """Only plain HTTP requests are served; others go to Strawberry."""
     data = GraphQLRequestData(
         query=INDEXER_QUERY,
@@ -644,7 +650,7 @@ async def test_other_protocols_skip_the_fast_path() -> None:
         protocol="multipart-subscription",
     )
     with (
-        mock.patch.object(responder, "serve") as serve,
+        mock.patch.object(builder, "serve") as serve,
         mock.patch(
             "strawberry.fastapi.router.GraphQLRouter.execute_operation",
             mock.AsyncMock(return_value="streamed"),
@@ -673,9 +679,9 @@ async def test_cursor_for_another_sort_and_empty_pages(
         sort_by="name",
         sort_value="v:a",
     ).encode()
-    with planner(False):
+    with sql_planner(False):
         expected = await post(seeded, INDEXER_QUERY, {"after": other_sort})
-    with fast(True):
+    with with_builder(True):
         actual = await post(seeded, INDEXER_QUERY, {"after": other_sort})
     assert "errors" in expected.json()
     assert canonical(actual) == canonical(expected)
@@ -695,21 +701,21 @@ async def test_serve_declines_without_a_query_or_for_a_late_planner_decline(
         "settings": get_settings(),
         "request": mock.Mock(headers={}),
     }
-    with fast(True):
+    with with_builder(True):
         no_query = SimpleNamespace(query=None, operation_name=None, variables=None)
-        assert await responder.serve(no_query, context) is None
+        assert await builder.serve(no_query, context) is None
         data = SimpleNamespace(query=INDEXER_QUERY, operation_name=None, variables={})
-        root = responder.roots["findNodesPaginated"]
+        root = builder.roots["findNodesPaginated"]
         orm_like = SimpleNamespace(edges=[SimpleNamespace(node=object())])
         with mock.patch.object(root, "resolver", mock.AsyncMock(return_value=orm_like)):
-            assert await responder.serve(data, context) is None
+            assert await builder.serve(data, context) is None
 
 
 def test_non_query_operations_are_declined() -> None:
     """Only queries are compiled, even if validation were to let others through."""
-    fresh = FastResponder(graphql_main.schema._schema, responder.roots)
+    fresh = ResponseBuilder(graphql_main.schema._schema, builder.roots)
     with mock.patch(
-        "datajunction_server.api.graphql.fast_response.validate_document",
+        "datajunction_server.api.graphql.response_builder.validate_document",
         return_value=[],
     ):
         assert fresh.compiled("mutation { listTagTypes }", None) == "not_a_query"

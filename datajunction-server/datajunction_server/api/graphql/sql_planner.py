@@ -1,5 +1,5 @@
 """
-SPIKE (prototype): a selection-set-driven query planner for ``findNodesPaginated``.
+SPIKE (prototype): a selection-set-driven SQL planner for ``findNodesPaginated``.
 
 The SQL issued is a pure function of the selection set: one main statement that
 selects only the requested columns (to-one fields are joins), plus one keyed
@@ -7,7 +7,7 @@ statement per to-many field (``WHERE parent_key = ANY(:page_ids)``), nested
 recursively. Rows are returned as plain objects, never ORM entities, so lazy
 loads and shared-session partial loads cannot happen.
 
-The planner declines (returns ``None``) for anything it does not declare, and
+The SQL planner declines (returns ``None``) for anything it does not declare, and
 the caller falls back to the existing ORM path unchanged.
 """
 
@@ -25,7 +25,7 @@ from sqlalchemy.sql import Select
 from strawberry.types import Info
 from strawberry.types.nodes import FragmentSpread, InlineFragment
 
-from datajunction_server.api.graphql.rollout import count, planner_enabled, timer
+from datajunction_server.api.graphql.flags import count, sql_planner_enabled, timer
 from datajunction_server.api.graphql.utils import (
     _merge_fields,
     convert_camel_case,
@@ -116,7 +116,7 @@ class FieldType:
     to_many: dict[str, ToMany] = field(default_factory=dict)
     derived: dict[str, Derived] = field(default_factory=dict)
     loaded: dict[str, Loaded] = field(default_factory=dict)
-    # Attributes the existing resolvers read that the planner never fetches.
+    # Attributes the existing resolvers read that the SQL planner never fetches.
     defaults: dict[str, Any] = field(default_factory=dict)
     finish: Callable[[PlannedRow], None] | None = None
 
@@ -606,7 +606,7 @@ def precheck_page(
     unsupported: dict[str, Any],
 ) -> tuple[PagePlan, NodeCursor | None]:
     """
-    Everything that can make the planner decline, decided before any query runs:
+    Everything that can make the SQL planner decline, decided before any query runs:
     unsupported arguments, a cursor it cannot use, and the selection set.
     """
     if any(unsupported.values()):
@@ -633,17 +633,17 @@ async def find_nodes_planned(
     unsupported: dict[str, Any],
 ) -> list[PlannedRow] | None:
     """
-    Fetch a page of nodes via the planner, or return ``None`` to decline so the
-    caller uses the ORM path. ``unsupported`` holds the arguments the planner
+    Fetch a page of nodes via the SQL planner, or return ``None`` to decline so the
+    caller uses the ORM path. ``unsupported`` holds the arguments the SQL planner
     cannot honour; any truthy value declines.
     """
-    if not planner_enabled(info.context):
+    if not sql_planner_enabled(info.context):
         return None
     try:
         plan, cursor = precheck_page(info, after, unsupported)
     except Decline as reason:
-        logger.debug("graphql planner declined: %s", reason)
-        count("dj.graphql.planner", result="declined", reason=reason.reason)
+        logger.debug("graphql SQL planner declined: %s", reason)
+        count("dj.graphql.sql_planner", result="declined", reason=reason.reason)
         return None
 
     start = time.monotonic()
@@ -661,8 +661,8 @@ async def find_nodes_planned(
 
                 await _attach_git_info(info, nodes)  # type: ignore[arg-type]
     except Exception:
-        count("dj.graphql.planner", result="errored")
+        count("dj.graphql.sql_planner", result="errored")
         raise
-    count("dj.graphql.planner", result="served")
-    timer("dj.graphql.planner_ms", (time.monotonic() - start) * 1000)
+    count("dj.graphql.sql_planner", result="served")
+    timer("dj.graphql.sql_planner_ms", (time.monotonic() - start) * 1000)
     return nodes

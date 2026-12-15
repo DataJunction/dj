@@ -1,5 +1,5 @@
 """
-Tests for the selection-set query planner behind ``findNodesPaginated``.
+Tests for the selection-set SQL planner behind ``findNodesPaginated``.
 """
 
 from contextlib import contextmanager
@@ -15,7 +15,7 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from datajunction_server.api.graphql.planner import plan_page
+from datajunction_server.api.graphql.sql_planner import plan_page
 from datajunction_server.api.graphql.queries import nodes as nodes_queries
 from datajunction_server.database.namespace import NodeNamespace
 from datajunction_server.database.node import Node, NodeRevision
@@ -68,11 +68,11 @@ def settings_override(**values):
             setattr(settings, key, value)
 
 
-def planner(enabled: bool):
-    """Switch the planner on or off."""
+def sql_planner(enabled: bool):
+    """Switch the SQL planner on or off."""
     return settings_override(
-        graphql_query_planner=enabled,
-        graphql_fast_response=False,
+        graphql_sql_planner=enabled,
+        graphql_response_builder=False,
     )
 
 
@@ -113,10 +113,10 @@ async def graphql(client: AsyncClient, query: str, variables: dict | None = None
 
 
 async def both_paths(client, query, variables=None):
-    """Run a query on the ORM path and on the planner path."""
-    with planner(False):
+    """Run a query on the ORM path and on the SQL planner path."""
+    with sql_planner(False):
         orm = await graphql(client, query, variables)
-    with planner(True):
+    with sql_planner(True):
         planned = await graphql(client, query, variables)
     return orm, planned
 
@@ -238,7 +238,7 @@ async def test_planner_matches_orm_path_for_more_fields(seeded: AsyncClient) -> 
 @pytest.mark.asyncio
 async def test_planner_statement_count(seeded: AsyncClient) -> None:
     """One main statement plus one keyed statement per to-many field."""
-    with planner(True), captured_statements() as statements:
+    with sql_planner(True), captured_statements() as statements:
         data = await graphql(seeded, INDEXER_QUERY, {"limit": 100})
     assert data["data"]["findNodesPaginated"]["edges"]
 
@@ -263,7 +263,7 @@ async def test_planner_statement_count_follows_selection(
         name createdBy { username } current { displayName catalog { name } }
     } } } }
     """
-    with planner(True), captured_statements() as statements:
+    with sql_planner(True), captured_statements() as statements:
         data = await graphql(seeded, query)
     assert data["data"]["findNodesPaginated"]["edges"]
     assert len(data_statements(statements)) == 1
@@ -332,7 +332,7 @@ async def test_planner_main_sql_snapshot() -> None:
 @pytest.mark.parametrize(
     "query,variables",
     [
-        # A selection the planner has no declaration for.
+        # A selection the SQL planner has no declaration for.
         (
             "{ findNodesPaginated(limit: 5) { edges { node { name current { query } } } } }",
             None,
@@ -372,11 +372,11 @@ async def test_planner_falls_back(
     variables: dict | None,
 ) -> None:
     """Unsupported selections and arguments return the ORM path's result."""
-    with planner(False):
+    with sql_planner(False):
         expected = await graphql(seeded, query, variables)
     assert "errors" not in expected
     with (
-        planner(True),
+        sql_planner(True),
         mock.patch.object(
             nodes_queries,
             "find_nodes_by",
@@ -392,9 +392,9 @@ async def test_planner_falls_back(
 async def test_planner_is_used_when_supported_and_switchable(
     seeded: AsyncClient,
 ) -> None:
-    """The ORM path is skipped when the planner serves the request, and is the kill switch."""
+    """The ORM path is skipped when the SQL planner serves the request, and is the kill switch."""
     with (
-        planner(True),
+        sql_planner(True),
         mock.patch.object(
             nodes_queries,
             "find_nodes_by",
@@ -404,7 +404,7 @@ async def test_planner_is_used_when_supported_and_switchable(
         await graphql(seeded, INDEXER_QUERY, {"limit": 5})
     assert orm_path.call_count == 0
     with (
-        planner(False),
+        sql_planner(False),
         mock.patch.object(
             nodes_queries,
             "find_nodes_by",
@@ -419,7 +419,7 @@ async def crawl(client, enabled_per_page, limit=7):
     """Follow endCursor, choosing the path per page; return pages of names."""
     pages, cursors, after = [], [], None
     for enabled in enabled_per_page:
-        with planner(enabled):
+        with sql_planner(enabled):
             data = await graphql(
                 client,
                 INDEXER_QUERY,
@@ -456,7 +456,7 @@ async def test_planner_pagination_visits_every_node_once(seeded: AsyncClient) ->
 
 @pytest.mark.asyncio
 async def test_planner_cursors_work_across_paths(seeded: AsyncClient) -> None:
-    """A crawl can switch between the planner and the ORM path at any page."""
+    """A crawl can switch between the SQL planner and the ORM path at any page."""
     reference, _ = await crawl(seeded, [False] * 100)
     alternating = [i % 2 == 0 for i in range(100)]
     mixed, _ = await crawl(seeded, alternating)

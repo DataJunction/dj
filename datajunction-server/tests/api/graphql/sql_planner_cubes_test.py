@@ -1,5 +1,5 @@
 """
-The planner and fast path for a crawl of cubes: ``current.cubeMetrics{name}`` and
+The SQL planner and response builder for a crawl of cubes: ``current.cubeMetrics{name}`` and
 ``current.cubeDimensions{name}`` must match the ORM path's scalar-only cube path.
 """
 
@@ -11,15 +11,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from datajunction_server.api.graphql import main as graphql_main
 
-from .fast_response_test import canonical, fast, post
-from .planner_hardening_test import three_ways, unordered_sets  # noqa: F401
-from .planner_test import (  # noqa: F401
+from .response_builder_test import canonical, with_builder, post
+from .sql_planner_hardening_test import three_ways, unordered_sets  # noqa: F401
+from .sql_planner_test import (  # noqa: F401
     captured_statements,
     data_statements,
-    planner,
+    sql_planner,
 )
 
-responder = graphql_main.fast_responder
+builder = graphql_main.response_builder
 
 CUBES_QUERY = """
 query Cubes($limit: Int, $after: String) {
@@ -93,10 +93,14 @@ async def cubes(client_with_roads: AsyncClient, session: AsyncSession):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("limit", [1, 2, 500])
 async def test_cubes_crawl_matches_orm_path(cubes: AsyncClient, limit: int) -> None:
-    """Every page of the cubes crawl is identical on the ORM path, planner and fast path."""
+    """Every page of the cubes crawl is identical on the ORM path, SQL planner and response builder."""
     after, seen, pages = None, [], 0
     while True:
-        orm, served = await three_ways(cubes, CUBES_QUERY, {"limit": limit, "after": after})
+        orm, served = await three_ways(
+            cubes,
+            CUBES_QUERY,
+            {"limit": limit, "after": after},
+        )
         assert served == 1
         page = orm.json()["data"]["findNodesPaginated"]
         seen += [e["node"] for e in page["edges"]]
@@ -130,7 +134,9 @@ async def test_cube_fields_on_every_node_type_and_with_columns(
     nodes = [e["node"] for e in orm.json()["data"]["findNodesPaginated"]["edges"]]
     assert any(n["current"]["type"] != "CUBE" for n in nodes)
     assert all(
-        n["current"]["cubeMetrics"] == [] for n in nodes if n["current"]["type"] != "CUBE"
+        n["current"]["cubeMetrics"] == []
+        for n in nodes
+        if n["current"]["type"] != "CUBE"
     )
     no_cubes = """
     { findNodesPaginated(nodeTypes: [SOURCE], limit: 5) { edges { node { name current {
@@ -163,19 +169,19 @@ async def test_other_cube_subfields_are_declined(
         "{ findNodesPaginated(nodeTypes: [CUBE], limit: 5) { edges { node { name "
         f"current {{ {selection} }} }} }} }}"
     )
-    with planner(False):
+    with sql_planner(False):
         expected = await post(cubes, query)
-    served = responder.served
-    with fast(True):
+    served = builder.served
+    with with_builder(True):
         actual = await post(cubes, query)
     assert canonical(actual) == canonical(expected)
-    assert responder.served == served
+    assert builder.served == served
 
 
 @pytest.mark.asyncio
 async def test_cubes_crawl_statement_count(cubes: AsyncClient) -> None:
     """One main statement, one for the cubes' columns, one for their metric elements."""
-    with fast(True), captured_statements() as statements:
+    with with_builder(True), captured_statements() as statements:
         response = await post(cubes, CUBES_QUERY, {"limit": 50})
     assert response.json()["data"]["findNodesPaginated"]["edges"]
     assert len(data_statements(statements)) == 3

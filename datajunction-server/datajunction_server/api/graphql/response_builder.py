@@ -1,9 +1,9 @@
 """
-SPIKE (prototype): answer planner-supported GraphQL queries without running the
+SPIKE (prototype): answer SQL-SQL planner-supported GraphQL queries without running the
 graphql-core executor.
 
 The (already parsed and validated) selection set is compiled once into generated
-Python that turns the planner's ``PlannedRow`` output into the response dict.
+Python that turns the SQL planner's ``PlannedRow`` output into the response dict.
 Anything not supported, and any exception, falls back to the normal executor.
 """
 
@@ -38,25 +38,26 @@ from strawberry.schema.schema import validate_document
 from strawberry.types import ExecutionResult
 from strawberry.types.nodes import SelectedField
 
-from datajunction_server.api.graphql.planner import Decline, PlannedRow
-from datajunction_server.api.graphql.rollout import (
+from datajunction_server.api.graphql.sql_planner import Decline, PlannedRow
+from datajunction_server.api.graphql.flags import (
     count,
-    fast_enabled,
+    response_builder_enabled,
     timer,
 )
 
 logger = logging.getLogger(__name__)
 
-# Fields whose Strawberry resolver only reshapes what the planner fetched.
-_ATTRIBUTE_RESOLVERS = {
+# Bypassed: fields with a custom Strawberry resolver that only reshapes what the SQL
+# planner already attached, so the builder reads the attribute directly.
+_BYPASSED_RESOLVERS = {
     ("NodeRevision", "catalog"),
     ("NodeRevision", "columns"),
     ("NodeRevision", "dimension_links"),
     ("NodeRevision", "cube_metrics"),
     ("NodeRevision", "cube_dimensions"),
 }
-# Fields read differently from ``obj.<python_name>``.
-_READERS = {
+# Custom reads: fields not read as ``obj.<name>``.
+_CUSTOM_READS = {
     ("Node", "git_info"): "getattr(o, '_resolved_git_info', None)",
     ("NodeRevision", "primary_key"): "[c.name for c in o.primary_key()]",
 }
@@ -76,17 +77,17 @@ def _null() -> None:
 
 @dataclass
 class RootField:
-    """A root query field the fast path can serve."""
+    """A root query field the response builder can serve."""
 
     resolver: Callable  # called as resolver(info=..., **kwargs)
-    plan: Callable  # raises ``Decline`` when the planner would not serve the selection
+    plan: Callable  # raises ``Decline`` when the SQL planner would not serve the selection
     precheck: Callable  # raises ``Decline`` for these argument values, before any query
     arguments: dict[str, str]  # GraphQL argument name -> resolver keyword
 
 
 @dataclass
-class FastInfo:
-    """The slice of Strawberry's ``Info`` the resolver and planner read."""
+class BuilderInfo:
+    """The slice of Strawberry's ``Info`` the resolver and SQL planner read."""
 
     context: Any
     selected_fields: list[SelectedField]
@@ -194,11 +195,11 @@ class _Compiler:
             python_name = fdef.extensions["strawberry-definition"].python_name
             ident = (gtype.name, python_name)
             default = getattr(fdef.resolve, "_is_default", False)
-            if not default and ident not in _ATTRIBUTE_RESOLVERS | _READERS.keys():
+            if not default and ident not in _BYPASSED_RESOLVERS | _CUSTOM_READS.keys():
                 raise Decline("custom_resolver", f"{ident}")
             if python_name == "total_count":
                 raise Decline("total_count")
-            reader = _READERS.get(ident, f"o.{python_name}")
+            reader = _CUSTOM_READS.get(ident, f"o.{python_name}")
             lines.append(f"    v{i} = {reader}")
             expr = self.value(fdef.type, f"v{i}", 0, node.selection_set)
             lines.append(f"    r{i} = {expr}")
@@ -218,8 +219,8 @@ class _Compiler:
         return self.namespace["_root"]
 
 
-class FastResponder:
-    """Serves supported operations from planner output; declines everything else."""
+class ResponseBuilder:
+    """Serves supported operations from SQL planner output; declines everything else."""
 
     def __init__(
         self,
@@ -246,10 +247,10 @@ class FastResponder:
             try:
                 self.cache[key] = self._compile(query, operation_name)
             except Decline as reason:
-                logger.debug("graphql fast path declined: %s", reason)
+                logger.debug("graphql response builder declined: %s", reason)
                 self.cache[key] = reason.reason
             except Exception as exc:  # defensive: never fail a request over compiling
-                logger.warning("graphql fast path could not compile: %r", exc)
+                logger.warning("graphql response builder could not compile: %r", exc)
                 self.cache[key] = "compile_error"
         return self.cache[key]
 
@@ -297,7 +298,7 @@ class FastResponder:
         compiler = _Compiler(self.schema, fragments)
         selected = _selected_field(root_node, root_def.type, compiler)
         build = compiler.build(root_def.type, root_node.selection_set)
-        root.plan(FastInfo(context=None, selected_fields=[selected]))
+        root.plan(BuilderInfo(context=None, selected_fields=[selected]))
         return Compiled(
             variable_definitions=tuple(operation.variable_definitions or ()),
             root=root,
@@ -315,7 +316,7 @@ class FastResponder:
 
     async def serve(self, request_data: Any, context: Any) -> ExecutionResult | None:
         """The result, or ``None`` to use the executor. Never raises."""
-        if not fast_enabled(context):
+        if not response_builder_enabled(context):
             return None
         data = await self._serve(request_data, context)
         if data is None:
@@ -326,26 +327,37 @@ class FastResponder:
     async def _serve(self, request_data: Any, context: Any) -> dict | None:
         """The response data, or ``None`` after counting why it was not served."""
         if request_data.query is None:
-            count("dj.graphql.fast", result="declined", reason="no_query")
+            count("dj.graphql.response_builder", result="declined", reason="no_query")
             return None
         compiled = self.compiled(request_data.query, request_data.operation_name)
         if isinstance(compiled, str):
-            count("dj.graphql.fast", result="declined", reason=compiled)
+            count("dj.graphql.response_builder", result="declined", reason=compiled)
             return None
         try:
             data = await self._run(compiled, request_data.variables or {}, context)
         except Decline as reason:
-            logger.debug("graphql fast path fell back: %s", reason)
-            count("dj.graphql.fast", result="fallback", reason=reason.reason)
+            logger.debug("graphql response builder fell back: %s", reason)
+            count(
+                "dj.graphql.response_builder",
+                result="fallback",
+                reason=reason.reason,
+            )
             return None
         except NullViolation:
-            count("dj.graphql.fast", result="fallback", reason="null_violation")
+            count(
+                "dj.graphql.response_builder",
+                result="fallback",
+                reason="null_violation",
+            )
             return None
         except Exception as exc:
-            logger.warning("graphql fast path failed, using the executor: %r", exc)
-            count("dj.graphql.fast", result="fallback", reason="exception")
+            logger.warning(
+                "graphql response builder failed, using the executor: %r",
+                exc,
+            )
+            count("dj.graphql.response_builder", result="fallback", reason="exception")
             return None
-        count("dj.graphql.fast", result="served")
+        count("dj.graphql.response_builder", result="served")
         return data
 
     async def _run(self, compiled: Compiled, variables: dict, context: Any) -> dict:
@@ -363,18 +375,18 @@ class FastResponder:
             for name in compiled.argument_names
             if name in values
         }
-        info = FastInfo(context=context, selected_fields=[compiled.selected])
+        info = BuilderInfo(context=context, selected_fields=[compiled.selected])
         # Decide declines before the resolver runs, so a fallback repeats no work.
         compiled.root.precheck(info, kwargs)
         start = time.monotonic()
         result = await compiled.root.resolver(info=info, **kwargs)
-        # The resolver falls back to ORM objects if the planner switched off meanwhile.
+        # The resolver falls back to ORM objects if the SQL planner switched off meanwhile.
         edges = getattr(result, "edges", None)
         if edges and not isinstance(edges[0].node, PlannedRow):
             raise Decline("planner_declined")
         built = time.monotonic()
         data = {compiled.response_key: compiled.build(result)}
-        timer("dj.graphql.fast_build_ms", (time.monotonic() - built) * 1000)
+        timer("dj.graphql.response_builder_ms", (time.monotonic() - built) * 1000)
         elapsed = (time.monotonic() - start) * 1000
         if elapsed >= self.slow_ms:
             logger.warning(
@@ -386,7 +398,7 @@ class FastResponder:
 
 
 def _selected_field(node: FieldNode, gtype, compiler: _Compiler) -> SelectedField:
-    """Build the planner's view of ``node`` from the flattened selection."""
+    """Build the SQL planner's view of ``node`` from the flattened selection."""
     named = get_nullable_type(gtype)
     while is_list_type(named):
         named = get_nullable_type(named.of_type)

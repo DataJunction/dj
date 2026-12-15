@@ -10,7 +10,7 @@ import strawberry
 from strawberry.scalars import JSON
 from strawberry.types import Info
 
-from datajunction_server.api.graphql.planner import find_nodes_planned
+from datajunction_server.api.graphql.sql_planner import find_nodes_planned
 from datajunction_server.api.graphql.resolvers.nodes import (
     count_nodes_by,
     count_nodes_grouped,
@@ -434,7 +434,7 @@ async def find_nodes_paginated(
         else None
     )
 
-    # Selection-driven planner (prototype); ``None`` means it declined.
+    # Selection-driven SQL planner (prototype); ``None`` means it declined.
     nodes_list: list[Any] | None = await find_nodes_planned(
         info,
         limit=limit + 1,
