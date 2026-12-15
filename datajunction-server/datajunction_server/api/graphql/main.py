@@ -88,10 +88,7 @@ from datajunction_server.utils import get_session, get_settings
 
 from cross_web import HTTPException
 
-try:  # optional: faster JSON for fast-path responses
-    import orjson
-except ImportError:  # pragma: no cover
-    orjson = None  # type: ignore[assignment]
+import orjson
 
 logger = logging.getLogger(__name__)
 _warned_unshared: set[type] = set()
@@ -528,8 +525,12 @@ class CachingGraphQLRouter(GraphQLRouter):
         return await super().process_result(request, result)
 
     def encode_json(self, data):  # type: ignore[no-untyped-def]
-        if isinstance(data, _FastData) and orjson is not None:
-            return orjson.dumps(data)
+        if isinstance(data, _FastData):
+            try:
+                return orjson.dumps(data)
+            except TypeError:
+                # orjson refuses what json can write, such as integers beyond 64 bits.
+                pass
         return super().encode_json(data)
 
     async def run(self, request, context=UNSET, root_value=UNSET):  # type: ignore[no-untyped-def]

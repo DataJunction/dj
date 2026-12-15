@@ -319,7 +319,7 @@ async def test_planner_main_sql_snapshot() -> None:
         "noderevision.display_name AS current__display_name, "
         "catalog.id AS current__catalog__key, catalog.name AS current__catalog__name \n"
         "FROM node LEFT OUTER JOIN users ON users.id = node.created_by_id "
-        "LEFT OUTER JOIN noderevision ON noderevision.node_id = node.id "
+        "JOIN noderevision ON noderevision.node_id = node.id "
         "AND noderevision.version = node.current_version "
         "LEFT OUTER JOIN catalog ON catalog.id = noderevision.catalog_id \n"
         "WHERE node.deactivated_at IS NULL "

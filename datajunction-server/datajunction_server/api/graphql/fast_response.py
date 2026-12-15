@@ -282,8 +282,8 @@ class FastResponder:
             if len(matching) != 1:
                 raise Decline("operation_not_found")
             operation = matching[0]
-        if operation.operation != OperationType.QUERY:  # pragma: no cover
-            raise Decline("not_a_query")  # the schema has no mutations or subscriptions
+        if operation.operation != OperationType.QUERY:
+            raise Decline("not_a_query")
         fragments = {
             d.name.value: d
             for d in document.definitions
@@ -377,7 +377,7 @@ class FastResponder:
         result = await compiled.root.resolver(info=info, **kwargs)
         # The resolver falls back to ORM objects if the planner switched off meanwhile.
         edges = getattr(result, "edges", None)
-        if edges and not isinstance(edges[0].node, PlannedRow):  # pragma: no cover
+        if edges and not isinstance(edges[0].node, PlannedRow):
             raise Decline("planner_declined")
         built = time.monotonic()
         data = {compiled.response_key: compiled.build(result)}

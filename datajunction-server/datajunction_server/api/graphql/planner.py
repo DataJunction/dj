@@ -240,6 +240,12 @@ REVISION = FieldType(
     finish=_set_primary_key,
 )
 
+# The same join the ORM's ``Node.current`` relationship uses.
+CURRENT_REVISION = sa.and_(
+    NodeRevision.node_id == Node.id,
+    NodeRevision.version == Node.current_version,
+)
+
 NODE = FieldType(
     key=Node.id,
     scalars={
@@ -253,28 +259,33 @@ NODE = FieldType(
     },
     to_one={
         "created_by": ToOne(User, User.id == Node.created_by_id, USER),
-        # The same join the ORM's ``Node.current`` relationship uses.
         "current": ToOne(
             NodeRevision,
-            sa.and_(
-                NodeRevision.node_id == Node.id,
-                NodeRevision.version == Node.current_version,
-            ),
+            CURRENT_REVISION,
             REVISION,
+            outer=False,  # like the ORM path, nodes without a current revision are skipped
         ),
     },
     to_many={
+        # No ORM ordering exists for owners and tags. Selecting from ``node``, as the
+        # ORM's loader does, gives the same plan and so the same incidental order.
         "owners": ToMany(
             USER,
-            root=NodeOwner,
-            child_key=NodeOwner.node_id,
-            joins=((User, User.id == NodeOwner.user_id),),
+            root=Node,
+            child_key=Node.id,
+            joins=(
+                (NodeOwner, NodeOwner.node_id == Node.id),
+                (User, User.id == NodeOwner.user_id),
+            ),
         ),
         "tags": ToMany(
             TAG,
-            root=TagNodeRelationship,
-            child_key=TagNodeRelationship.node_id,
-            joins=((Tag, Tag.id == TagNodeRelationship.tag_id),),
+            root=Node,
+            child_key=Node.id,
+            joins=(
+                (TagNodeRelationship, TagNodeRelationship.node_id == Node.id),
+                (Tag, Tag.id == TagNodeRelationship.tag_id),
+            ),
         ),
     },
     # Resolved at the list level by the existing git-info loader.
@@ -449,6 +460,8 @@ class PagePlan:
         _layout(self.node, cols)
         stmt = sa.select(*cols).select_from(Node)
         stmt = _join_ones(stmt, self.node)
+        if not any(name == "current" for name, _, _ in self.node.ones):
+            stmt = stmt.join(NodeRevision, CURRENT_REVISION)  # skip nodes without one
         stmt = stmt.where(Node.deactivated_at.is_(None))
         if namespace:
             stmt = stmt.where(
