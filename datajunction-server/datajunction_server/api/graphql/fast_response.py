@@ -7,11 +7,8 @@ Python that turns the planner's ``PlannedRow`` output into the response dict.
 Anything not supported, and any exception, falls back to the normal executor.
 """
 
-import asyncio
-import hashlib
 import logging
 import time
-from itertools import zip_longest
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -43,7 +40,6 @@ from strawberry.types.nodes import SelectedField
 
 from datajunction_server.api.graphql.planner import Decline, PlannedRow
 from datajunction_server.api.graphql.rollout import (
-    caller_name,
     count,
     fast_enabled,
     timer,
@@ -230,19 +226,14 @@ class FastResponder:
         schema: GraphQLSchema,
         roots: dict[str, RootField],
         slow_ms: float = 500.0,
-        shadow_context: Callable[[Any], Any] | None = None,
-        max_shadows: int = 4,
     ):
         self.schema = schema
         self.roots = roots
         self.slow_ms = slow_ms
-        self.shadow_context = shadow_context or (lambda context: context)
-        self.max_shadows = max_shadows
         # Compiled operations, or the decline reason. Bounded in entries, and per
         # entry by the query and generated-source limits.
         self.cache: dict[tuple, Compiled | str] = {}
         self.served = 0
-        self._shadows: set[asyncio.Task] = set()
 
     # -- compile ------------------------------------------------------------------
 
@@ -326,35 +317,35 @@ class FastResponder:
         """The result, or ``None`` to use the executor. Never raises."""
         if not fast_enabled(context):
             return None
-        data = await self._serve(request_data, context, "dj.graphql.fast")
+        data = await self._serve(request_data, context)
         if data is None:
             return None
         self.served += 1
         return ExecutionResult(data=data, errors=None)
 
-    async def _serve(self, request_data: Any, context: Any, metric: str) -> dict | None:
+    async def _serve(self, request_data: Any, context: Any) -> dict | None:
         """The response data, or ``None`` after counting why it was not served."""
         if request_data.query is None:
-            count(metric, result="declined", reason="no_query")
+            count("dj.graphql.fast", result="declined", reason="no_query")
             return None
         compiled = self.compiled(request_data.query, request_data.operation_name)
         if isinstance(compiled, str):
-            count(metric, result="declined", reason=compiled)
+            count("dj.graphql.fast", result="declined", reason=compiled)
             return None
         try:
             data = await self._run(compiled, request_data.variables or {}, context)
         except Decline as reason:
             logger.debug("graphql fast path fell back: %s", reason)
-            count(metric, result="fallback", reason=reason.reason)
+            count("dj.graphql.fast", result="fallback", reason=reason.reason)
             return None
         except NullViolation:
-            count(metric, result="fallback", reason="null_violation")
+            count("dj.graphql.fast", result="fallback", reason="null_violation")
             return None
         except Exception as exc:
             logger.warning("graphql fast path failed, using the executor: %r", exc)
-            count(metric, result="fallback", reason="exception")
+            count("dj.graphql.fast", result="fallback", reason="exception")
             return None
-        count(metric, result="served")
+        count("dj.graphql.fast", result="served")
         return data
 
     async def _run(self, compiled: Compiled, variables: dict, context: Any) -> dict:
@@ -392,75 +383,6 @@ class FastResponder:
                 elapsed,
             )
         return data
-
-    # -- shadow -------------------------------------------------------------------
-
-    def shadow(self, request_data: Any, context: Any, expected: dict) -> None:
-        """
-        Compare the fast path's data with ``expected`` (what the executor served)
-        in the background. Never delays or changes the response, never raises.
-        """
-        if len(self._shadows) >= self.max_shadows:
-            count("dj.graphql.fast_shadow", result="skipped", reason="busy")
-            return
-        task = asyncio.get_running_loop().create_task(
-            self._shadow(request_data, context, expected),
-        )
-        self._shadows.add(task)
-        task.add_done_callback(self._shadows.discard)
-
-    async def drain_shadows(self) -> None:
-        """Wait for in-flight shadow comparisons (tests)."""
-        if self._shadows:
-            await asyncio.gather(*self._shadows)
-
-    async def _shadow(self, request_data: Any, context: Any, expected: dict) -> None:
-        try:
-            shadow_context = self.shadow_context(context)
-            data = await self._serve(
-                request_data, shadow_context, "dj.graphql.fast_shadow_run",
-            )
-            if data is None:
-                count("dj.graphql.fast_shadow", result="skipped", reason="not_served")
-                return
-            diff = first_difference(expected, data)
-            if diff is None:
-                count("dj.graphql.fast_shadow", result="match")
-                return
-            count("dj.graphql.fast_shadow", result="mismatch")
-            logger.warning(
-                "[GQL] fast_shadow_mismatch operation=%s caller=%s path=%s",
-                hashlib.sha256(request_data.query.encode()).hexdigest()[:12],
-                caller_name(context),
-                diff[:200],
-            )
-        except Exception as exc:  # shadow must never surface anywhere
-            count("dj.graphql.fast_shadow", result="error")
-            logger.warning("graphql fast path shadow failed: %r", exc)
-
-
-def first_difference(expected: Any, actual: Any, path: str = "$") -> str | None:
-    """The JSON path of the first difference, key order included; ``None`` if equal."""
-    if isinstance(expected, dict) and isinstance(actual, dict):
-        for left, right in zip_longest(expected, actual):
-            if left != right:
-                return f"{path}.{left if left is not None else right}#key"
-        for key, value in expected.items():
-            found = first_difference(value, actual[key], f"{path}.{key}")
-            if found:
-                return found
-        return None
-    if isinstance(expected, list) and isinstance(actual, list):
-        if len(expected) != len(actual):
-            return f"{path}#length"
-        for index, (left, right) in enumerate(zip(expected, actual, strict=True)):
-            found = first_difference(left, right, f"{path}[{index}]")
-            if found:
-                return found
-        return None
-    if type(expected) is not type(actual) or expected != actual:
-        return path
-    return None
 
 
 def _selected_field(node: FieldNode, gtype, compiler: _Compiler) -> SelectedField:

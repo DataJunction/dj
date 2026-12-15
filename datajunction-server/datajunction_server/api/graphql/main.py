@@ -5,7 +5,6 @@ import hashlib
 import inspect
 import json
 import logging
-import random
 import time
 from dataclasses import dataclass
 from functools import wraps
@@ -37,7 +36,6 @@ from datajunction_server.api.graphql.dataloaders import (
 )
 from datajunction_server.api.graphql.fast_response import FastResponder, RootField
 from datajunction_server.api.graphql.planner import plan_page, precheck_page
-from datajunction_server.api.graphql.rollout import caller_allowed
 from datajunction_server.api.graphql.queries.catalogs import list_catalogs
 from datajunction_server.api.graphql.queries.collections import list_collections
 from datajunction_server.api.graphql.queries.dag import (
@@ -434,12 +432,6 @@ def _cacheable_request(data: GraphQLRequestData) -> CacheableRequest | None:
     )
 
 
-def _shadow_sampled(context: dict) -> bool:
-    """Whether to compare this request's fast-path result in the background."""
-    rate = context["settings"].graphql_fast_response_shadow_rate
-    return rate > 0 and caller_allowed(context) and random.random() < rate
-
-
 class _FastResult(ExecutionResult):
     """An execution result built by the fast path."""
 
@@ -465,12 +457,6 @@ fast_responder = FastResponder(
         ),
     },
     slow_ms=SLOW_RESOLVER_THRESHOLD_MS,
-    # A shadow run gets its own loaders: the request's may be closed by then.
-    shadow_context=lambda context: {
-        **context,
-        "planner_forced": True,
-        "git_info_loader": create_git_info_loader(context["request"]),
-    },
 )
 
 
@@ -507,7 +493,7 @@ class CachingGraphQLRouter(GraphQLRouter):
             result = await fast_responder.serve(request_data, context)
             if result is not None:
                 return _FastResult(result.data, None)
-        result = await super().execute_operation(
+        return await super().execute_operation(
             request,
             request_adapter,
             request_data,
@@ -515,9 +501,6 @@ class CachingGraphQLRouter(GraphQLRouter):
             root_value,
             sub_response,
         )
-        if servable and _shadow_sampled(context) and not result.errors:
-            fast_responder.shadow(request_data, context, result.data)
-        return result
 
     async def process_result(self, request, result):  # type: ignore[no-untyped-def]
         if isinstance(result, _FastResult):

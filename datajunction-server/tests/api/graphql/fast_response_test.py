@@ -63,10 +63,9 @@ PAGE_INFO = ["hasNextPage", "hasPrevPage", "startCursor", "endCursor"]
 
 
 def fast(enabled: bool):
-    """The planner on for every caller, with the fast response path on or off."""
+    """The planner on with the fast response path on or off."""
     return settings_override(
         graphql_query_planner=True,
-        graphql_fast_path_clients="*",
         graphql_fast_response=enabled,
     )
 
@@ -262,7 +261,6 @@ async def test_fast_path_kill_switches(seeded: AsyncClient) -> None:  # noqa: F8
     with settings_override(
         graphql_query_planner=False,
         graphql_fast_response=True,
-        graphql_fast_path_clients="*",
     ):
         await post(seeded, INDEXER_QUERY, {"limit": 3})
     assert responder.served == before
