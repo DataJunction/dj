@@ -707,7 +707,10 @@ async def _build_metrics_sql(
         )
 
         scoped_result = await build_scoped_window_query(
-            ctx, metric_scopes, group_others, query_parameters
+            ctx,
+            metric_scopes,
+            group_others,
+            query_parameters,
         )
         if scoped_result is not None:
             scoped_result = apply_orderby_limit(scoped_result, orderby, limit)

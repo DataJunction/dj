@@ -156,7 +156,7 @@ async def build_scoped_window_query(
     ]
 
     def dimension_value(ref: str, count: int) -> ast.Expression:
-        columns = [
+        columns: list[ast.Expression] = [
             make_column_ref(source_columns[index][ref].name, aliases[index])
             for index in range(count)
         ]
@@ -176,7 +176,8 @@ async def build_scoped_window_query(
                         null_safe_match(
                             dimension_value(column.semantic_name, index),
                             make_column_ref(
-                                source_columns[index][column.semantic_name].name, alias
+                                source_columns[index][column.semantic_name].name,
+                                alias,
                             ),
                         )
                         for column in dimension_columns
@@ -212,7 +213,7 @@ async def build_scoped_window_query(
         column.semantic_name: dimension_value(column.semantic_name, len(results))
         for column in dimension_columns
     }
-    projection = [
+    projection: list[ast.Aliasable | ast.Expression | ast.Column] = [
         deepcopy(dimension_refs[column.semantic_name])
         .set_alias(ast.Name(column.name))
         .set_as(True)
@@ -230,7 +231,7 @@ async def build_scoped_window_query(
         projection.append(
             deepcopy(expression)
             .set_alias(ast.Name(get_short_name(metric)))
-            .set_as(True)
+            .set_as(True),
         )
         columns.append(
             ColumnMetadata(
@@ -238,7 +239,7 @@ async def build_scoped_window_query(
                 semantic_name=metric,
                 type=str(ctx.nodes[metric].current.columns[0].type),
                 semantic_type="metric",
-            )
+            ),
         )
 
     predicates = []
@@ -273,8 +274,8 @@ async def build_scoped_window_query(
                         ast.Relation(
                             primary=ast.Table(ast.Name(aliases[0])),
                             extensions=joins,
-                        )
-                    ]
+                        ),
+                    ],
                 ),
                 where=combine_filters(predicates) if predicates else None,
             ),

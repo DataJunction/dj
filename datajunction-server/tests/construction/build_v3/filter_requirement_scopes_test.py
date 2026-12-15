@@ -78,7 +78,12 @@ async def create_model(
 
 
 async def values(
-    client, metrics, filters=None, dimensions=None, rows=None, query_options=None
+    client,
+    metrics,
+    filters=None,
+    dimensions=None,
+    rows=None,
+    query_options=None,
 ):
     response = await client.get(
         "/sql/metrics/v3/",
@@ -523,7 +528,9 @@ async def test_private_windows_keep_distinct_ranges_and_filter_completed_values(
     await create_period_dimension(client)
     _, first, _ = await create_date_default_window(client, day=20, suffix="_first")
     second_base, second, _ = await create_date_default_window(
-        client, day=30, suffix="_second"
+        client,
+        day=30,
+        suffix="_second",
     )
     kwargs = {
         "dimensions": ["v3.scope_period.day"],
@@ -576,7 +583,7 @@ async def test_private_window_range_can_share_other_scoped_defaults(
                 {
                     "dimension": "v3.scope_period.day",
                     "default": "v3.scope_period.day = 30",
-                }
+                },
             ],
             "mode": "published",
         },
