@@ -501,16 +501,22 @@ async def test_private_window_range_is_invariant_to_sibling_selection(
             json={
                 "name": "v3.scope_rolling_plus_sibling",
                 "description": "Formula above a private window",
-                "query": f"SELECT COALESCE({metric}, 0) + v3.scope_b",
+                "query": f"SELECT COALESCE({metric}, 0) + v3.scope_b + v3.scope_period.day",
                 "mode": "published",
             },
         )
         assert response.status_code == 201, response.text
         assert await values(client, ["v3.scope_rolling_plus_sibling"], **kwargs) == [
-            (10, 10),
-            (20, 20),
-            (30, expected + 30),
+            (10, 20),
+            (20, 40),
+            (30, expected + 60),
         ]
+        assert await values(
+            client,
+            ["v3.scope_rolling_plus_sibling"],
+            filters=[f"{metric} > 40"],
+            **kwargs,
+        ) == [(30, expected + 60)]
     else:
         for metrics in (["v3.scope_b", metric], [metric, "v3.scope_b"]):
             result = await values(client, metrics, **kwargs)
@@ -564,6 +570,24 @@ async def test_private_windows_keep_distinct_ranges_and_filter_completed_values(
         query_options={"orderby": "v3.scope_period.day DESC", "limit": 1},
         **kwargs,
     ) == [(30, None, 60, 30)]
+    assert await values(
+        client,
+        [first, second],
+        filters=[f"{second} > 40 OR v3.scope_country.country = 'CA'"],
+        dimensions=["v3.scope_period.day", "v3.scope_country.country"],
+        rows=kwargs["rows"],
+    ) == [(30, "US", None, 60)]
+    response = await client.get(
+        "/sql/metrics/v3/",
+        params={
+            "metrics": [first, second],
+            "dimensions": ["v3.scope_period.day"],
+            "filters": [f"{second} > 40 OR v3.scope_sales.country = 'US'"],
+            "dialect": "spark",
+        },
+    )
+    assert response.status_code == 422, response.text
+    assert "must reference output dimensions" in response.text
 
 
 async def test_private_window_range_can_share_other_scoped_defaults(
@@ -600,3 +624,28 @@ async def test_private_window_range_can_share_other_scoped_defaults(
         (20, 20, None),
         (30, 30, 80),
     ]
+
+
+async def test_boolean_predicate_filters_completed_private_window(client_with_build_v3):
+    client = client_with_build_v3
+    await create_model(client)
+    await create_period_dimension(client)
+    _, window, _ = await create_date_default_window(client)
+    metric = "v3.scope_rolling_is_large"
+    response = await client.post(
+        "/nodes/metric/",
+        json={
+            "name": metric,
+            "description": "Boolean window result",
+            "query": f"SELECT {window} > 40",
+            "mode": "published",
+        },
+    )
+    assert response.status_code == 201, response.text
+    assert await values(
+        client,
+        [metric, "v3.scope_b"],
+        filters=[metric],
+        dimensions=["v3.scope_period.day"],
+        rows=[(10, "US"), (20, "US"), (30, "US")],
+    ) == [(30, True, 30)]

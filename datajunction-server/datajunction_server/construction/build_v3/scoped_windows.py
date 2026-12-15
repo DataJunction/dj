@@ -37,6 +37,7 @@ from datajunction_server.construction.build_v3.window_lookback import (
 )
 from datajunction_server.models.sql import ScanEstimate
 from datajunction_server.models.node_type import NodeType
+from datajunction_server.errors import DJInvalidInputException
 from datajunction_server.sql.decompose import (
     parenthesize_if_needed,
     wrap_divisions_in_nullif,
@@ -252,7 +253,9 @@ async def build_scoped_window_query(
             elif ref in dimension_refs:
                 replacement = deepcopy(dimension_refs[ref])
             else:
-                continue
+                raise DJInvalidInputException(
+                    "Metric predicates on scoped windows must reference output dimensions",
+                )
             if column is expression:
                 expression = replacement
             else:
