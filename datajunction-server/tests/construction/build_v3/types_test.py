@@ -4,8 +4,16 @@ Tests for types.py in build_v3.
 
 from unittest.mock import MagicMock
 from itertools import permutations
+from types import SimpleNamespace
+from typing import cast
 
+import duckdb
 import pytest
+import sqlglot
+
+from datajunction_server.construction.build_v3.dimensions import (
+    _register_pushdown_into_upstream,
+)
 
 from datajunction_server.construction.build_v3.types import (
     BuildContext,
@@ -15,6 +23,8 @@ from datajunction_server.construction.build_v3.types import (
     MetricGroup,
 )
 from datajunction_server.models.decompose import Aggregability
+from datajunction_server.database.node import Node
+from datajunction_server.models.node_type import NodeType
 
 
 @pytest.mark.parametrize(
@@ -69,6 +79,73 @@ def test_filter_scope_preserves_output_and_aggregate_input_requirements():
         DimensionUse.FILTER,
     }
     assert "test.fact.new_filter" not in ctx.dimensions
+
+
+@pytest.mark.parametrize("warm_cache", [False, True])
+@pytest.mark.parametrize("first_country", ["US", "CA"])
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT amount FROM test.source AS a "
+        "UNION ALL SELECT amount FROM test.source AS b",
+        "SELECT a.amount + b.amount AS amount FROM test.source AS a "
+        "JOIN test.source AS b ON a.country = b.country",
+    ],
+    ids=["union", "self_join"],
+)
+def test_upstream_filter_pushdown_does_not_change_sibling_scans(
+    query,
+    first_country,
+    warm_cache,
+):
+    source = cast(Node, SimpleNamespace(name="test.source", type=NodeType.SOURCE))
+    fact = cast(
+        Node,
+        SimpleNamespace(
+            name="test.fact",
+            type=NodeType.TRANSFORM,
+            current=SimpleNamespace(query=query),
+        ),
+    )
+    ctx = BuildContext(
+        session=None,
+        metrics=[],
+        dimensions=[],
+        nodes={source.name: source, fact.name: fact},
+        parent_map={fact.name: [source.name]},
+    )
+    if warm_cache:
+        ctx.get_parsed_query(fact)
+
+    def filtered_query(country):
+        scoped = ctx.for_filters((f"test.geo.country = '{country}'",))
+        assert _register_pushdown_into_upstream(
+            scoped,
+            fact,
+            "test.geo.country",
+            [(source, "country")],
+        )
+        return scoped.get_parsed_query(fact)
+
+    first = filtered_query(first_country)
+    sibling = ctx.for_filters(()).get_parsed_query(fact)
+    other_country = "CA" if first_country == "US" else "US"
+    other = filtered_query(other_country)
+
+    with duckdb.connect() as conn:
+        conn.execute("CREATE SCHEMA test")
+        conn.execute("CREATE TABLE test.source(amount INT, country VARCHAR)")
+        conn.execute("INSERT INTO test.source VALUES (10, 'US'), (20, 'CA')")
+
+        def total(query_ast):
+            sql = sqlglot.transpile(str(query_ast), read="spark", write="duckdb")[0]
+            return conn.execute(f"SELECT SUM(amount) FROM ({sql})").fetchone()[0]
+
+        expected = {"US": 20, "CA": 40}
+        assert total(first) == expected[first_country]
+        assert total(sibling) == 60
+        assert total(other) == expected[other_country]
+        assert total(ctx.get_parsed_query(fact)) == 60
 
 
 class TestDecomposedMetricInfo:

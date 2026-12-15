@@ -278,7 +278,8 @@ class BuildContext:
             available_preaggs=self.available_preaggs,
             decomposed_metrics=self.decomposed_metrics,
             metric_groups=self.metric_groups,
-            _parsed_query_cache=self._parsed_query_cache,
+            # Upstream filter pushdown can mutate cached self-join and UNION ASTs.
+            _parsed_query_cache=deepcopy(self._parsed_query_cache),
             build_timestamp=self.build_timestamp,
             upstream_pushdown_filters=deepcopy(self.upstream_pushdown_filters),
             pushdown_consumed_filters=set(self.pushdown_consumed_filters),
