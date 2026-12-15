@@ -29,6 +29,8 @@ from datajunction_server.api.graphql.sql_planner import (
     FieldType,
 )
 from datajunction_server.database.base import Base
+from datajunction_server.database.dimensionlink import DimensionLink
+from datajunction_server.database.node import Node, NodeRevision
 from datajunction_server.models.node import NodeCursor
 
 from .sql_planner_test import (  # noqa: F401
@@ -604,3 +606,74 @@ async def test_cursor_for_another_sort_and_empty_pages(
     query = '{ findNodesPaginated(limit: 5, names: ["no.such.node"]) { edges { node { name } } } }'
     orm = await both_paths(seeded, query)
     assert orm.json()["data"]["findNodesPaginated"]["edges"] == []
+
+
+@pytest.mark.asyncio
+async def test_planner_columns_without_name(seeded: AsyncClient) -> None:  # noqa: F811
+    """Selecting column fields but not ``name`` still works; the resolver reads it."""
+    for fields in ("type", "description", "displayName type"):
+        query = (
+            "{ findNodesPaginated(limit: 50) { edges { node { "
+            f"current {{ columns {{ {fields} }} }} }} }} }} }}"
+        )
+        body = (await both_paths(seeded, query)).json()
+        assert "errors" not in body, body
+        assert body["data"]["findNodesPaginated"]["edges"]
+
+
+@pytest.mark.asyncio
+async def test_planner_dimension_links_skip_deactivated_dimensions(
+    seeded: AsyncClient,  # noqa: F811
+    session: AsyncSession,
+) -> None:
+    """Links to deactivated dimensions are dropped whichever link fields are selected."""
+    dimension = sa.orm.aliased(Node)
+    linked = (
+        await session.execute(
+            sa.select(dimension.id)
+            .select_from(DimensionLink)
+            .join(NodeRevision, DimensionLink.node_revision_id == NodeRevision.id)
+            .join(
+                Node,
+                sa.and_(
+                    NodeRevision.node_id == Node.id,
+                    NodeRevision.version == Node.current_version,
+                ),
+            )
+            .join(dimension, DimensionLink.dimension_id == dimension.id)
+            .where(Node.deactivated_at.is_(None), dimension.deactivated_at.is_(None))
+            .limit(1),
+        )
+    ).scalar_one()
+    await session.execute(
+        sa.update(Node)
+        .where(Node.id == linked)
+        .values(deactivated_at=datetime.now(UTC)),
+    )
+    await session.commit()
+    session.expunge_all()
+
+    unfiltered = (
+        "{ findNodesPaginated(limit: 500) { edges { node { current { id } } } } }"
+    )
+    assert (await both_paths(seeded, unfiltered)).json()["data"]
+    for fields in ("role", "joinType joinCardinality", "role dimension { name }"):
+        query = (
+            "{ findNodesPaginated(limit: 500) { edges { node { "
+            f"current {{ dimensionLinks {{ {fields} }} }} }} }} }} }}"
+        )
+        body = (await both_paths(seeded, query)).json()
+        assert "errors" not in body, body
+        shown = sum(
+            len(e["node"]["current"]["dimensionLinks"])
+            for e in body["data"]["findNodesPaginated"]["edges"]
+        )
+        total = (
+            await session.execute(
+                sa.select(sa.func.count(DimensionLink.id)).join(
+                    NodeRevision,
+                    DimensionLink.node_revision_id == NodeRevision.id,
+                ),
+            )
+        ).scalar_one()
+        assert shown < total  # the deactivated dimension's links were dropped

@@ -78,6 +78,8 @@ class ToOne:
     type: "FieldType"
     outer: bool = True
     where: tuple = ()
+    # Joined whenever the parent is selected: it filters rows, not only fills a field.
+    required: bool = False
 
 
 @dataclass(frozen=True)
@@ -171,6 +173,7 @@ COLUMN = FieldType(
     to_one={"_primary_key_attribute": PRIMARY_KEY_ATTRIBUTE},
     # The columns resolver reads every attribute while building its output.
     defaults={
+        "name": None,
         "display_name": None,
         "description": None,
         "type": None,
@@ -198,6 +201,7 @@ DIMENSION_LINK = FieldType(
             DIMENSION_NODE,
             outer=False,
             where=(Node.deactivated_at.is_(None),),
+            required=True,
         ),
     },
 )
@@ -431,6 +435,10 @@ def _compile(ftype: FieldType, selection: dict[str, Any]) -> Level:
         derived = ftype.derived.get(name)
         if derived:
             _merge_fields(selection, derived.needs)
+
+    for name, to_one in ftype.to_one.items():
+        if to_one.required and name not in selection:
+            selection[name] = {next(iter(to_one.type.scalars)): None}
 
     level = Level(ftype)
     for name, sub in selection.items():
