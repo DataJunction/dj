@@ -3889,10 +3889,14 @@ class TestNonDecomposableMetrics:
                 "metrics": ["v3.conditional_line_total"]
                 + (["v3.total_revenue"] if merged else []),
                 "dimensions": ["v3.allocation_day.year"],
-                "filters": [
-                    f"v3.allocation_day.{dimension_input_name} >= 0",
-                    "v3.allocation_day.account_observation_day >= 0",
-                ],
+                "filters": (
+                    [
+                        f"v3.allocation_day.{dimension_input_name} >= 0",
+                        "v3.allocation_day.account_observation_day >= 0",
+                    ]
+                    if filtered
+                    else []
+                ),
             },
         )
         assert metrics_response.status_code == 200, metrics_response.text
@@ -3936,25 +3940,17 @@ class TestNonDecomposableMetrics:
             return
 
         # The MAX terms cannot be pre-aggregated separately from MAX_BY/MIN_BY.
-        # Without the filter, auto-added dimensions already project both inputs
-        # correctly. With the filter, account_days_since_allocation is hidden as
-        # a filter-only dimension, so the non-decomposable pass-through path must
-        # still read it from t2 rather than treating it as a column on t1.
+        # Both dimension columns are aggregate inputs, independent of filtering.
+        # The pass-through path must read them from t2 without adding them to
+        # the metric output grain.
         projection = (
-            "t2.year, t2.account_observation_day, t1.order_id, t1.line_number, "
-            "t2.account_days_since_allocation, t1.line_total, t1.quantity"
-            if filtered
-            else "t2.year, t2.account_days_since_allocation, t2.account_observation_day, "
-            "t1.order_id, t1.line_number, t1.line_total, t1.quantity"
+            "t2.year, t1.order_id, t1.line_number, t2.account_days_since_allocation, "
+            "t2.account_observation_day, t1.line_total, t1.quantity"
         )
         if merged:
             projection = (
-                "t2.year, "
-                + ("" if filtered else "t2.account_days_since_allocation, ")
-                + "t2.account_observation_day, t1.line_number, t1.order_id, "
-                "t1.line_total, "
-                + ("t2.account_days_since_allocation, " if filtered else "")
-                + "t1.quantity"
+                "t2.year, t1.line_number, t1.order_id, t1.line_total, "
+                "t2.account_days_since_allocation, t2.account_observation_day, t1.quantity"
             )
         assert_sql_equal(
             gg["sql"],
@@ -7282,7 +7278,7 @@ class TestUpstreamFilterOnlyPushdown:
 
         # Case B: GROUP BY on an unlinked dim → skips the filter-only
         # branch entirely (dim not in filter_dimensions) → raises.
-        # Exercises the False-branch on `if dim in ctx.filter_dimensions`.
+        # Exercises the False-branch on `if dim in ctx.input_dimensions`.
         response = await client.get(
             "/sql/measures/v3/",
             params={

@@ -1965,7 +1965,7 @@ def generate_metrics_sql(
             parse(decomposed_metrics[name].metric_node.current.query),
         )
     }
-    output_dimensions = [d for d in dimensions if d not in ctx.filter_dimensions]
+    output_dimensions = [d for d in dimensions if d not in ctx.input_dimensions]
     dim_info = parse_dimension_refs(ctx, output_dimensions)
     all_cte_asts, cte_aliases = collect_and_build_ctes(
         base_grain_groups,
@@ -2269,7 +2269,7 @@ def generate_metrics_sql(
             for f in dimension_filters_raw
             if not references_filter_only_dimension(
                 parse_filter(f),
-                ctx.filter_dimensions,
+                ctx.input_dimensions,
             )
         ]
 

@@ -797,7 +797,7 @@ async def test_sql_with_filter_only_dimension(
     """
     A filter that references a dim column WITHOUT requesting that dim as a
     dimension. The dim node is loaded, joined, and used in WHERE — but
-    NOT projected (it's tracked in ``ctx.filter_dimensions``).
+    NOT projected (it's tracked in ``ctx.input_dimensions``).
     """
     response = await client_with_roads.get(
         "/sql/default.repair_orders_fact/",

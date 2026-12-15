@@ -332,7 +332,8 @@ async def setup_build_context(
 
     # Add dimensions referenced in metric expressions (e.g., LAG ORDER BY)
     add_dimensions_from_metric_expressions(ctx, ctx.decomposed_metrics)
-    output_dimensions_after_expression_scan = list(ctx.dimensions)
+    resolution_dimensions_after_expression_scan = list(ctx.dimensions)
+    output_dimensions_after_expression_scan = ctx.output_dimensions
     internal_reaggregate_dimensions = missing_reaggregate_dimensions(
         ctx.decomposed_metrics.values(),
         output_dimensions_after_expression_scan,
@@ -368,7 +369,7 @@ async def setup_build_context(
         ):
             await load_nodes(ctx)
     finally:
-        ctx.dimensions = output_dimensions_after_expression_scan
+        ctx.dimensions = resolution_dimensions_after_expression_scan
 
     # Classify filters into dimension filters (WHERE) and metric filters (HAVING)
     # This MUST happen AFTER all nodes are loaded so we can correctly identify

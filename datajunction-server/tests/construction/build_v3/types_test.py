@@ -3,13 +3,50 @@ Tests for types.py in build_v3.
 """
 
 from unittest.mock import MagicMock
+from itertools import permutations
+
+import pytest
 
 from datajunction_server.construction.build_v3.types import (
+    BuildContext,
+    DimensionUse,
     DecomposedMetricInfo,
     GrainGroup,
     MetricGroup,
 )
 from datajunction_server.models.decompose import Aggregability
+
+
+@pytest.mark.parametrize(
+    "uses",
+    list(
+        permutations(
+            [DimensionUse.FILTER, DimensionUse.AGGREGATE_INPUT, DimensionUse.WINDOW],
+        ),
+    )
+    + list(
+        permutations(
+            [DimensionUse.FILTER, DimensionUse.AGGREGATE_INPUT, DimensionUse.REQUIRED],
+        ),
+    ),
+)
+def test_output_requirements_win_independently_of_discovery_order(uses):
+    ctx = BuildContext(session=None, metrics=[], dimensions=[])
+    dimension = "test.date.day[order]"
+    for use in uses:
+        ctx.require_dimension(dimension, use)
+    assert ctx.output_dimensions == [dimension]
+    assert ctx.input_dimensions == set()
+    assert ctx.dimension_uses[dimension] == set(uses)
+
+
+def test_input_requirements_stay_hidden_and_preserve_distinct_roles():
+    ctx = BuildContext(session=None, metrics=[], dimensions=["test.date.day[order]"])
+    ctx.require_dimension("test.date.day[order]", DimensionUse.FILTER)
+    ctx.require_dimension("test.date.day[registration]", DimensionUse.FILTER)
+    ctx.require_dimension("test.date.day[registration]", DimensionUse.AGGREGATE_INPUT)
+    assert ctx.output_dimensions == ["test.date.day[order]"]
+    assert ctx.input_dimensions == {"test.date.day[registration]"}
 
 
 class TestDecomposedMetricInfo:
