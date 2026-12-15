@@ -1,8 +1,11 @@
 import pytest
 import pytest_asyncio
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
-from datajunction_server.database.node import Node, NodeType
+from datajunction_server.database.materialization import Materialization
+from datajunction_server.database.node import Node, NodeRevision, NodeType
 from datajunction_server.database.user import OAuthProvider, User
 
 # Postgres/psycopg cap a statement at 65,535 bind parameters. A naive
@@ -92,3 +95,54 @@ class TestGetByNames:
         results = await Node.get_by_names(session, names, options=[])
 
         assert [node.name for node in results] == [other.name, a_node.name]
+
+
+@pytest.mark.asyncio
+async def test_materializations_load_in_name_order(
+    session: AsyncSession,
+    a_user: User,
+):
+    """
+    A revision's materializations load sorted by name, not in the order the
+    rows were inserted. Rows are inserted in reverse name order, so a load
+    that relies on the database's physical order returns them reversed.
+    """
+    node = Node(
+        name="basic.cube.mat_order",
+        type=NodeType.CUBE,
+        created_by_id=a_user.id,
+    )
+    revision = NodeRevision(
+        node=node,
+        name=node.name,
+        type=node.type,
+        version="v1.0",
+        created_by_id=a_user.id,
+    )
+    session.add(revision)
+    await session.commit()
+
+    names = ["druid_metrics_cube__mat", "druid_cube__mat"]
+    for name in names:
+        session.add(
+            Materialization(
+                node_revision_id=revision.id,
+                name=name,
+                schedule="@daily",
+                config={},
+            ),
+        )
+        await session.commit()
+
+    await session.refresh(revision, ["materializations"])
+    assert [mat.name for mat in revision.materializations] == sorted(names)
+
+    session.expunge_all()
+    loaded = (
+        await session.execute(
+            select(NodeRevision)
+            .where(NodeRevision.id == revision.id)
+            .options(selectinload(NodeRevision.materializations)),
+        )
+    ).scalar_one()
+    assert [mat.name for mat in loaded.materializations] == sorted(names)
