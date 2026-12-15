@@ -99,6 +99,7 @@ from datajunction_server.internal.deployment.validation import (
     NodeValidationResult,
     bulk_validate_node_data,
     parent_link_inputs,
+    require_valid_published_nodes,
 )
 from datajunction_server.internal.history import EntityType
 from datajunction_server.internal.impact import ReusableQuery, propagate_impact
@@ -4658,6 +4659,7 @@ class DeploymentOrchestrator:
         validation_results: list[NodeValidationResult],
     ) -> tuple[list[Node], list[NodeRevision], list[DeploymentResult]]:
         """Create cube nodes and revisions from validation results without re-validation"""
+        require_valid_published_nodes(validation_results)
         nodes, revisions = [], []
         deployment_results = []
         await self._lock_versions(
@@ -5677,28 +5679,16 @@ class DeploymentOrchestrator:
                 )
 
         with timer.phase("    nodes: validate") as p:
-            if is_copy:
-                validation_results = [
-                    NodeValidationResult(
-                        spec=spec,
-                        status=spec._source_status or NodeStatus.VALID,
-                        inferred_columns=spec.columns or [],
-                        errors=[],
-                        dependencies=node_graph.get(spec.rendered_name, []),
-                    )
-                    for spec in node_specs
-                ]
-            else:
-                validation_results = await bulk_validate_node_data(
-                    node_specs,
-                    node_graph,
-                    self.session,
-                    dependency_nodes=dependency_nodes,
-                    deployment_namespace=self.deployment_spec.namespace,
-                    deployment_link_targets=self._deployment_link_targets(),
-                    deployment_link_roles=self._deployment_link_roles,
-                    deployment_links=self._deployment_links,
-                )
+            validation_results = await bulk_validate_node_data(
+                node_specs,
+                node_graph,
+                self.session,
+                dependency_nodes=dependency_nodes,
+                deployment_namespace=self.deployment_spec.namespace,
+                deployment_link_targets=self._deployment_link_targets(),
+                deployment_link_roles=self._deployment_link_roles,
+                deployment_links=self._deployment_links,
+            )
             p.append(f"{len(validation_results)} results")
 
         with timer.phase("    nodes: create ORM objects") as p:
@@ -5803,6 +5793,7 @@ class DeploymentOrchestrator:
         dependency_nodes: dict[str, Node],
         node_graph: dict[str, list[str]],
     ) -> tuple[list[Node], list[NodeRevision], list[DeploymentResult]]:
+        require_valid_published_nodes(validation_results)
         nodes, revisions = [], []
         deployment_results = []
         await self._lock_versions(

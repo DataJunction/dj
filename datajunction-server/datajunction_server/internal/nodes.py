@@ -1371,9 +1371,8 @@ async def copy_nodes_to_namespace(
     if not node_specs:
         return []
 
-    # Mark specs as from validated source to skip re-parsing/re-validation
-    # These specs come from already-validated nodes, so we can safely skip
-    # expensive SQL parsing and dependency extraction
+    # Reuse the exported SQL analysis and columns. The deployment still checks
+    # structural dependencies and rejects invalid published definitions.
     for spec in node_specs:
         spec._skip_validation = True
 

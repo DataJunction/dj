@@ -45,7 +45,13 @@ propagates a revalidation of all of its downstream nodes.
 Nodes have a **user defined** mode of `published` or `draft`. When a user is creating or updating a node in `published` mode,
 the server enforces a requirement that the node definition has a `valid` status. In `draft` mode, however, a node can be created with
 broken references to missing upstream nodes or columns. This allows clients to quickly and interactively develop portions of a DJ DAG in any order,
-delaying the dependency validation until the moment the nodes in the DAG are switchd from `draft` mode to `published` mode.
+delaying publication until their definitions are valid. This requirement also applies to deployments and namespace copies:
+invalid published definitions are rejected, and the deployment is rolled back. Use `draft` mode to save invalid definitions
+and inspect their validation errors. Copying a node may reuse SQL analysis, but still checks structural dependencies
+and preserves an existing invalid status.
+
+Published nodes can still become invalid later when upstream definitions change; publication validates the definition
+at the time it is written.
 
 ---
 

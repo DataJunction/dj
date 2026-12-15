@@ -26,6 +26,7 @@ from datajunction_server.database.node import Node, NodeRevision
 from datajunction_server.errors import (
     DJError,
     DJInvalidInputException,
+    DJInvalidDeploymentConfig,
     ErrorCode,
 )
 from datajunction_server.internal.deployment.type_inference import validate_node_query
@@ -37,6 +38,7 @@ from datajunction_server.internal.deployment.utils import (
     extract_dimension_attribute_nodes,
 )
 from datajunction_server.internal.validation import (
+    relational_metric_parent_error,
     filter_requirement_attributes,
     filter_requirement_errors,
     derived_metric_fixed_grain_error,
@@ -58,7 +60,7 @@ from datajunction_server.models.dimensionlink import (
     missing_join_on_message,
 )
 from datajunction_server.models.filter_requirements import dump_filter_requirements
-from datajunction_server.models.node import NodeStatus, NodeType
+from datajunction_server.models.node import NodeMode, NodeStatus, NodeType
 from datajunction_server.models.reaggregate import (
     unsupported_dimension_reaggregate_functions,
 )
@@ -213,7 +215,7 @@ class CubeValidationData:
 
 @dataclass
 class NodeValidationResult:
-    """Immutable validation result for a single node"""
+    """Validation result for a single node."""
 
     spec: NodeSpec  # Original unchanged spec
     status: NodeStatus
@@ -223,6 +225,22 @@ class NodeValidationResult:
 
     # Internal use only
     _cube_validation_data: CubeValidationData | None = None
+
+
+def require_valid_published_nodes(results: list[NodeValidationResult]) -> None:
+    """Reject publication errors before creating revisions, including copied ones."""
+    invalid = [
+        result
+        for result in results
+        if result.spec.mode == NodeMode.PUBLISHED
+        and result.status == NodeStatus.INVALID
+    ]
+    if invalid:
+        raise DJInvalidDeploymentConfig(
+            message="Cannot publish invalid nodes: "
+            + ", ".join(result.spec.rendered_name for result in invalid),
+            errors=[error for result in invalid for error in result.errors],
+        )
 
 
 class NodeSpecBulkValidator:
@@ -312,6 +330,8 @@ class NodeSpecBulkValidator:
         # Process specs that can skip validation (fast path)
         for idx, spec in specs_skip_validation:
             results[idx] = self._validate_without_parsing(spec)
+
+        self._validate_parents(results)
 
         # Lightweight link validation (no Query.compile) — checks column
         # existence using inferred columns. Uses fast_parse_mode to minimize
@@ -558,24 +578,58 @@ class NodeSpecBulkValidator:
             )
             result.status = NodeStatus.INVALID
 
+    def _validate_parents(self, results: list[NodeValidationResult]) -> None:
+        """Check structural dependencies for parsed and copied definitions alike."""
+        for result in results:
+            error = relational_metric_parent_error(
+                result.spec.rendered_name,
+                result.spec.node_type,
+                (
+                    (name, self.context.dependency_nodes[name].type)
+                    for name in result.dependencies
+                    if name in self.context.dependency_nodes
+                ),
+            )
+            if error:
+                result.errors.append(error)
+                result.status = NodeStatus.INVALID
+
+            invalid_parents = sorted(
+                name
+                for name in result.dependencies
+                if name in self.context.dependency_nodes
+                and self.context.dependency_nodes[name].type != NodeType.SOURCE
+                and self.context.dependency_nodes[name].current.status
+                == NodeStatus.INVALID
+            )
+            if invalid_parents:
+                result.errors.append(
+                    DJError(
+                        code=ErrorCode.INVALID_PARENT,
+                        message=f"References invalid parent node(s) {', '.join(invalid_parents)}",
+                    ),
+                )
+                result.status = NodeStatus.INVALID
+
     def _validate_without_parsing(self, spec: NodeSpec) -> NodeValidationResult:
-        """
-        Fast validation path for specs from already-validated sources.
-        Skips expensive SQL parsing and dependency extraction.
-        Uses pre-existing columns from the source node.
-        """
-        columns = (spec.columns if hasattr(spec, "columns") else None) or []
-        errors = [
-            err
-            for err in [
-                self._check_inferred_columns(columns),
-                self._check_primary_key(columns, spec),
+        """Reuse copied columns and validity without parsing the query again."""
+        columns = spec.columns or []
+        errors = []
+        # Sources have no query output to infer, just as in process_validation.
+        if spec.node_type != NodeType.SOURCE:
+            errors = [
+                err
+                for err in [
+                    self._check_inferred_columns(columns),
+                    self._check_primary_key(columns, spec),
+                ]
+                if err is not None
             ]
-            if err is not None
-        ]
         return NodeValidationResult(
             spec=spec,
-            status=NodeStatus.VALID if not errors else NodeStatus.INVALID,
+            status=NodeStatus.INVALID
+            if errors
+            else spec._source_status or NodeStatus.VALID,
             inferred_columns=columns,
             errors=errors,
             dependencies=self.context.node_graph.get(spec.rendered_name, []),
@@ -641,23 +695,6 @@ class NodeSpecBulkValidator:
                     ]
                     if err is not None
                 ] + type_inference_errors
-
-            dep_names = self.context.node_graph.get(spec.rendered_name, [])
-            invalid_parents = [
-                name
-                for name in dep_names
-                if name in self.context.dependency_nodes
-                and self.context.dependency_nodes[name].type != NodeType.SOURCE
-                and self.context.dependency_nodes[name].current.status
-                == NodeStatus.INVALID
-            ]
-            if invalid_parents:
-                errors.append(
-                    DJError(
-                        code=ErrorCode.INVALID_PARENT,
-                        message=f"References invalid parent node(s) {', '.join(invalid_parents)}",
-                    ),
-                )
 
             req_dim_error = self._check_required_dimensions(spec)
             if req_dim_error is not None:

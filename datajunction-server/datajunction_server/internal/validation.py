@@ -1,5 +1,6 @@
 """Node validation functions."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from sqlalchemy import and_, or_, select
@@ -55,6 +56,26 @@ from datajunction_server.sql.parsing.backends.antlr4 import (
 )
 from datajunction_server.sql.parsing.backends.exceptions import DJParseException
 from datajunction_server.sql.parsing.types import ListType, MapType, StructType
+
+
+def relational_metric_parent_error(
+    node_name: str,
+    node_type: NodeType,
+    parents: Iterable[tuple[str, NodeType]],
+) -> DJError | None:
+    """Relational nodes cannot use metrics as query inputs."""
+    if node_type not in {NodeType.TRANSFORM, NodeType.DIMENSION}:
+        return None
+    metrics = sorted({name for name, kind in parents if kind == NodeType.METRIC})
+    if not metrics:
+        return None
+    return DJError(
+        code=ErrorCode.INVALID_PARENT,
+        message=(
+            f"{node_type.value.capitalize()} node '{node_name}' cannot read metric nodes: "
+            f"{', '.join(metrics)}. Read from source, transform, or dimension nodes instead."
+        ),
+    )
 
 
 def invalid_reaggregate_dimension_references(dimensions: list[str]) -> set[str]:
@@ -555,6 +576,15 @@ async def validate_node_data(
                         message=f"Metric definition references missing columns: {', '.join(missing_columns)}",
                     ),
                 )
+
+    parent_type_error = relational_metric_parent_error(
+        validated_node.name,
+        validated_node.type,
+        ((parent.name, parent.type) for parent in node_validator.dependencies_map),
+    )
+    if parent_type_error:
+        node_validator.errors.append(parent_type_error)
+        node_validator.status = NodeStatus.INVALID
 
     # Invalid parents will invalidate this node
     # Note: we include source nodes here because they sometimes appear to be invalid, but
@@ -1183,6 +1213,15 @@ async def validate_node_data_v2(
                         ),
                     ),
                 )
+
+    parent_type_error = relational_metric_parent_error(
+        validated_node.name,
+        validated_node.type,
+        ((parent.name, parent.type) for parent in node_validator.dependencies_map),
+    )
+    if parent_type_error:
+        node_validator.errors.append(parent_type_error)
+        node_validator.status = NodeStatus.INVALID
 
     # --- Step 10: invalid-parent check ---
     invalid_parents = {

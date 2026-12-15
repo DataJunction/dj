@@ -1453,12 +1453,13 @@ class TestCubeDeployment:
     @pytest.mark.asyncio
     async def test_create_cubes_from_validation_invalid_cubes(self, orchestrator):
         """Test creating cubes when validation results contain invalid cubes.
-        Invalid cubes now go through the normal path with _cube_validation_data."""
+        Invalid draft cubes go through the normal path with _cube_validation_data."""
         invalid_results = [
             NodeValidationResult(
                 spec=CubeSpec(
                     name="test.invalid_cube",
                     node_type="cube",
+                    mode="draft",
                     metrics=[],
                     dimensions=[],
                 ),

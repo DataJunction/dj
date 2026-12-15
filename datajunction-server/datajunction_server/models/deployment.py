@@ -689,8 +689,8 @@ class NodeSpec(NamespacedSpec):
         "tags": ChangeTier.NONE,
     }
     _query_ast: Any | None = PrivateAttr(default=None)
-    # Internal: marks specs from already-validated sources (e.g., branch copies)
-    # that can skip expensive SQL parsing and validation
+    # Internal: copied specs can reuse SQL analysis and inferred columns.
+    # Structural dependency checks and publication requirements still apply.
     _skip_validation: bool = PrivateAttr(default=False)
     # Internal: pre-computed upstream dependency names (with ${prefix} placeholders).
     # Populated during export from source node DB parents to avoid re-parsing SQL
