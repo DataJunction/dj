@@ -3,7 +3,10 @@ Property-based tests for the SQL planner.
 
 Queries are generated from the GraphQL schema itself, not from the planner's
 declarations, so they also reach fields and shapes the planner must decline.
-``HYPOTHESIS_PROFILE=deep`` runs a long local search.
+Collected only when ``DJ_PBT_PROFILE`` is set (the nightly workflow sets it), so
+the regular test shards skip it. ``HYPOTHESIS_PROFILE=deep`` runs a long local
+search, for example ``DJ_PBT_PROFILE=dev HYPOTHESIS_PROFILE=deep pytest
+tests/property/sql_planner_property_test.py -n 4``.
 """
 
 import json
@@ -23,7 +26,7 @@ from graphql import (
 )
 from graphql.pyutils import Undefined
 from httpx import AsyncClient
-from hypothesis import HealthCheck, event, given, settings
+from hypothesis import event, given, settings
 from hypothesis import strategies as st
 from sqlalchemy.ext.asyncio import AsyncSession
 from strawberry.types.nodes import SelectedField
@@ -33,31 +36,25 @@ from datajunction_server.api.graphql.sql_planner import Decline, plan_page
 from datajunction_server.instrumentation import provider as provider_module
 from datajunction_server.instrumentation.provider import MetricsProvider
 
-from .sql_planner_cubes_test import create_cube
-from .sql_planner_hardening_test import post, unordered_sets
-from .sql_planner_test import captured_statements, data_statements, sql_planner
+from tests.api.graphql.sql_planner_cubes_test import create_cube
+from tests.api.graphql.sql_planner_hardening_test import post, unordered_sets
+from tests.api.graphql.sql_planner_test import (
+    captured_statements,
+    data_statements,
+    sql_planner,
+)
+from tests.property.budget import examples
 
 SCHEMA = graphql_main.schema._schema
 MAX_DEPTH = 5
 
-PROFILES = {
-    "ci": settings(
-        max_examples=40,
-        deadline=None,
-        derandomize=True,
-        database=None,
-        # The examples share one module-scoped database; the data is never
-        # changed by a query, so reusing it between examples is safe.
-        suppress_health_check=[HealthCheck.too_slow],
-    ),
-    "deep": settings(
-        max_examples=300,
-        deadline=None,
-        database=None,
-        suppress_health_check=[HealthCheck.too_slow],
-    ),
-}
-PROFILE = PROFILES[os.environ.get("HYPOTHESIS_PROFILE", "ci")]
+# One property takes about a tenth of a second per example, so the nightly
+# budget (ten times this) stays well under a minute per property.
+PROFILE = settings(
+    max_examples=1000
+    if os.environ.get("HYPOTHESIS_PROFILE") == "deep"
+    else examples(10),
+)
 
 
 # -- query generation, from the schema ---------------------------------------------
