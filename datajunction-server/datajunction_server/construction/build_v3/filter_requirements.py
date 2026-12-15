@@ -382,7 +382,15 @@ async def check_filter_requirements(
     # Otherwise defaults must travel with their metric, never in shared filters.
     if len(leaves) == 1:
         return CheckedFilters(list(next(iter(leaves))), list(warnings.values()))
-    return CheckedFilters(caller_filters, list(warnings.values()), roots)
+    # A shared time default still needs lookback expansion even when other
+    # defaults (for example country) differ between the branches.
+    shared_filters = caller_filters + [
+        predicate
+        for predicate in min(leaves)
+        if predicate not in caller_filters
+        and all(predicate in branch for branch in leaves)
+    ]
+    return CheckedFilters(shared_filters, list(warnings.values()), roots)
 
 
 REQUIREMENT_WARNING_CODES = frozenset(

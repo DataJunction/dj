@@ -701,6 +701,19 @@ async def _build_metrics_sql(
 
         return build_dimension_sql_v3(ctx, orderby, limit, query_parameters)
 
+    if metric_scopes:
+        from datajunction_server.construction.build_v3.scoped_windows import (
+            build_scoped_window_query,
+        )
+
+        scoped_result = await build_scoped_window_query(
+            ctx, metric_scopes, group_others, query_parameters
+        )
+        if scoped_result is not None:
+            scoped_result = apply_orderby_limit(scoped_result, orderby, limit)
+            substitute_query_params(scoped_result.query, query_parameters or {})
+            return scoped_result
+
     # Frame-aware live window lookback: when a requested metric carries a row/
     # range window frame and a filter narrows the order dimension, expand the
     # scan to feed the frame and return a plan carrying the output restriction

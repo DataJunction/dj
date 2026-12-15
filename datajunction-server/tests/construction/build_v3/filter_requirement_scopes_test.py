@@ -77,7 +77,9 @@ async def create_model(
         assert response.status_code == 201, response.text
 
 
-async def values(client, metrics, filters=None, dimensions=None, rows=None):
+async def values(
+    client, metrics, filters=None, dimensions=None, rows=None, query_options=None
+):
     response = await client.get(
         "/sql/metrics/v3/",
         params={
@@ -85,6 +87,7 @@ async def values(client, metrics, filters=None, dimensions=None, rows=None):
             "filters": filters or [],
             "dimensions": dimensions or [],
             "dialect": "spark",
+            **(query_options or {}),
         },
     )
     assert response.status_code == 200, response.text
@@ -432,3 +435,161 @@ async def test_coarse_window_merges_scoped_components(
     assert result[:3] == [(10, 0, 20, None), (12, 0, 12, None), (15, 0, 15, None)]
     assert result[3] == pytest.approx((20, 1, 20, expected))
     assert result[4] == pytest.approx((22, 1, 22, expected))
+
+
+async def create_date_default_window(client, default_owner="base", day=30, suffix=""):
+    base = f"v3.scope_date_base{suffix}"
+    window = f"v3.scope_rolling{suffix}"
+    formula = f"v3.scope_rolling_formula{suffix}"
+    for name, query, owner in (
+        (base, "SELECT SUM(amount) FROM v3.scope_sales", "base"),
+        (
+            window,
+            f"SELECT SUM({base}) OVER (ORDER BY v3.scope_period.day "
+            "ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)",
+            "window",
+        ),
+        (formula, f"SELECT {window} * 2", "formula"),
+    ):
+        response = await client.post(
+            "/nodes/metric/",
+            json={
+                "name": name,
+                "description": name,
+                "query": query,
+                "mode": "published",
+                "required_filters": [
+                    {
+                        "dimension": "v3.scope_period.day",
+                        "default": f"v3.scope_period.day = {day}",
+                    },
+                ]
+                if owner == default_owner
+                else [],
+            },
+        )
+        assert response.status_code == 201, response.text
+    return base, window, formula
+
+
+@pytest.mark.parametrize("default_owner", ["base", "window", "formula"])
+@pytest.mark.parametrize("derived", [False, True])
+async def test_private_window_range_is_invariant_to_sibling_selection(
+    client_with_build_v3,
+    default_owner,
+    derived,
+):
+    client = client_with_build_v3
+    await create_model(client)
+    await create_period_dimension(client)
+    _, window, formula = await create_date_default_window(client, default_owner)
+    metric = formula if default_owner == "formula" else window
+    kwargs = {
+        "dimensions": ["v3.scope_period.day"],
+        "rows": [(10, "US"), (20, "US"), (30, "US")],
+    }
+    expected = 120 if default_owner == "formula" else 60
+    assert await values(client, [metric], **kwargs) == [(30, expected)]
+    if derived:
+        response = await client.post(
+            "/nodes/metric/",
+            json={
+                "name": "v3.scope_rolling_plus_sibling",
+                "description": "Formula above a private window",
+                "query": f"SELECT COALESCE({metric}, 0) + v3.scope_b",
+                "mode": "published",
+            },
+        )
+        assert response.status_code == 201, response.text
+        assert await values(client, ["v3.scope_rolling_plus_sibling"], **kwargs) == [
+            (10, 10),
+            (20, 20),
+            (30, expected + 30),
+        ]
+    else:
+        for metrics in (["v3.scope_b", metric], [metric, "v3.scope_b"]):
+            result = await values(client, metrics, **kwargs)
+            position = metrics.index(metric) + 1
+            assert [row[0] for row in result] == [10, 20, 30]
+            assert [row[position] for row in result] == [None, None, expected]
+            assert [row[3 - position] for row in result] == [10, 20, 30]
+
+
+async def test_private_windows_keep_distinct_ranges_and_filter_completed_values(
+    client_with_build_v3,
+):
+    client = client_with_build_v3
+    await create_model(client)
+    await create_period_dimension(client)
+    _, first, _ = await create_date_default_window(client, day=20, suffix="_first")
+    second_base, second, _ = await create_date_default_window(
+        client, day=30, suffix="_second"
+    )
+    kwargs = {
+        "dimensions": ["v3.scope_period.day"],
+        "rows": [(10, "US"), (20, "US"), (30, "US")],
+    }
+    assert await values(client, [first, second], **kwargs) == [
+        (20, 30, None),
+        (30, None, 60),
+    ]
+    assert await values(
+        client,
+        [first, second],
+        filters=[f"{second} > 40"],
+        **kwargs,
+    ) == [(30, None, 60)]
+    assert await values(
+        client,
+        [first, second],
+        filters=[f"{second_base} > 25"],
+        **kwargs,
+    ) == [(30, None, 60)]
+
+    assert await values(client, [first, second, "v3.scope_b"], **kwargs) == [
+        (10, None, None, 10),
+        (20, 30, None, 20),
+        (30, None, 60, 30),
+    ]
+    assert await values(
+        client,
+        [first, second, "v3.scope_b"],
+        query_options={"orderby": "v3.scope_period.day DESC", "limit": 1},
+        **kwargs,
+    ) == [(30, None, 60, 30)]
+
+
+async def test_private_window_range_can_share_other_scoped_defaults(
+    client_with_build_v3,
+):
+    client = client_with_build_v3
+    await create_model(client)
+    await create_period_dimension(client)
+    response = await client.post(
+        "/nodes/metric/",
+        json={
+            "name": "v3.scope_mixed_rolling",
+            "description": "Rolling formula with both shared and private defaults",
+            "query": "SELECT SUM(v3.scope_c) OVER (ORDER BY v3.scope_period.day "
+            "ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)",
+            "required_filters": [
+                {
+                    "dimension": "v3.scope_period.day",
+                    "default": "v3.scope_period.day = 30",
+                }
+            ],
+            "mode": "published",
+        },
+    )
+    assert response.status_code == 201, response.text
+    kwargs = {
+        "dimensions": ["v3.scope_period.day"],
+        "rows": [(10, "US"), (20, "CA"), (30, "US")],
+    }
+    # At day 20 the US-only input is NULL, so scope_c is NULL as well.
+    assert await values(client, ["v3.scope_mixed_rolling"], **kwargs) == [(30, 80)]
+    assert await values(client, ["v3.scope_b", "v3.scope_mixed_rolling"], **kwargs) == [
+        (10, 10, None),
+        (20, 20, None),
+        (30, 30, 80),
+    ]

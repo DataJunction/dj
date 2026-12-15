@@ -452,6 +452,10 @@ declared on C applies throughout C's calculation, without changing A or B when
 they are requested separately. Explicit query filters apply to every metric and
 override matching defaults.
 
+A default on a rolling window's time dimension keeps its lookback scan and
+output range inside that metric's calculation. Selecting an unfiltered metric
+alongside it does not change the rolling value or restrict the other metric's rows.
+
 Different filter scopes require independent aggregation groups. Live queries
 that still retain raw grain, such as nondecomposable `MAX_BY` metrics or distinct
 metrics combined with windows, are rejected across those scopes because the
