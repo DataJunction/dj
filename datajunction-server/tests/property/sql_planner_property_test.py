@@ -494,24 +494,28 @@ async def test_planner_adds_no_errors(world: World, case: Case) -> None:
 STATEMENTS = {
     "columns": {"columns"},
     "primaryKey": {"columns"},
-    "cubeDimensions": {"columns"},
-    "cubeMetrics": {"cube elements"},
     "gitInfo": {"git"},
 }
+# Cube names load two more statements, only when the page holds a cube.
+CUBE_FIELDS = {"cubeMetrics", "cubeDimensions"}
 
 
 def statement_keys(sel: Sel) -> set[str]:
     return STATEMENTS.get(sel.name, {sel.name} if sel.many else set())
 
 
-def expected_statements(sels: list[Sel], rows: list[dict]) -> int:
-    """The keyed statements for the fields selected, at each level that has rows."""
+def expected_statements(sels: list[Sel], rows: list[dict]) -> tuple[int, int]:
+    """The fewest and most keyed statements for the fields selected, at each level with rows."""
     if not rows:
-        return 0
+        return 0, 0
     keys: set[str] = set()
-    total = 0
+    low = high = 0
     for sel in sels:
-        keys |= statement_keys(sel)
+        if sel.name in CUBE_FIELDS:
+            high += 0 if "cube" in keys else 2
+            keys.add("cube")
+        else:
+            keys |= statement_keys(sel)
         if sel.children is None:
             continue
         children = []
@@ -521,8 +525,11 @@ def expected_statements(sels: list[Sel], rows: list[dict]) -> int:
                 children += value
             elif value is not None:
                 children.append(value)
-        total += expected_statements(sel.children, children)
-    return total + len(keys)
+        child_low, child_high = expected_statements(sel.children, children)
+        low += child_low
+        high += child_high
+    counted = len(keys - {"cube"})
+    return low + counted, high + counted
 
 
 @pytest.mark.asyncio
@@ -542,10 +549,8 @@ async def test_planner_statement_count(world: World, case: Case) -> None:
         return
     edges = response.json()["data"]["findNodesPaginated"]["edges"]
     rows = [edge["node"] for edge in edges]
-    assert len(data_statements(statements)) == 1 + expected_statements(
-        case.node,
-        rows,
-    ), case.query()
+    low, high = expected_statements(case.node, rows)
+    assert 1 + low <= len(data_statements(statements)) <= 1 + high, case.query()
 
 
 @pytest.mark.asyncio
