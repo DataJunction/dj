@@ -21,7 +21,6 @@ from datajunction_server.api.graphql import main as graphql_main
 from datajunction_server.api.graphql import planner as planner_module
 from datajunction_server.api.graphql.fast_response import (
     FastResponder,
-    RootField,
     _Compiler,
 )
 from datajunction_server.api.graphql.planner import (
@@ -98,7 +97,6 @@ async def three_ways(client: AsyncClient, query: str, variables: dict | None = N
     with settings_override(
         graphql_query_planner=True,
         graphql_fast_response=False,
-        graphql_fast_path_clients="*",
     ):
         planned = await post(client, query, variables)
     served = responder.served
@@ -280,7 +278,10 @@ async def test_edge_cases_agree_on_all_paths(nasty) -> None:
     client, marks = nasty
     orm, served = await three_ways(client, FULL_QUERY, {"limit": 500})
     assert served == 1
-    nodes = {e["node"]["name"]: e["node"] for e in orm.json()["data"]["findNodesPaginated"]["edges"]}
+    nodes = {
+        e["node"]["name"]: e["node"]
+        for e in orm.json()["data"]["findNodesPaginated"]["edges"]
+    }
     assert marks["no_current"] not in nodes  # skipped, as on the ORM path
     assert nodes[marks["unicode"]]["current"]["displayName"] == "Ünïcödé 日本語 🎉"
     big = nodes[marks["big_json"]]["current"]["customMetadata"]
@@ -291,9 +292,7 @@ async def test_edge_cases_agree_on_all_paths(nasty) -> None:
     assert nodes[marks["attributes"]]["current"]["primaryKey"] == []
     assert nodes["default.contractor"]["owners"] == []
     assert nodes["default.contractor"]["current"]["catalog"] is None
-    microseconds = {
-        nodes[name]["current"]["updatedAt"] for name in marks["timestamps"]
-    }
+    microseconds = {nodes[name]["current"]["updatedAt"] for name in marks["timestamps"]}
     assert len(microseconds) == 3
 
 
@@ -429,10 +428,13 @@ async def test_invalid_documents_never_reach_code_generation(
         "{ findNodesPaginated(limit: 3) { edges { node { ...Missing } } } }",
         "{ findNodesPaginated(limit: 3) { edges { node { name } } } } { listTagTypes }",
     ]
-    with fast(True), mock.patch.object(
-        _Compiler,
-        "__init__",
-        side_effect=AssertionError("code generation ran"),
+    with (
+        fast(True),
+        mock.patch.object(
+            _Compiler,
+            "__init__",
+            side_effect=AssertionError("code generation ran"),
+        ),
     ):
         for query in queries:
             response = await post(seeded, query)
@@ -455,14 +457,16 @@ def test_cache_is_bounded_and_keyed_by_everything_that_matters() -> None:
 
     assert one.compiled("{" + " " * 40_000 + "__typename }", None) == "query_too_large"
     wide = "{ findNodesPaginated(limit: 3) { edges { node { name } } } }"
-    with mock.patch("datajunction_server.api.graphql.fast_response._MAX_SOURCE_CHARS", 10):
+    with mock.patch(
+        "datajunction_server.api.graphql.fast_response._MAX_SOURCE_CHARS",
+        10,
+    ):
         assert one.compiled(wide + " ", None) == "source_too_large"
     with mock.patch(
         "datajunction_server.api.graphql.fast_response._Compiler.build",
         side_effect=ValueError("boom"),
     ):
         assert one.compiled(wide + "  ", None) == "compile_error"
-    assert RootField  # imported for the registry above
 
 
 # --- schema drift ------------------------------------------------------------------
@@ -483,11 +487,23 @@ GRAPHQL_TYPES = {
 DECLINED = {
     "Node": {"revisions", "edited_by"},
     "NodeRevision": {
-        "query", "parents", "availability", "materializations", "required_dimensions",
-        "required_dimension_refs", "required_filters", "recommended_filters",
-        "effective_required_filters", "effective_recommended_filters", "fixed_grain",
-        "reaggregate", "metric_metadata", "is_derived_metric", "is_measure",
-        "extracted_measures", "cube_filters",
+        "query",
+        "parents",
+        "availability",
+        "materializations",
+        "required_dimensions",
+        "required_dimension_refs",
+        "required_filters",
+        "recommended_filters",
+        "effective_required_filters",
+        "effective_recommended_filters",
+        "fixed_grain",
+        "reaggregate",
+        "metric_metadata",
+        "is_derived_metric",
+        "is_measure",
+        "extracted_measures",
+        "cube_filters",
     },
     "User": {"oauth_provider", "is_admin"},
     "TagBase": set(),
@@ -557,12 +573,29 @@ def test_planner_declines_every_declined_field() -> None:
                 arguments={},
                 selections=[node],
             )
-        edges = SelectedField(name="edges", directives={}, arguments={}, selections=[
-            SelectedField(name="node", directives={}, arguments={}, selections=[node]),
-        ])
-        return mock.Mock(selected_fields=[SelectedField(
-            name="findNodesPaginated", directives={}, arguments={}, selections=[edges],
-        )])
+        edges = SelectedField(
+            name="edges",
+            directives={},
+            arguments={},
+            selections=[
+                SelectedField(
+                    name="node",
+                    directives={},
+                    arguments={},
+                    selections=[node],
+                ),
+            ],
+        )
+        return mock.Mock(
+            selected_fields=[
+                SelectedField(
+                    name="findNodesPaginated",
+                    directives={},
+                    arguments={},
+                    selections=[edges],
+                ),
+            ],
+        )
 
     from strawberry.utils.str_converters import to_camel_case
 
@@ -602,7 +635,7 @@ def test_compiler_declines_what_validation_would_normally_stop() -> None:
 
 @pytest.mark.asyncio
 async def test_other_protocols_skip_the_fast_path() -> None:
-    """Only plain HTTP requests are served or shadowed; others go to Strawberry."""
+    """Only plain HTTP requests are served; others go to Strawberry."""
     data = GraphQLRequestData(
         query=INDEXER_QUERY,
         variables=None,
@@ -610,9 +643,12 @@ async def test_other_protocols_skip_the_fast_path() -> None:
         extensions=None,
         protocol="multipart-subscription",
     )
-    with mock.patch.object(responder, "serve") as serve, mock.patch(
-        "strawberry.fastapi.router.GraphQLRouter.execute_operation",
-        mock.AsyncMock(return_value="streamed"),
+    with (
+        mock.patch.object(responder, "serve") as serve,
+        mock.patch(
+            "strawberry.fastapi.router.GraphQLRouter.execute_operation",
+            mock.AsyncMock(return_value="streamed"),
+        ),
     ):
         result = await graphql_main.graphql_app.execute_operation(
             mock.Mock(),

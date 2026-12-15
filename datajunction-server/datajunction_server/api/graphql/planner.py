@@ -223,7 +223,12 @@ async def _load_cube_elements(session, revisions: list[PlannedRow]) -> None:
     ids = sa.bindparam("page_ids", list(cubes), type_=ARRAY(BigInteger))
     columns: dict[int, list] = {}
     stmt = (
-        sa.select(Column.node_revision_id, Column.name, Column.dimension_column, Column.order)
+        sa.select(
+            Column.node_revision_id,
+            Column.name,
+            Column.dimension_column,
+            Column.order,
+        )
         .where(Column.node_revision_id == sa.any_(ids))
         .order_by(Column.node_revision_id, Column.order, Column.id)
     )
@@ -634,14 +639,11 @@ async def find_nodes_planned(
     """
     if not planner_enabled(info.context):
         return None
-    shadow = str(bool(info.context.get("planner_forced")))
     try:
         plan, cursor = precheck_page(info, after, unsupported)
     except Decline as reason:
         logger.debug("graphql planner declined: %s", reason)
-        count(
-            "dj.graphql.planner", result="declined", reason=reason.reason, shadow=shadow,
-        )
+        count("dj.graphql.planner", result="declined", reason=reason.reason)
         return None
 
     start = time.monotonic()
@@ -659,8 +661,8 @@ async def find_nodes_planned(
 
                 await _attach_git_info(info, nodes)  # type: ignore[arg-type]
     except Exception:
-        count("dj.graphql.planner", result="errored", shadow=shadow)
+        count("dj.graphql.planner", result="errored")
         raise
-    count("dj.graphql.planner", result="served", shadow=shadow)
+    count("dj.graphql.planner", result="served")
     timer("dj.graphql.planner_ms", (time.monotonic() - start) * 1000)
     return nodes

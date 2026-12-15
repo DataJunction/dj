@@ -69,10 +69,9 @@ def settings_override(**values):
 
 
 def planner(enabled: bool):
-    """Switch the planner on or off, for every caller."""
+    """Switch the planner on or off."""
     return settings_override(
         graphql_query_planner=enabled,
-        graphql_fast_path_clients="*",
         graphql_fast_response=False,
     )
 
