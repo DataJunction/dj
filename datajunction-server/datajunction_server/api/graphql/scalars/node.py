@@ -717,6 +717,8 @@ class NodeRevision:
         """
         Metrics for a cube node
         """
+        if isinstance(root, PlannedRow):
+            return root.cube_metrics  # type: ignore[return-value]
         if root.type != NodeType.CUBE:
             return []
 
@@ -769,6 +771,8 @@ class NodeRevision:
         """
         Dimensions for a cube node
         """
+        if isinstance(root, PlannedRow):
+            return root.cube_dimensions  # type: ignore[return-value]
         if root.type != NodeType.CUBE:
             return []
 

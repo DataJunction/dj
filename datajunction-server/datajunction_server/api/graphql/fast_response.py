@@ -56,6 +56,8 @@ _ATTRIBUTE_RESOLVERS = {
     ("NodeRevision", "catalog"),
     ("NodeRevision", "columns"),
     ("NodeRevision", "dimension_links"),
+    ("NodeRevision", "cube_metrics"),
+    ("NodeRevision", "cube_dimensions"),
 }
 # Fields read differently from ``obj.<python_name>``.
 _READERS = {

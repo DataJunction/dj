@@ -37,6 +37,7 @@ from datajunction_server.database.dimensionlink import DimensionLink
 from datajunction_server.database.node import (
     Column,
     ColumnAttribute,
+    CubeRelationship,
     Node,
     NodeRevision,
     _name_in,
@@ -44,7 +45,7 @@ from datajunction_server.database.node import (
 from datajunction_server.database.nodeowner import NodeOwner
 from datajunction_server.database.tag import Tag, TagNodeRelationship
 from datajunction_server.database.user import User
-from datajunction_server.models.node import NodeCursor
+from datajunction_server.models.node import NodeCursor, NodeType
 from datajunction_server.utils import execute_with_retry
 
 logger = logging.getLogger(__name__)
@@ -91,6 +92,14 @@ class ToMany:
 
 
 @dataclass(frozen=True)
+class Loaded:
+    """Filled in by ``load(session, rows)`` rather than a declarative query."""
+
+    type: "FieldType"
+    load: Callable
+
+
+@dataclass(frozen=True)
 class Derived:
     """A field computed from other fields (``needs`` is a sub-selection)."""
 
@@ -106,6 +115,7 @@ class FieldType:
     to_one: dict[str, ToOne] = field(default_factory=dict)
     to_many: dict[str, ToMany] = field(default_factory=dict)
     derived: dict[str, Derived] = field(default_factory=dict)
+    loaded: dict[str, Loaded] = field(default_factory=dict)
     # Attributes the existing resolvers read that the planner never fetches.
     defaults: dict[str, Any] = field(default_factory=dict)
     finish: Callable[[PlannedRow], None] | None = None
@@ -193,6 +203,76 @@ DIMENSION_LINK = FieldType(
 )
 
 
+def _cube_element_name(name: str, role: str | None) -> str:
+    """A cube column's role-qualified name, as the ORM ``Column`` property builds it."""
+    return name + (role or "")
+
+
+async def _load_cube_elements(session, revisions: list[PlannedRow]) -> None:
+    """
+    ``cubeMetrics`` and ``cubeDimensions`` names for cube revisions: the cube's
+    own columns split by whether each is a metric, ordered as the ORM path's
+    scalar-only cube fast path orders them.
+    """
+    for revision in revisions:
+        revision.cube_metrics = []
+        revision.cube_dimensions = []
+    cubes = {r._key: r for r in revisions if r.type == NodeType.CUBE}
+    if not cubes:
+        return
+    ids = sa.bindparam("page_ids", list(cubes), type_=ARRAY(BigInteger))
+    columns: dict[int, list] = {}
+    stmt = (
+        sa.select(Column.node_revision_id, Column.name, Column.dimension_column, Column.order)
+        .where(Column.node_revision_id == sa.any_(ids))
+        .order_by(Column.node_revision_id, Column.order, Column.id)
+    )
+    for rev_id, name, role, order in (await session.execute(stmt)).all():
+        columns.setdefault(rev_id, []).append((name, role, order))
+    metric_names: dict[int, set[str]] = {}
+    stmt = (
+        sa.select(CubeRelationship.cube_id, Column.name)
+        .select_from(CubeRelationship)
+        .join(Column, Column.id == CubeRelationship.cube_element_id)
+        .join(NodeRevision, NodeRevision.id == Column.node_revision_id)
+        .where(
+            CubeRelationship.cube_id == sa.any_(ids),
+            NodeRevision.type == NodeType.METRIC,
+        )
+    )
+    for cube_id, name in (await session.execute(stmt)).all():
+        metric_names.setdefault(cube_id, set()).add(name.replace("_DOT_", "."))
+    for rev_id, cube in cubes.items():
+        own = columns.get(rev_id, [])
+        metrics = metric_names.get(rev_id, set())
+        ordering = {
+            _cube_element_name(name, role).replace("_DOT_", "."): (
+                order if order is not None else index
+            )
+            for index, (name, role, order) in enumerate(own)
+        }
+        cube.cube_metrics = [
+            PlannedRow(name=name)
+            for name in sorted(
+                (name for name, _, _ in own if name in metrics),
+                key=lambda name: ordering[name],
+            )
+        ]
+        cube.cube_dimensions = [
+            PlannedRow(name=name)
+            for name in sorted(
+                (_cube_element_name(n, r) for n, r, _ in own if n not in metrics),
+                key=lambda name: ordering.get(
+                    name,
+                    ordering.get(name.split("[")[0], 0),
+                ),
+            )
+        ]
+
+
+CUBE_ELEMENT = FieldType(key=None, scalars={"name": None})
+
+
 def _set_primary_key(revision: PlannedRow) -> None:
     """The existing ``primaryKey`` resolver calls ``primary_key()`` on its root."""
     pk_columns = [c for c in revision.columns if c._primary_key_attribute]
@@ -232,7 +312,14 @@ REVISION = FieldType(
             order_by=(DimensionLink.id,),
         ),
     },
+    loaded={
+        "cube_metrics": Loaded(CUBE_ELEMENT, _load_cube_elements),
+        "cube_dimensions": Loaded(CUBE_ELEMENT, _load_cube_elements),
+    },
     derived={
+        # Cube elements are only listed for cube revisions, so ``type`` is needed.
+        "cube_metrics": Derived(needs={"type": None}),
+        "cube_dimensions": Derived(needs={"type": None}),
         "primary_key": Derived(
             needs={"columns": {"name": None, "_primary_key_attribute": {"id": None}}},
         ),
@@ -324,6 +411,7 @@ class Level:
     scalars: list[tuple[str, Any]] = field(default_factory=list)
     ones: list[tuple[str, ToOne, "Level"]] = field(default_factory=list)
     many: list[tuple[str, ToMany, "Level"]] = field(default_factory=list)
+    loaded: list[Loaded] = field(default_factory=list)
     derived: list[str] = field(default_factory=list)
     # Column positions in the statement, filled in by ``_layout``.
     scalar_pos: list[tuple[str, int]] = field(default_factory=list)
@@ -351,6 +439,9 @@ def _compile(ftype: FieldType, selection: dict[str, Any]) -> Level:
             level.many.append(
                 (name, ftype.to_many[name], _compile(ftype.to_many[name].type, sub)),
             )
+        elif name in ftype.loaded and sub:
+            _compile(ftype.loaded[name].type, sub)  # only declared fields are allowed
+            level.loaded.append(ftype.loaded[name])
         elif name in ftype.derived:
             level.derived.append(name)
         else:
@@ -369,7 +460,7 @@ def _layout(
     ``key_pos`` is where the level's key is already selected (a joined to-one's
     presence column), so it is not selected twice.
     """
-    if level.many:
+    if level.many or level.loaded:
         if key_pos is None:
             key_pos = len(cols)
             cols.append(level.type.key.label(f"{prefix}_key"))
@@ -434,6 +525,9 @@ async def _load_level(session, level: Level, rows: list[PlannedRow]) -> None:
             await _load_level(session, sub, children)
         for parent in rows:
             setattr(parent, name, grouped.get(parent._key, []))
+
+    for load in {loaded.load for loaded in level.loaded}:
+        await load(session, rows)
 
     if level.type.finish and level.derived:
         for row in rows:

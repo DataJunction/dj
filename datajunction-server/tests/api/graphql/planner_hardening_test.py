@@ -487,7 +487,7 @@ DECLINED = {
         "required_dimension_refs", "required_filters", "recommended_filters",
         "effective_required_filters", "effective_recommended_filters", "fixed_grain",
         "reaggregate", "metric_metadata", "is_derived_metric", "is_measure",
-        "extracted_measures", "cube_metrics", "cube_filters", "cube_dimensions",
+        "extracted_measures", "cube_filters",
     },
     "User": {"oauth_provider", "is_admin"},
     "TagBase": set(),
@@ -530,6 +530,7 @@ def test_every_graphql_field_is_declared_or_explicitly_declined() -> None:
             | set(ftype.to_one)
             | set(ftype.to_many)
             | set(ftype.derived)
+            | set(ftype.loaded)
         )
         fields = {
             f.extensions["strawberry-definition"].python_name
