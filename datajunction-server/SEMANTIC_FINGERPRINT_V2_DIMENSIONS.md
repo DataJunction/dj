@@ -21,7 +21,9 @@ or returns unknown, and must never be interpreted as a saved fingerprint.
 Required filters, effective recommended defaults, fixed grain, reaggregation,
 cube filters/dimensions, and cube partition declarations remain semantic.
 Metric and cube definitions may leave required filter values for query time;
-their contracts and required dimension routes remain hashed. Conflicting defaults,
+their contracts and required dimension routes remain hashed. Defaults are resolved
+together across each consumer's metrics and their derived inputs, then applied to
+every input. Explicit cube filters suppress matching defaults. Conflicting defaults,
 invalid filters, and incomplete context remain unknown.
 Presentation metadata, Spark hints, and warning-only recommendations are
 excluded. Caller filters can make defaults irrelevant at runtime; the coarse

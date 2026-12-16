@@ -595,6 +595,49 @@ async def compute_configured_v2_fingerprints(
             contracts[spec.rendered_name] = _contract(spec)
         return contracts[spec.rendered_name]
 
+    def resolve_filters(
+        metrics: list[MetricSpec],
+        filters: tuple[str, ...],
+    ) -> tuple[str, ...] | None:
+        # Resolve the whole request before applying defaults. Applying one
+        # metric's defaults first would hide conflicts in its sibling inputs.
+        pending = deque(metrics)
+        visited: set[str] = set()
+        entries: list[RequirementEntry] = []
+        while pending:
+            metric = pending.popleft()
+            metric_name = metric.rendered_name
+            if metric_name in visited:
+                continue
+            visited.add(metric_name)
+            entries.extend(
+                RequirementEntry(
+                    attributes=requirement.dimension,
+                    default=requirement.default,
+                    required=False,
+                    metrics=frozenset({metric_name}),
+                )
+                for requirement in _effective_filter_requirements(metric)
+            )
+            if metric_name not in metric_parent_cache:
+                metric_parent_cache[metric_name] = _metric_parent(metric, specs)
+            if metric_parent_cache[metric_name] is None:
+                if metric_name not in derived_inputs:
+                    derived_inputs[metric_name] = _derived_inputs(metric, specs)
+                children = derived_inputs[metric_name]
+                if children is None:
+                    return None
+                pending.extend(children)
+
+        requirements_key = canonical_json([sorted(visited), filters])
+        if requirements_key not in requirements_cache:
+            try:
+                applied, _ = apply_requirements(entries, list(filters))
+                requirements_cache[requirements_key] = tuple(applied)
+            except (DJException, TypeError, ValueError):
+                requirements_cache[requirements_key] = None
+        return requirements_cache[requirements_key]
+
     def add_demand(
         consumer: str,
         metric: MetricSpec,
@@ -606,45 +649,13 @@ async def compute_configured_v2_fingerprints(
         if metric_name in active:
             unavailable.add(consumer)
             return
-        if metric_name not in metric_parent_cache:
-            metric_parent_cache[metric_name] = _metric_parent(metric, specs)
         parent = metric_parent_cache[metric_name]
-        requirements = _effective_filter_requirements(metric)
-        entries = [
-            RequirementEntry(
-                attributes=requirement.dimension,
-                default=requirement.default,
-                required=False,
-                metrics=frozenset({metric.rendered_name}),
-            )
-            for requirement in requirements
-        ]
-        requirements_key = canonical_json(
-            [
-                [
-                    (entry.attributes, entry.default, entry.required)
-                    for entry in entries
-                ],
-                filters,
-            ],
-        )
-        if requirements_key not in requirements_cache:
-            try:
-                applied, _ = apply_requirements(entries, list(filters))
-                requirements_cache[requirements_key] = tuple(applied)
-            except (DJException, TypeError, ValueError):
-                requirements_cache[requirements_key] = None
-        effective_filters = requirements_cache[requirements_key]
-        if effective_filters is None:
-            unavailable.add(consumer)
-            return
-
         refs = set(dimensions) | set(metric.rendered_required_dimensions)
         refs.update(metric.rendered_fixed_grain or ())
         if metric.rendered_reaggregate:
             refs.update(rule.dimension for rule in metric.rendered_reaggregate.rules)
         filter_refs, parsed = _filter_columns(
-            effective_filters,
+            filters,
             filter_column_cache,
         )
         if not parsed:
@@ -653,12 +664,7 @@ async def compute_configured_v2_fingerprints(
         refs.update(filter_refs)
         contract = contract_for(metric)
         if parent is None:
-            if metric_name not in derived_inputs:
-                derived_inputs[metric_name] = _derived_inputs(metric, specs)
-            children = derived_inputs[metric_name]
-            if children is None:
-                unavailable.add(consumer)
-                return
+            children = cast(tuple[MetricSpec, ...], derived_inputs[metric_name])
             if metric_name not in formula_contracts:
                 try:
                     formula_contracts[metric_name] = {
@@ -674,7 +680,7 @@ async def compute_configured_v2_fingerprints(
                     consumer,
                     child,
                     tuple(sorted(refs)),
-                    effective_filters,
+                    filters,
                     active | {metric_name},
                 )
             return
@@ -687,34 +693,42 @@ async def compute_configured_v2_fingerprints(
                 "metric": metric.rendered_name,
                 "parent": parent,
                 "dimensions": sorted(dimensions),
-                "filters": sorted(effective_filters),
+                "filters": sorted(filters),
                 "contract": contract,
             },
         )
         compact_key = sha256(demand_key.encode("utf-8")).hexdigest()
         demands.setdefault(
             (metric.rendered_name, compact_key),
-            (metric, parent, refs, tuple(sorted(effective_filters)), contract),
+            (metric, parent, refs, tuple(sorted(filters)), contract),
         )
         consumers[consumer].add((metric.rendered_name, compact_key))
 
     for name, spec in specs.items():
         if name not in selected:
             continue
+        requested_metrics: list[MetricSpec] = []
+        dimensions: tuple[str, ...] = ()
+        filters: tuple[str, ...] = ()
         if isinstance(spec, MetricSpec):
-            add_demand(name, spec)
+            requested_metrics.append(spec)
         elif isinstance(spec, CubeSpec):
+            dimensions = tuple(spec.rendered_dimensions)
+            filters = tuple(spec.rendered_filters)
             for metric_name in spec.rendered_metrics:
                 metric = specs.get(metric_name)
                 if not isinstance(metric, MetricSpec):
                     unavailable.add(name)
                     continue
-                add_demand(
-                    name,
-                    metric,
-                    tuple(spec.rendered_dimensions),
-                    tuple(spec.rendered_filters),
-                )
+                requested_metrics.append(metric)
+        else:
+            continue
+        effective_filters = resolve_filters(requested_metrics, filters)
+        if effective_filters is None:
+            unavailable.add(name)
+            continue
+        for metric in requested_metrics:
+            add_demand(name, metric, dimensions, effective_filters)
 
     nodes = {
         name: node for name, node in formula_graph.nodes.items() if name in selected
