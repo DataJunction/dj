@@ -425,7 +425,6 @@ def test_combiner_merges_druid_overrides():
         },
         "tuningConfig": {
             "partitionsSpec": {
-                "targetPartitionSize": 5000000,
                 "type": "hashed",
                 "targetRowsPerSegment": 1000000,
             },
@@ -434,6 +433,45 @@ def test_combiner_merges_druid_overrides():
         },
         "ioConfig": {"appendToExisting": True},
     }
+
+
+@pytest.mark.parametrize(
+    "override, expected",
+    [
+        # Each size setting replaces the generated one: Druid accepts at most one.
+        (
+            {"targetRowsPerSegment": 500000},
+            {"type": "hashed", "targetRowsPerSegment": 500000},
+        ),
+        (
+            {"maxRowsPerSegment": 500000},
+            {"type": "hashed", "maxRowsPerSegment": 500000},
+        ),
+        ({"numShards": 4}, {"type": "hashed", "numShards": 4}),
+        (
+            {"targetPartitionSize": 100},
+            {"type": "hashed", "targetPartitionSize": 100},
+        ),
+        # An override with no size setting keeps the generated one.
+        (
+            {"partitionDimensions": ["order_date"]},
+            {
+                "type": "hashed",
+                "targetPartitionSize": 5000000,
+                "partitionDimensions": ["order_date"],
+            },
+        ),
+    ],
+)
+def test_combiner_druid_override_keeps_one_partition_size(override, expected):
+    """
+    A size setting in the override replaces the generated `targetPartitionSize`,
+    so the merged partitionsSpec never has two (Druid rejects that).
+    """
+    combiner = _combiner(
+        druid_overrides={"tuningConfig": {"partitionsSpec": override}},
+    )
+    assert combiner.build_druid_spec()["tuningConfig"]["partitionsSpec"] == expected
 
 
 class TestDruidCubeV3ConfigDruidCubeConfigCompatibility:
