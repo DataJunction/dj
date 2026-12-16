@@ -7314,8 +7314,9 @@ class TestDeclaredCubeMaterializations:
         /cubes/{name}/materialize` stores the same `DruidCubeMaterializationJob` the
         fused path derives -- so a planner row read as intent to rebuild recovers as a
         fused materialization: the planner's workflow stopped and a fused one
-        scheduled in its place. It is left exactly where it is instead, and the
-        warning the cube earns says something true about it.
+        scheduled in its place. An unchanged push leaves it exactly where it is
+        instead, and the warning the cube earns says something true about it. A new
+        revision stops the planner's workflow and rebuilds nothing.
         """
         namespace = "cube_mat_planner"
         cube_name = f"{namespace}.default.repairs_cube"
@@ -7367,8 +7368,10 @@ class TestDeclaredCubeMaterializations:
             planner_row,
         ]
 
-        # And so does a push that gives the cube a new revision, which would
-        # otherwise carry the planner's row over as a fused one.
+        # A push that gives the cube a new revision does not carry the planner's
+        # row over as a fused one. It stops the planner's workflow: left running,
+        # it builds the old definition, and its availability posts can land on the
+        # new revision (DJ-17). The planner builds the new revision when asked.
         nodes[-1] = self._cube(
             metrics=[
                 "${prefix}default.avg_length_of_employment",
@@ -7381,11 +7384,16 @@ class TestDeclaredCubeMaterializations:
         )
         assert data["status"] == "success", data
         assert self._materialization_results(data) == []
-        assert mock_qs.method_calls == []
+        assert mock_qs.method_calls == [
+            mock.call.deactivate_workflows(
+                workflow_names=["planner-workflow"],
+                request_headers=mock.ANY,
+            ),
+        ]
         assert await self._persisted_materializations(client, cube_name) == []
         session.expire_all()
         assert [
-            (row.name, row.deactivated_at)
+            (row.name, row.deactivated_at is not None)
             for row in (
                 (
                     await session.execute(
@@ -7397,7 +7405,7 @@ class TestDeclaredCubeMaterializations:
                 .scalars()
                 .all()
             )
-        ] == [("druid_cube_v3", None)]
+        ] == [("druid_cube_v3", True)]
 
     @pytest.mark.asyncio
     async def test_serialized_spec_tears_nothing_down(

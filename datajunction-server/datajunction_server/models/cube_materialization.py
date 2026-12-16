@@ -1,6 +1,7 @@
 """Models related to cube materialization"""
 
 import hashlib
+import re
 from collections.abc import Iterable
 from typing import Any, Literal
 
@@ -59,9 +60,11 @@ def version_from_materialized_table(
 
     Inverse of ``materialized_table_name``. Tolerates an optional
     ``druid_datasource_prefix`` (Druid datasources are prefixed; other engines
-    report the bare table). Returns ``None`` when ``table`` is not a
-    materialized name for ``node_name`` (e.g. a source table or another node),
-    so callers can fall back safely.
+    report the bare table). Also reads the cube planner's default datasource,
+    ``dj_<node_name>_<node_version>`` with no hash (``POST
+    /cubes/{name}/materialize``). Returns ``None`` when ``table`` is not a
+    materialized name for ``node_name`` (e.g. a source table, another node, or
+    a custom planner ``druid_datasource``), so callers can fall back safely.
     """
     from datajunction_server.utils import get_settings
 
@@ -70,6 +73,11 @@ def version_from_materialized_table(
     if prefix and candidate.startswith(prefix):
         candidate = candidate[len(prefix) :]
     stem = f"{node_name}_".replace(".", "_")
+    planner_stem = f"dj_{stem}"
+    if table.startswith(planner_stem):
+        version_part = table[len(planner_stem) :]
+        if re.fullmatch(r"v\d+(_\d+)*", version_part):
+            return version_part.replace("_", ".")
     if not candidate.startswith(stem):
         return None
     version_part, sep, hash_part = candidate[len(stem) :].rpartition("_")

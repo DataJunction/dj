@@ -171,10 +171,12 @@ async def add_availability_state(
                 ),
             )
 
-    # Merge the new availability state with the current availability state if one exists
+    # Merge the new availability state with the current availability state if one
+    # exists, unless the producer asks to replace it.
     old_availability = node_revision.availability
     if (
-        old_availability
+        not data.replace
+        and old_availability
         and old_availability.catalog == data.catalog
         and old_availability.schema_ == data.schema_
         and old_availability.table == data.table

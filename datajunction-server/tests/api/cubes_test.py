@@ -7426,22 +7426,24 @@ class TestStopStaleCubeMaterializationWorkflows:
         ]
 
     @pytest.mark.asyncio
-    async def test_cube_planner_materialization_is_not_swapped(
+    async def test_cube_planner_materialization_is_stopped_not_rebuilt(
         self,
         client_with_repairs_cube: AsyncClient,
         module__session: AsyncSession,
         mocker,
     ):
         """
-        A cube planner materialization is not carried onto the new revision.
+        A cube planner materialization is not carried onto the new revision, but
+        its workflow is stopped.
 
         The two cube dialects are indistinguishable by job -- `POST
         /cubes/{name}/materialize` stores the same `DruidCubeMaterializationJob` the
         fused path derives -- so a planner row read as intent to rebuild recovers as
         a fused materialization. On a cube that has both, the two rebuilds derive one
         name and the edit dies on `name_node_revision_uniq`, after the new revision
-        has already been committed. The planner's row is left where it is instead,
-        still active, and the fused one swaps as it always did.
+        has already been committed. So the planner's row is not rebuilt. It is
+        deactivated and its workflow is stopped: left running, it keeps building
+        the old definition. The fused one swaps as it always did.
         """
         cube_name = "default.stop_workflows_cube_planner"
         response = await client_with_repairs_cube.post(
@@ -7528,17 +7530,93 @@ class TestStopStaleCubeMaterializationWorkflows:
         fused_name = "druid_cube__incremental_time__default.hard_hat.hire_date"
         assert await self._materialization_states(module__session, cube_name) == [
             ("v1.0", fused_name, True),
-            ("v1.0", "druid_cube_v3", False),
+            ("v1.0", "druid_cube_v3", True),
             ("v2.0", fused_name, False),
         ]
-        # The planner's workflow is not among those stopped: only the fused row is
-        # superseded, and it carries no workflow names of its own.
-        assert mock_deactivate_workflows.call_args_list == []
+        # The planner's workflow is stopped by the names in its config. The fused
+        # row carries no workflow names of its own, so it uses the legacy stop.
+        mock_deactivate_workflows.assert_called_once_with(
+            workflow_names=["planner-workflow"],
+            request_headers=mock.ANY,
+        )
         mock_deactivate_cube_workflow.assert_called_once_with(
             cube_name,
             version="v1.0",
             request_headers=mock.ANY,
         )
+
+    @pytest.mark.asyncio
+    async def test_cube_planner_only_cube_stops_its_workflow(
+        self,
+        client_with_repairs_cube: AsyncClient,
+        module__session: AsyncSession,
+        mocker,
+    ):
+        """
+        A version bump of a cube that only the cube planner materialized stops the
+        planner's workflow and rebuilds nothing. Left running, the old workflow
+        builds the old definition, and its availability posts can land on the new
+        revision (DJ-17). The planner builds the new revision when asked.
+        """
+        cube_name = "default.stop_workflows_cube_planner_only"
+        response = await client_with_repairs_cube.post(
+            "/nodes/cube/",
+            json={
+                "metrics": list(self.METRICS),
+                "dimensions": list(self.DIMENSIONS),
+                "description": "Cube of repair metrics",
+                "mode": "published",
+                "name": cube_name,
+            },
+        )
+        assert response.status_code < 400, response.json()
+        revision_id = (
+            await module__session.execute(
+                select(NodeRevision.id).where(NodeRevision.name == cube_name),
+            )
+        ).scalar_one()
+        module__session.add(
+            Materialization(
+                node_revision_id=revision_id,
+                name="druid_cube_v3",
+                strategy=MaterializationStrategy.INCREMENTAL_TIME,
+                schedule="@daily",
+                config={"version": "v3", "workflow_names": ["planner-only-workflow"]},
+                job="DruidCubeMaterializationJob",
+            ),
+        )
+        await module__session.commit()
+
+        qs_client = client_with_repairs_cube.app.dependency_overrides[
+            get_query_service_client
+        ]()
+        mock_materialize = mocker.patch.object(qs_client, "materialize")
+        mock_deactivate_cube_workflow = mocker.patch.object(
+            qs_client,
+            "deactivate_cube_workflow",
+        )
+        mock_deactivate_workflows = mocker.patch.object(
+            qs_client,
+            "deactivate_workflows",
+            return_value={"status": "deactivated"},
+        )
+
+        response = await client_with_repairs_cube.patch(
+            f"/nodes/{cube_name}",
+            json={"dimensions": ["default.hard_hat.state"]},
+        )
+        assert response.status_code == 200, response.json()
+        assert response.json()["version"] == "v2.0"
+
+        assert await self._materialization_states(module__session, cube_name) == [
+            ("v1.0", "druid_cube_v3", True),
+        ]
+        mock_deactivate_workflows.assert_called_once_with(
+            workflow_names=["planner-only-workflow"],
+            request_headers=mock.ANY,
+        )
+        mock_deactivate_cube_workflow.assert_not_called()
+        mock_materialize.assert_not_called()
 
 
 @pytest.mark.asyncio
