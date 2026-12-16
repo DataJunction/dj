@@ -9,6 +9,7 @@ Hypothesis profiles for the property tests, chosen with `DJ_PBT_PROFILE`:
 
 import os
 
+import pytest
 from hypothesis import HealthCheck, Phase, settings
 
 from tests.property.budget import profile
@@ -40,3 +41,9 @@ settings.load_profile(profile())
 collect_ignore = (
     [] if os.environ.get("DJ_PBT_PROFILE") else ["sql_planner_property_test.py"]
 )
+
+
+@pytest.fixture(scope="module")
+def graph_cache() -> dict:
+    """Graphs built by `shared_graph`; lives as long as the module's database."""
+    return {}
