@@ -1105,6 +1105,20 @@ def _new_frozen_measure(
     )
 
 
+def _canonical_aggregation(aggregation: str | None, expression: str) -> str | None:
+    """
+    Return `F` for an aggregation spelled `F(<expression>)`, else the input.
+
+    `COUNT` and `COUNT(x)` over the expression `x` are the same measure. COVAR
+    and CORR stored their count as `COUNT(x)` before they used `COUNT`, so
+    measures that are frozen already must still match.
+    """
+    name, bracket, rest = (aggregation or "").partition("(")
+    if bracket and name.isidentifier() and rest == f"{expression})":
+        return name
+    return aggregation
+
+
 def _raise_if_frozen_measure_conflicts(
     frozen_measure: FrozenMeasure,
     measure: MetricComponent,
@@ -1114,7 +1128,8 @@ def _raise_if_frozen_measure_conflicts(
     """
     if (
         frozen_measure.expression == measure.expression
-        and frozen_measure.aggregation == measure.aggregation
+        and _canonical_aggregation(frozen_measure.aggregation, measure.expression)
+        == _canonical_aggregation(measure.aggregation, measure.expression)
         and component_params_match(measure, frozen_measure.params)
         and _aggregation_rule_identity(frozen_measure.rule)
         == _aggregation_rule_identity(measure.rule)
