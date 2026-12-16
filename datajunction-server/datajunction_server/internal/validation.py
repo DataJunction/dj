@@ -1426,6 +1426,16 @@ def validate_metric_query(query_ast: ast.Query, name: str) -> None:
             f"Metric {name} has an invalid query, should have an aggregate expression",
         )
 
+    for func in projection_0.find_all(ast.Function):
+        if func.quantifier == ast.SetQuantifier.Distinct and len(func.args) > 1:
+            # DJ decomposes a DISTINCT aggregation over its first argument only.
+            raise DJInvalidMetricQueryException(
+                f"Metric {name} has an invalid query: `{func.name}(DISTINCT "
+                f"{', '.join(str(arg) for arg in func.args)})` has DISTINCT over "
+                f"{len(func.args)} arguments. DJ supports DISTINCT over one "
+                "expression only.",
+            )
+
     if query_ast.select.where:
         raise DJInvalidMetricQueryException(
             "Metric cannot have a WHERE clause. Please use IF(<clause>, ...) instead",
