@@ -495,6 +495,7 @@ def _opaque_sql_references(
             continue
         contexts = _query_contexts(node)
         if not contexts:
+            unresolved = True
             continue
         table_query = contexts[0]
         identifier = node.multipartIdentifier()
@@ -963,7 +964,7 @@ def _opaque_dimension_output_dependencies(
         if not matching_dimensions:
             continue
         dimension = max(matching_dimensions, key=lambda name: (len(name), name))
-        attribute = reference[len(dimension) + 1 :].split(".", 1)[0]
+        attribute = reference[len(dimension) + 1 :].split(".")[0]
         dependencies.add(
             (
                 f"opaque_dimension_output:{dimension}:{attribute}",
@@ -1084,10 +1085,13 @@ def _implicit_dimension_link_context(
             return ancestry_cache[node]
         if node in active:
             return None
-        spec = specs[node]
+        spec = specs.get(node)
         if isinstance(spec, SourceSpec):
             ancestry_cache[node] = frozenset({node})
             return ancestry_cache[node]
+        if spec is None:
+            ancestry_cache[node] = None
+            return None
         if node not in relation_cache:
             captured_parents, unresolved = _opaque_relation_references(spec)
             relation_cache[node] = (frozenset(captured_parents), unresolved)

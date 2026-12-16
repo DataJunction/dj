@@ -50,6 +50,7 @@ from datajunction_server.semantic_fingerprints.v2_dependencies import (
     _join_columns,
     _JoinColumnCache,
     _opaque_query_tokens,
+    _resolve_node_name,
 )
 from datajunction_server.sql.parsing import ast
 from datajunction_server.sql.parsing.backends.antlr4 import parse
@@ -107,8 +108,9 @@ def _resolved_node(reference: str, specs: Mapping[str, NodeSpec]) -> str | None:
         candidate = ".".join(parts[:end])
         if candidate in specs:
             return candidate
-    matches = [name for name in specs if name.rsplit(".", 1)[-1] == parts[0]]
-    return matches[0] if len(matches) == 1 else None
+    # Snapshot shorthand, not planner namespace inference: use the intrinsic
+    # resolver's unique-suffix rule and never choose among ambiguous short names.
+    return _resolve_node_name(parts[0], specs)
 
 
 def _dimension_ref(
@@ -174,6 +176,13 @@ def _ancestors(
     specs: Mapping[str, NodeSpec],
     cache: _AncestryCache,
 ) -> set[str] | None:
+    """Find row-provider ancestry from analyzable SQL.
+
+    Unlike the opaque walk in v2_dependencies, this requires a source or a
+    transform/dimension with actual table inputs. The opaque walk also retains
+    metric inputs and SQL captured when AST analysis is unsupported. Keep those
+    fallback semantics separate from the evidence required for configured joins.
+    """
     active: set[str] = set()
 
     def visit(name: str) -> frozenset[str] | None:
@@ -286,6 +295,8 @@ def _context_links(
     specs: Mapping[str, NodeSpec],
     link_index: _ContextLinkIndex,
 ) -> tuple[list[tuple[str, str, object]], bool]:
+    # requested_role: None accepts any role, "" only unroled links, and a
+    # nonempty string requires that exact sequence of roles along the path.
     outgoing = link_index
     relevant = {}
     for target, requested_role in sorted(
@@ -314,6 +325,8 @@ def _context_links(
                 if roles[consumed:end] != link_roles:
                     continue
                 if next_node not in specs:
+                    # Its unseen links could lead to the target. Fail closed
+                    # even if another complete route to the target exists.
                     incomplete = True
                     continue
                 state = (next_node, end)
@@ -685,7 +698,9 @@ async def compute_configured_v2_fingerprints(
                 )
             return
         refs = {
-            f"{parent}.{reference}" if "." not in reference else reference
+            f"{parent}.{reference}"
+            if "." not in reference.partition("[")[0]
+            else reference
             for reference in refs
         }
         demand_key = canonical_json(
@@ -697,6 +712,7 @@ async def compute_configured_v2_fingerprints(
                 "contract": contract,
             },
         )
+        # Bound ComponentKey names regardless of the size of the demand payload.
         compact_key = sha256(demand_key.encode("utf-8")).hexdigest()
         demands.setdefault(
             (metric.rendered_name, compact_key),

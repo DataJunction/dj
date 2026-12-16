@@ -194,15 +194,25 @@ def test_implicit_dimension_context_handles_absent_targets_and_no_references():
         ({"ns.input": (frozenset(), True)}, ("ns.input",)),
         ({"ns.input": (frozenset({"ns.missing"}), False)}, ("ns.input",)),
         ({}, ("ns.missing",)),
+        ({}, ("ns.ghost",)),
         ({}, ()),
     ],
 )
 def test_implicit_dimension_ancestry_fails_closed(
     relation_cache,
     relation_references,
+    monkeypatch,
 ):
     specs = _route_specs()
     specs["ns.input"] = TransformSpec(name="ns.input", query="SELECT 1")
+    resolve = v2_dependencies._resolve_node_name
+    monkeypatch.setattr(
+        v2_dependencies,
+        "_resolve_node_name",
+        lambda reference, current_specs: (
+            "ns.ghost" if reference == "ns.ghost" else resolve(reference, current_specs)
+        ),
+    )
     _, _, unresolved = _implicit_dimension_link_context(
         _query("SELECT 1 FROM ns.fact"),
         specs,

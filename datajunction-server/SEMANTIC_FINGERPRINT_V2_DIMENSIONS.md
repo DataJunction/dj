@@ -18,16 +18,17 @@ independent because context does not automatically include the fact provider's
 whole-node hash. Unsupported or incomplete evidence retains a whole dependency
 or returns unknown, and must never be interpreted as a saved fingerprint.
 
-Required filters, effective recommended defaults, fixed grain, reaggregation,
-cube filters/dimensions, and cube partition declarations remain semantic.
-Metric and cube definitions may leave required filter values for query time;
-their contracts and required dimension routes remain hashed. Defaults are resolved
-together across each consumer's metrics and their derived inputs, then applied to
-every input. Explicit cube filters suppress matching defaults. Conflicting defaults,
-invalid filters, and incomplete context remain unknown.
-Presentation metadata, Spark hints, and warning-only recommendations are
-excluded. Caller filters can make defaults irrelevant at runtime; the coarse
-context may still retain those defaults and report an extra change.
+Required and recommended filter defaults, fixed grain, reaggregation, explicit
+required dimensions, cube filters/dimensions, and cube partition declarations
+remain semantic. Filter requirements without defaults are validation-only and
+excluded, including their declared attributes; their query-time values are not
+part of the configured definition. Defaults are resolved together across each
+consumer's metrics and their derived inputs, then applied to every input.
+Explicit cube filters suppress matching defaults and their requirement attributes.
+Conflicting defaults, invalid filters, and incomplete context remain unknown.
+Presentation metadata, Spark hints, and warning-only recommendations are excluded.
+Caller filters can make defaults irrelevant at runtime; the coarse context may
+still retain those defaults and report an extra change.
 
 The configured graph is conservative. It provides fewer independence claims
 than the previous selected-path candidate. Complex SQL uses the intrinsic

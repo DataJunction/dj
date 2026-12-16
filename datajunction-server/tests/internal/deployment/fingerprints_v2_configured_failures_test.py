@@ -119,6 +119,89 @@ def test_context_links_ignore_invalid_links_and_report_missing_targets():
     assert not routes and not complete
 
 
+@pytest.mark.parametrize(
+    "requested_role,missing_role,complete",
+    [
+        ("", "", False),
+        ("", "other", True),
+        (None, "other", False),
+        ("home", "other", True),
+        ("home", "home", False),
+    ],
+)
+def test_dangling_link_with_compatible_role_makes_context_incomplete(
+    requested_role,
+    missing_role,
+    complete,
+):
+    nodes = specs()
+    nodes["ns.fact"].dimension_links[0].role = requested_role or None
+    nodes["ns.fact"].dimension_links.append(
+        DimensionJoinLinkSpec(
+            dimension_node="ns.missing",
+            join_on="ns.fact.region_id = ns.missing.id",
+            role=missing_role or None,
+        ),
+    )
+
+    routes, actual_complete = configured._context_links(
+        {"ns.fact"},
+        {("ns.country", requested_role)},
+        nodes,
+        configured._context_link_index(nodes),
+    )
+
+    assert actual_complete is complete
+    assert bool(routes) is complete
+
+
+@pytest.mark.parametrize(
+    "requested_role,complete",
+    [("", False), (None, True), ("home", True)],
+)
+def test_no_role_request_does_not_traverse_role_bearing_link(requested_role, complete):
+    nodes = specs()
+    nodes["ns.fact"].dimension_links[0].role = "home"
+
+    routes, actual_complete = configured._context_links(
+        {"ns.fact"},
+        {("ns.country", requested_role)},
+        nodes,
+        configured._context_link_index(nodes),
+    )
+
+    assert actual_complete is complete
+    assert bool(routes) is complete
+
+
+def test_ambiguous_short_dimension_name_is_unknown():
+    nodes = specs()
+    nodes["other.country"] = nodes["ns.country"].model_copy(
+        update={"name": "other.country"},
+    )
+    nodes["ns.total"].required_dimensions = ["country.name"]
+
+    assert configured._resolved_node("country", nodes) is None
+    assert configured._dimension_ref("country.name", nodes) is None
+    assert configured._resolved_node("ns.country.name", nodes) == "ns.country"
+    assert evaluate(nodes).nodes["ns.total"].full.digest is None
+
+
+def test_bare_required_dimension_with_dotted_role_keeps_parent_qualification():
+    nodes = specs()
+    nodes["ns.country"].dimension_links = [
+        DimensionJoinLinkSpec(
+            dimension_node="ns.country",
+            join_on="ns.country.id = ns.country.id",
+            role="home.role",
+        ),
+    ]
+    nodes["ns.total"].query = "SELECT COUNT(*) FROM ns.country"
+    nodes["ns.total"].required_dimensions = ["name[home.role]"]
+
+    assert evaluate(nodes).nodes["ns.total"].full.digest
+
+
 def test_demand_context_returns_unknown_for_unresolved_or_unparseable_inputs(
     monkeypatch,
 ):

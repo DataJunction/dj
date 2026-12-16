@@ -132,6 +132,24 @@ def test_derived_metric_own_default_conflicts_with_inherited_default():
 
 
 @pytest.mark.parametrize("topology", ["cube", "derived", "nested"])
+def test_explicit_cube_filter_does_not_hide_conflicts_on_other_dimensions(topology):
+    nodes, _ = combined_specs(topology)
+    for name, value in (("ns.total", 1), ("ns.count", 2)):
+        nodes[name].required_filters.append(
+            FilterRequirement(
+                dimension=["ns.country.id"],
+                default=f"ns.country.id = {value}",
+            ),
+        )
+    nodes["ns.by_country"].filters = ["ns.country.name = 'GB'"]
+
+    assert evaluate(nodes).nodes["ns.by_country"].full.digest is None
+
+    nodes["ns.by_country"].filters.append("ns.country.id = 3")
+    assert evaluate(nodes).nodes["ns.by_country"].full.digest
+
+
+@pytest.mark.parametrize("topology", ["cube", "derived", "nested"])
 def test_combined_metrics_allow_required_filters_without_query_time_values(topology):
     nodes, consumer = combined_specs(topology, defaults=(None, None))
 

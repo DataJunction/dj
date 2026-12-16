@@ -201,7 +201,7 @@ def test_opaque_sql_tolerates_incomplete_contexts_and_missing_schemas(monkeypatc
         assert deps._opaque_sql_references(project, {source.rendered_name: source}) == (
             {"ns.source"},
             set(),
-            False,
+            True,
         )
 
     external = TransformSpec(
