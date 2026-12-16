@@ -1935,17 +1935,20 @@ def build_dimension_attribute(
                     semantic_entity=full_column_name,
                 )
 
-                # Apply COALESCE with default_value if configured
-                if link.default_value is not None:  # pragma: no cover
+                # Apply COALESCE with default_value if configured and the
+                # column's type can hold it
+                default_literal = (
+                    dimension_link_default_literal(
+                        link.default_value,
+                        str(col.type) if col.type else None,  # type: ignore
+                    )
+                    if link.default_value is not None
+                    else None
+                )
+                if default_literal is not None:  # pragma: no cover
                     coalesce_expr = ast.Function(
                         ast.Name("COALESCE"),
-                        args=[
-                            column,
-                            dimension_link_default_literal(
-                                link.default_value,
-                                str(col.type) if col.type else None,  # type: ignore
-                            ),
-                        ],
+                        args=[column, default_literal],
                     )
                     if alias:
                         aliased = coalesce_expr.set_alias(ast.Name(alias))
