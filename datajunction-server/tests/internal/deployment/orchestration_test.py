@@ -52,6 +52,7 @@ from datajunction_server.internal.deployment.validation import (
     CubeValidationData,
     NodeValidationResult,
 )
+from datajunction_server.internal.nodes import copy_nodes_to_namespace
 from datajunction_server.internal.materializations import (
     CoverageBackfill,
     CubeMaterializationSwap,
@@ -2973,6 +2974,83 @@ async def test_cube_with_invalid_metric_respects_publication_mode(
         assert saved.current.mode.value == "draft"
         assert saved.current.status == NodeStatus.INVALID
         assert metric_name in [parent.name for parent in saved.current.parents]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["draft", "published"])
+async def test_copied_cube_rechecks_metrics_invalidated_during_copy(
+    client,
+    session,
+    current_user,
+    mode,
+):
+    """A legacy metric-reading transform invalidates copied descendants, including cubes."""
+    source = "legacy_cube_source"
+    target = "legacy_cube_copy"
+    await DeploymentOrchestrator(
+        deployment_spec=DeploymentSpec(
+            namespace=source,
+            nodes=[
+                MetricSpec(
+                    name="base",
+                    query="SELECT COUNT(*) FROM default.repair_orders",
+                ),
+                TransformSpec(
+                    name="relation",
+                    mode="draft",
+                    query="SELECT 1 AS id FROM default.repair_orders",
+                ),
+                MetricSpec(
+                    name="total",
+                    mode="draft",
+                    query="SELECT SUM(id) FROM ${prefix}relation",
+                ),
+                CubeSpec(name="cube", metrics=["${prefix}total"], mode=mode),
+            ],
+        ),
+        deployment_id=str(uuid4()),
+        session=session,
+        context=DeploymentContext(current_user=current_user),
+    ).execute()
+
+    # Simulate a graph saved before metric inputs were forbidden. Every source
+    # revision still says VALID; the copy must check its newly created parents.
+    base = await Node.get_by_name(session, f"{source}.base")
+    relation = await Node.get_by_name(session, f"{source}.relation")
+    relation.current.query = f"SELECT 1 AS id FROM {source}.base"
+    relation.current.parents = [base]
+    await session.commit()
+
+    if mode == "published":
+        with pytest.raises(DJInvalidDeploymentConfig) as exc:
+            await copy_nodes_to_namespace(session, source, target, current_user)
+        assert any(
+            error.code == ErrorCode.INVALID_CUBE and f"{target}.total" in error.message
+            for error in exc.value.errors
+        )
+        copied_names = await session.scalars(
+            select(Node.name).where(Node.namespace == target),
+        )
+        assert copied_names.all() == []
+    else:
+        results = await copy_nodes_to_namespace(session, source, target, current_user)
+        assert {
+            result.name: result.status.value
+            for result in results
+            if result.deploy_type == DeploymentResult.Type.NODE
+        } == {
+            f"{target}.base": "success",
+            f"{target}.relation": "invalid",
+            f"{target}.total": "invalid",
+            f"{target}.cube": "invalid",
+        }
+        cube = await Node.get_by_name(session, f"{target}.cube")
+        assert cube.current.status == NodeStatus.INVALID
+        assert [parent.name for parent in cube.current.parents] == [f"{target}.total"]
+
+    for name in ("base", "relation", "total", "cube"):
+        original = await Node.get_by_name(session, f"{source}.{name}")
+        assert original.current.status == NodeStatus.VALID
 
 
 @pytest.mark.asyncio
