@@ -34,6 +34,7 @@ from datajunction_server.database.preaggregation import (
     compute_grain_group_hash,
     compute_preagg_hash,
 )
+from datajunction_server.errors import DJInvalidInputException
 from datajunction_server.models.decompose import (
     Aggregability,
     AggregationRule,
@@ -1149,6 +1150,38 @@ class TestBuildCombinerSqlFromPreaggs:
 
         # SQL should reference the pre-agg tables
         assert result.sql is not None
+
+    @pytest.mark.asyncio
+    async def test_build_combiner_sql_from_preaggs_rejects_different_grains(
+        self,
+        session,
+        client_with_build_v3,
+    ):
+        """
+        A count distinct on one fact keeps its grain column (order_id), so its
+        grain group is finer than the other fact's. Joining them on the shared
+        grain would drop order_id while the combiner still reads it, so
+        DJ rejects the combination.
+        """
+        with pytest.raises(DJInvalidInputException) as exc_info:
+            await build_combiner_sql_from_preaggs(
+                session=session,
+                metrics=["v3.order_count", "v3.page_view_count"],
+                dimensions=["v3.product.category"],
+            )
+        message = str(exc_info.value)
+        assert "different grains" in message
+        assert "v3.order_details at [category, order_id]" in message
+        assert "v3.page_views_enriched at [category]" in message
+
+        # One fact with a count distinct is one grain group, so it still works.
+        result, _, _ = await build_combiner_sql_from_preaggs(
+            session=session,
+            metrics=["v3.order_count", "v3.total_revenue"],
+            dimensions=["v3.product.category"],
+        )
+        assert result.grain_groups_combined == 1
+        assert "order_id" in [col.name for col in result.columns]
 
     @pytest.mark.asyncio
     async def test_build_combiner_sql_from_preaggs_with_existing_preagg(
