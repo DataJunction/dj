@@ -14,6 +14,12 @@ class DJDruid(Druid):
     # Druid TIME_FORMAT uses Java/Joda patterns, like Spark DATE_FORMAT.
     TIME_MAPPING = Hive.TIME_MAPPING
 
+    # Druid divides two integers as integers (5 / 2 = 2). Spark, the input
+    # dialect, always divides as a fraction (2.5). With typed division,
+    # SQLGlot casts the left side of a Spark "/" to DOUBLE unless one side
+    # is already a floating-point type.
+    TYPED_DIVISION = True
+
     class Generator(Druid.Generator):
         """Generate native Druid functions rather than generic SQL functions."""
 

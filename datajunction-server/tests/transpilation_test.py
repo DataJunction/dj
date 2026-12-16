@@ -214,6 +214,44 @@ def test_druid_try_cast():
 
 
 @pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        # Integer operands: cast, so Druid does not truncate (5 / 2 = 2.5)
+        (
+            "SELECT SUM(qty) * 1 / COUNT(*) FROM t",
+            "SELECT CAST(SUM(qty) * 1 AS DOUBLE) / NULLIF(COUNT(*), 0) FROM t",
+        ),
+        ("SELECT 5 / 2", "SELECT CAST(5 AS DOUBLE) / NULLIF(2, 0)"),
+        # A floating-point operand already divides as a fraction
+        (
+            "SELECT CAST(a AS DOUBLE) / b FROM t",
+            "SELECT CAST(a AS DOUBLE) / NULLIF(b, 0) FROM t",
+        ),
+        ("SELECT a / 2.5E0 FROM t", "SELECT a / NULLIF(2.5E0, 0) FROM t"),
+    ],
+)
+def test_druid_division_is_typed(query, expected):
+    """A Spark "/" divides as a fraction in Druid too (DJ-41)."""
+    result = SQLGlotTranspilationPlugin().transpile_sql(
+        query,
+        input_dialect=Dialect.SPARK,
+        output_dialect=Dialect.DRUID,
+    )
+    assert sqlglot.parse_one(result, read="druid").sql(dialect="druid") == expected
+
+
+def test_druid_division_uses_schema_types():
+    """A DOUBLE column from the schema is not cast again."""
+    result = SQLGlotTranspilationPlugin().transpile_sql(
+        "SELECT amount / qty FROM db.t",
+        input_dialect=Dialect.SPARK,
+        output_dialect=Dialect.DRUID,
+        schema={"db": {"t": {"amount": "double", "qty": "bigint"}}},
+    )
+    assert "CAST" not in result
+
+
+@pytest.mark.parametrize(
     ("dialect", "expected"),
     [
         (
