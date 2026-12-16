@@ -55,6 +55,7 @@ from datajunction_server.internal.access.authorization import (
     get_access_checker,
 )
 from datajunction_server.models.access import ResourceAction
+from datajunction_server.internal.branch_guard import reject_on_branch
 from datajunction_server.internal.preaggregations import (
     register_external_preaggregations,
 )
@@ -853,6 +854,7 @@ async def materialize_preaggregation(
         raise DJDoesNotExistException(f"Pre-aggregation with ID {preagg_id} not found")
 
     await _authorize_preagg_write(access_checker, preagg)
+    await reject_on_branch(session, preagg.node_revision.name, "Creating a workflow")
 
     if preagg.strategy == MaterializationStrategy.EXTERNAL:
         raise DJInvalidInputException(
@@ -1378,6 +1380,7 @@ async def run_preagg_backfill(
         raise DJDoesNotExistException(f"Pre-aggregation with ID {preagg_id} not found")
 
     await _authorize_preagg_write(access_checker, preagg)
+    await reject_on_branch(session, preagg.node_revision.name, "Backfilling")
 
     if preagg.strategy == MaterializationStrategy.EXTERNAL:
         raise DJInvalidInputException(

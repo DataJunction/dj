@@ -777,6 +777,16 @@ async def apply_cube_materialization_swap(
     )
     if not query_service_client:
         return outcome
+    if swap.is_branch_deploy:
+        # A branch starts nothing, but still stops what the old version ran.
+        stop_cube_materialization_workflows(
+            query_service_client=query_service_client,
+            cube_name=swap.cube_name,
+            cube_version=swap.previous_version,
+            materializations=swap.superseded,
+            request_headers=request_headers,
+        )
+        return outcome
     if swap.rebuilt_names:
         try:
             await schedule_materialization_jobs(
@@ -1249,6 +1259,17 @@ async def schedule_materialization_jobs(
     """
     if not query_service_client:
         return {}  # No query service configured, skip scheduling
+
+    from datajunction_server.internal.branch_guard import is_branch_node
+
+    revision_name = (
+        await session.execute(
+            select(NodeRevision.name).where(NodeRevision.id == node_revision_id),
+        )
+    ).scalar_one_or_none()
+    if revision_name and await is_branch_node(session, revision_name):
+        _logger.info("Not scheduling workflows for branch node %s", revision_name)
+        return {}
 
     materializations = await Materialization.get_by_names(
         session,

@@ -353,32 +353,47 @@ async def test_apply_cube_swap_reports_a_scheduled_push():
 
 
 @pytest.mark.asyncio
-async def test_apply_cube_swap_threads_branch_deploy_through_to_scheduling():
+async def test_apply_cube_swap_on_a_branch_schedules_and_backfills_nothing():
     """
-    A swap computed on a branch-preview deploy tells the query service so, rather
-    than leaving it to assume main.
+    A swap computed on a branch deploy starts no workflow and no backfill, but
+    still stops the workflow of the version it replaces.
     """
     query_service_client = mock.MagicMock()
-    session = mock.MagicMock()
+    backfill = CoverageBackfill(
+        materialization_id=7,
+        column_name="dateint",
+        span=(date(2026, 1, 1), date(2026, 1, 3)),
+    )
 
-    with mock.patch(
-        "datajunction_server.internal.materializations.schedule_materialization_jobs",
-        new=mock.AsyncMock(),
-    ) as schedule:
-        await apply_cube_materialization_swap(
-            session,
-            _swap(["druid_cube_v3"], is_branch_deploy=True),
+    with (
+        mock.patch(
+            "datajunction_server.internal.materializations.schedule_materialization_jobs",
+            new=mock.AsyncMock(),
+        ) as schedule,
+        mock.patch(
+            "datajunction_server.internal.materializations._launch_backfill",
+            new=mock.AsyncMock(),
+        ) as launch,
+    ):
+        outcome = await apply_cube_materialization_swap(
+            mock.MagicMock(),
+            _swap(["druid_cube_v3"], backfill=backfill, is_branch_deploy=True),
             query_service_client,
+            request_headers={"cookie": "a-cookie"},
         )
 
-    assert schedule.call_args_list == [
+    assert outcome == CubeMaterializationSwapOutcome(
+        cube_name="default.a_cube",
+        materialization_names=["druid_cube_v3"],
+        scheduled=True,
+        error=None,
+    )
+    assert schedule.call_args_list == []
+    assert launch.call_args_list == []
+    assert query_service_client.deactivate_workflows.call_args_list == [
         mock.call(
-            session,
-            node_revision_id=42,
-            materialization_names=["druid_cube_v3"],
-            query_service_client=query_service_client,
-            request_headers=None,
-            is_branch_deploy=True,
+            workflow_names=["cube_workflow_1"],
+            request_headers={"cookie": "a-cookie"},
         ),
     ]
 

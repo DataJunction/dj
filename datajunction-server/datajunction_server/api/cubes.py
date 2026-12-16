@@ -34,6 +34,7 @@ from datajunction_server.internal.access.authorization import (
     AccessDenialMode,
     get_access_checker,
 )
+from datajunction_server.internal.branch_guard import reject_on_branch
 from datajunction_server.internal.materializations import (
     build_cube_materialization,
     stop_cube_materialization_workflows,
@@ -557,6 +558,7 @@ async def materialize_cube(
     """
     access_checker.add_request_by_node_name(name, ResourceAction.WRITE)
     await access_checker.check(on_denied=AccessDenialMode.RAISE)
+    await reject_on_branch(session, name, "Materializing a cube")
     # Get the cube
     node = await Node.get_cube_by_name(session, name)
     if not node:
@@ -999,6 +1001,7 @@ async def run_cube_backfill(
     """
     access_checker.add_request_by_node_name(name, ResourceAction.WRITE)
     await access_checker.check(on_denied=AccessDenialMode.RAISE)
+    await reject_on_branch(session, name, "Backfilling a cube")
 
     from datetime import date as date_type
 

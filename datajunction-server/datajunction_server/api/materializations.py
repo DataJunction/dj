@@ -43,6 +43,7 @@ from datajunction_server.internal.access.authorization import (
     get_access_checker,
 )
 from datajunction_server.models.access import ResourceAction
+from datajunction_server.internal.branch_guard import reject_on_branch
 from datajunction_server.internal.history import ActivityType, EntityType
 from datajunction_server.internal.materializations import (
     create_new_materialization,
@@ -506,6 +507,7 @@ async def run_materialization_backfill(
     """
     access_checker.add_request_by_node_name(node_name, ResourceAction.WRITE)
     await access_checker.check(on_denied=AccessDenialMode.RAISE)
+    await reject_on_branch(session, node_name, "Backfilling")
     request_headers = dict(request.headers)
     node = await Node.get_by_name(
         session,
