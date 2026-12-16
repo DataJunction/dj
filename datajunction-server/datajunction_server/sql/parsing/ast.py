@@ -20,6 +20,8 @@ from itertools import chain, zip_longest
 import re
 from sqlglot import Dialect as SQLGlotDialect
 from sqlglot import exp as sqlglot_exp
+from sqlglot import parse_one as sqlglot_parse_one
+from sqlglot.errors import SqlglotError as SQLGlotError
 from typing import (
     ClassVar,
     TYPE_CHECKING,
@@ -122,6 +124,26 @@ _render_identifier_dialect: ContextVar[Dialect | None] = ContextVar(
 def get_render_dialect() -> Dialect | None:
     """Get the current render dialect from context."""
     return _render_dialect.get()
+
+
+def _trino_only_call_for_spark(name: str, call_sql: str) -> str:
+    """
+    Write a call to a function that DJ knows only in Trino for Spark.
+
+    DJ accepts these functions in node queries, but Spark does not have
+    them, so a Spark materialization of the node fails on every run (DJ-9).
+    SQLGlot reads the call as Trino SQL and writes the Spark form, for
+    example ``to_utf8(x)`` as ``ENCODE(x, 'utf-8')``. A call that SQLGlot
+    can't read stays as it is.
+    """
+    func_class = function_registry.get(name.upper())
+    dialects = {str(dialect) for dialect in getattr(func_class, "dialects", [])}
+    if "trino" not in dialects or "spark" in dialects:
+        return call_sql
+    try:
+        return sqlglot_parse_one(call_sql, read="trino").sql(dialect="spark")
+    except SQLGlotError:
+        return call_sql
 
 
 def _sqlglot_type(column_type: ColumnType) -> sqlglot_exp.DataType:
@@ -2507,6 +2529,8 @@ class Function(Named, Operation):
         ret = (
             f"{func_name}({quantifier}{', '.join(str(arg) for arg in self.args)}){over}"
         )
+        if dialect is not None and str(dialect) == "spark":
+            ret = _trino_only_call_for_spark(self.name.name, ret)
         if self.parenthesized:
             ret = f"({ret})"
         return ret
