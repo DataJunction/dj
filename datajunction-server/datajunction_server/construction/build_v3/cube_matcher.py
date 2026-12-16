@@ -55,7 +55,7 @@ from datajunction_server.models.reaggregate import (
     ReaggregationFunction,
     dimension_reaggregate_rules,
 )
-from datajunction_server.naming import amenable_name
+from datajunction_server.naming import SEPARATOR, amenable_name
 from datajunction_server.sql.decompose import MetricComponentExtractor
 from datajunction_server.sql.parsing import ast
 
@@ -1002,22 +1002,38 @@ def _build_mat_col_lookup(cube: NodeRevision) -> dict[str, str]:
         ...
       }
 
-    New configs key ``column`` by the full semantic reference, including a
-    role suffix when present. Older configs used a short column name; callers
-    retain a short-name fallback for compatibility.
+    Planner configs key ``column`` by the full semantic reference, including a
+    role suffix when present. Fused configs key ``column`` by a short column
+    name and carry the full reference in ``semantic_entity``.
+
+    Full references are always keys. A short name is a key only when every
+    column with that short name has the same physical column. Two dimensions
+    (or a dimension and a count-distinct grain column) can share a short name,
+    and a shared key would send one of them to the other's column.
 
     Returns {} when no materialization config is available (e.g. in tests that
     set availability directly without going through the materialization pipeline),
     in which case callers fall back to the short column name unchanged.
     """
     lookup: dict[str, str] = {}
+    short_names: dict[str, set[str]] = {}
     for mat in cube.materializations or []:
         for combiner in (mat.config or {}).get("combiners") or []:
             for col_data in (combiner or {}).get("columns") or []:
-                short_name = col_data.get("column")
                 physical_name = col_data.get("name")
-                if short_name and physical_name:
-                    lookup[short_name] = physical_name
+                if not physical_name:
+                    continue
+                semantic_entity = col_data.get("semantic_entity")
+                column = col_data.get("column")
+                if semantic_entity:
+                    lookup[semantic_entity] = physical_name
+                    if column and column != semantic_entity:
+                        short_names.setdefault(column, set()).add(physical_name)
+                elif column:
+                    lookup[column] = physical_name
+    for short_name, physical_names in short_names.items():
+        if len(physical_names) == 1 and short_name not in lookup:
+            lookup[short_name] = next(iter(physical_names))
     return lookup
 
 
@@ -1042,10 +1058,11 @@ def build_synthetic_grain_group(
     """
     Build a synthetic GrainGroupSQL that reads from the cube's materialized Druid table.
 
-    Physical column names are resolved from the cube's materialization config.
-    New configs use the full semantic reference (including any role) as the
-    ``column`` key; legacy configs used a short bare name. When neither exists,
-    the generated role-aware alias is already the correct fallback.
+    Physical column names are resolved from the cube's materialization config,
+    by the full semantic reference (including any role) first, then by an
+    unambiguous short name (see ``_build_mat_col_lookup``). When neither
+    exists, the dimension's registry alias is the fallback: the materialization
+    named the column with the same registry rule.
     """
     all_components = []
     component_aliases: dict[str, str] = {}
@@ -1073,9 +1090,21 @@ def build_synthetic_grain_group(
         if metric_node and is_derived_metric(ctx, metric_node):
             continue
 
+        # A fused config keys a component column by "<parent>.<column>". A
+        # count-distinct grain column (component name = column name) can share
+        # its short name with a dimension, so look it up under its parent first.
+        parent_names = ctx.parent_map.get(metric_name, [])
         for comp in decomposed.components:
             if comp.name not in component_aliases:  # pragma: no branch
-                cube_col_name = mat_col_lookup.get(comp.name, comp.name)
+                cube_col_name = next(
+                    (
+                        mat_col_lookup[key]
+                        for parent_name in parent_names
+                        if (key := f"{parent_name}{SEPARATOR}{comp.name}")
+                        in mat_col_lookup
+                    ),
+                    mat_col_lookup.get(comp.name, comp.name),
+                )
                 component_aliases[comp.name] = cube_col_name
                 all_components.append(comp)
 
@@ -1105,31 +1134,33 @@ def build_synthetic_grain_group(
     for dim_ref in internal_reaggregate_dimensions:
         if dim_ref not in dimension_refs:
             dimension_refs.append(dim_ref)
-    # (alias, physical column) -> index of its entry in grain_group_columns.
-    selected_columns: dict[tuple[str, str], int] = {}
+    # Output dimensions first: they name the cube columns.
+    dimension_refs.sort(key=lambda ref: ref not in output_dimensions)
+    # Physical column -> index of its entry in grain_group_columns.
+    selected_columns: dict[str, int] = {}
     for dim_ref in dimension_refs:
-        parsed_dim = parse_dimension_ref(dim_ref)
-        short_name = parsed_dim.column_name
-        if parsed_dim.role:
-            short_name = f"{short_name}_{parsed_dim.role}"
+        # The outer query reads each dimension by its registry alias, so the
+        # cube CTE must expose that alias. The registry keeps only the last hop
+        # of a multi-hop role, and it qualifies a short name that two
+        # dimensions share. Output dimensions register first, so the other
+        # dimensions do not change their aliases.
+        short_name = ctx.alias_registry.register(dim_ref)
         physical_name = _materialized_dimension_column(
             mat_col_lookup,
             dim_ref,
             short_name,
         )
         dimension_aliases[dim_ref] = physical_name
-        dimension_to_alias[dim_ref] = short_name
         # Two refs can name one cube column through different nodes (a filter
-        # on the metric's parent and a required dimension). Select it once and
-        # name it after the output dimension.
-        column_key = (short_name, physical_name)
-        if column_key in selected_columns:
-            if dim_ref not in ctx.input_dimensions:
-                grain_group_columns[
-                    selected_columns[column_key]
-                ].semantic_name = dim_ref
+        # on the metric's parent and a required dimension). Select it once,
+        # named after the output dimension.
+        if dim_ref not in output_dimensions and physical_name in selected_columns:
+            dimension_to_alias[dim_ref] = grain_group_columns[
+                selected_columns[physical_name]
+            ].name
             continue
-        selected_columns[column_key] = len(grain_group_columns)
+        dimension_to_alias[dim_ref] = short_name
+        selected_columns.setdefault(physical_name, len(grain_group_columns))
         dim_short_names.append(short_name)
         dim_physical_names.append(physical_name)
         grain_group_columns.append(
