@@ -1552,6 +1552,38 @@ def test_to_sql_transpiles_functions_for_dialect(monkeypatch):
     assert "COLLECT_LIST" in ast.to_sql(query, None).upper()
 
 
+def test_to_sql_writes_trino_only_functions_for_spark(monkeypatch):
+    """
+    DJ accepts ``to_utf8``, which only Trino has. Spark SQL from DJ must use
+    the Spark form, or the Spark materialization of the node fails (DJ-9).
+    """
+    from datajunction_server.models.dialect import DialectRegistry
+    from datajunction_server.transpilation import SQLGlotTranspilationPlugin
+
+    monkeypatch.setitem(
+        DialectRegistry._registry,
+        "spark",
+        SQLGlotTranspilationPlugin,
+    )
+    query = parse("SELECT CAST(to_utf8(country) AS STRING) AS c, upper(x) FROM t")
+
+    spark = ast.to_sql(query, Dialect.SPARK)
+    assert "ENCODE(country, 'utf-8')" in spark
+    assert "TO_UTF8" not in spark.upper()
+    # Functions that Spark has stay as they are
+    assert "UPPER(x)" in spark
+
+    # Other dialects and the canonical form keep the call
+    assert "to_utf8(country)" in str(query)
+    with ast.render_for_dialect(Dialect.TRINO):
+        assert "to_utf8(country)" in str(query)
+
+
+def test_trino_only_call_for_spark_keeps_sql_it_cannot_read():
+    """A call that SQLGlot can't read as Trino SQL stays as it is."""
+    assert ast._trino_only_call_for_spark("to_utf8", "to_utf8(`x`") == "to_utf8(`x`"
+
+
 def test_to_sql_passes_dj_table_schema_to_sqlglot(monkeypatch):
     """Compiled DJ table metadata is retained for SQLGlot type annotation."""
     from types import SimpleNamespace
