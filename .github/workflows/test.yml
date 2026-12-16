@@ -277,6 +277,26 @@ jobs:
             -q $TARGETS \
             --without-integration --without-slow-integration
 
+  # Branch protection requires checks named `build (<version>, server)`, which
+  # the matrix above no longer produces. These report them: they fail if any
+  # server job failed or was cancelled, and pass when they passed or were
+  # skipped (no server changes).
+  build-server-gate:
+    name: build (${{ matrix.python-version }}, server)
+    needs: [changes, build-server, lint-server]
+    if: always()
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ['3.11', '3.12', '3.13']
+    steps:
+      - name: Check server jobs
+        run: |
+          echo "changes=${{ needs.changes.result }} build-server=${{ needs.build-server.result }} lint-server=${{ needs.lint-server.result }}"
+          case "${{ needs.changes.result }} ${{ needs.build-server.result }} ${{ needs.lint-server.result }}" in
+            *failure*|*cancelled*) exit 1 ;;
+          esac
+
   # Coverage roughly doubles the suite, so measure it across shards in parallel
   # rather than serially inside a build leg. Each shard only produces data; the
   # `coverage` job below combines them and enforces the threshold.
@@ -285,8 +305,8 @@ jobs:
     runs-on: ubuntu-latest
 
     # Same shared Postgres as the build job. This matters more here: without it
-    # every one of the five shards starts its own containers and rebuilds every
-    # template, so the duplicated startup cost is paid five times over.
+    # every one of the shards starts its own containers and rebuilds every
+    # template, so the duplicated startup cost is paid once per shard.
     services:
       postgres:
         image: postgres:latest
@@ -306,31 +326,61 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The last shard is a catch-all: `tests/` minus the others. Listing
-        # every directory explicitly means a newly added one belongs to no
-        # shard, and the only symptom is combined coverage quietly dropping
-        # below the threshold.
+        # Same layout as `build-server`, plus tests/property (the slowest
+        # directory once instrumented) split by file. Entries with split_dir
+        # set run one balanced share of that directory's files. The last shard
+        # is a catch-all: `tests/` minus the others, so a newly added directory
+        # is never dropped and the only symptom would be combined coverage
+        # quietly falling below the threshold.
+        shard: [api-1, api-2, api-3, construction-1, construction-2, sql-internal, property-1, property-2, other]
         include:
-          - shard: 1
-            paths: "tests/api"
-          - shard: 2
-            paths: "tests/construction"
-          - shard: 3
-            paths: "tests/sql"
-          - shard: 4
-            paths: "tests/internal"
+          - shard: api-1
+            split_dir: tests/api
+            split_index: 0
+            split_count: 3
+          - shard: api-2
+            split_dir: tests/api
+            split_index: 1
+            split_count: 3
+          - shard: api-3
+            split_dir: tests/api
+            split_index: 2
+            split_count: 3
+          - shard: construction-1
+            split_dir: tests/construction
+            split_index: 0
+            split_count: 2
+          - shard: construction-2
+            split_dir: tests/construction
+            split_index: 1
+            split_count: 2
+          - shard: sql-internal
+            paths: "tests/sql tests/internal"
+          # split_skip: tests/property/conftest.py collect_ignores this file
+          # (nightly only), but naming it explicitly would bypass that.
+          - shard: property-1
+            split_dir: tests/property
+            split_index: 0
+            split_count: 2
+            split_skip: sql_planner_property_test.py
+          - shard: property-2
+            split_dir: tests/property
+            split_index: 1
+            split_count: 2
+            split_skip: sql_planner_property_test.py
           # Also carries --doctest-modules. The build legs pass it, and it is
           # what imports every module in the package -- without it the
           # import-time lines of modules no test imports directly (models/
           # table.py, __about__.py, a couple of __init__.py) are never
           # executed, and the combined total lands just under the threshold.
-          - shard: 5
+          - shard: other
             paths: >-
               tests
               --ignore=tests/api
               --ignore=tests/construction
               --ignore=tests/sql
               --ignore=tests/internal
+              --ignore=tests/property
               --doctest-modules datajunction_server
               --ignore=datajunction_server/alembic/env.py
 
@@ -354,7 +404,11 @@ jobs:
         # shard sharing the workspace -- or, worse on a reused runner, a stale
         # one can survive and skew the combined total.
         env:
-          COVERAGE_FILE: .cov-shard${{ matrix.shard }}
+          COVERAGE_FILE: .cov-shard-${{ matrix.shard }}
+          SPLIT_DIR: ${{ matrix.split_dir }}
+          SPLIT_INDEX: ${{ matrix.split_index }}
+          SPLIT_COUNT: ${{ matrix.split_count }}
+          SPLIT_SKIP: ${{ matrix.split_skip }}
         run: |
           uv sync --group test --python 3.13
 
@@ -376,15 +430,30 @@ jobs:
           uv run python tests/helpers/populate_template.py \
             "$PGX/template_dimension_links" COMPLEX_DIMENSION_LINK
 
+          TARGETS="${{ matrix.paths }}"
+          if [ -n "$SPLIT_DIR" ]; then
+            # Same plan as `build-server` (plus split_skip): biggest files first, each to the
+            # currently lightest shard (by line count).
+            TARGETS=$(
+              find "$SPLIT_DIR" \( -name '*_test.py' -o -name 'test_*.py' \) ! -name "$SPLIT_SKIP" | LC_ALL=C sort |
+              while read -r f; do echo "$(wc -l < "$f") $f"; done |
+              LC_ALL=C sort -k1,1nr -k2 |
+              awk -v n="$SPLIT_COUNT" -v idx="$SPLIT_INDEX" '
+                { m = 0; for (i = 1; i < n; i++) if (load[i] < load[m]) m = i
+                  load[m] += $1; if (m == idx) print $2 }'
+            )
+            echo "Shard $SPLIT_INDEX of $SPLIT_COUNT in $SPLIT_DIR: $(echo "$TARGETS" | wc -l) files"
+          fi
+
           uv run pytest -n auto --dist=loadscope \
             --cov=datajunction_server --cov-report= \
-            -q ${{ matrix.paths }} \
+            -q $TARGETS \
             --without-integration --without-slow-integration
 
       - uses: actions/upload-artifact@v4
         with:
           name: coverage-shard-${{ matrix.shard }}
-          path: datajunction-server/.cov-shard${{ matrix.shard }}
+          path: datajunction-server/.cov-shard-${{ matrix.shard }}
           include-hidden-files: true
           retention-days: 1
 
