@@ -1138,3 +1138,36 @@ class TestSqlInherits:
             deactivated=True,
         )
         assert await self.pinned_cube(session) == "shared.feat_x.cube"
+
+
+@pytest.mark.asyncio
+async def test_metrics_sql_reuses_prepared_filters_and_dialect(session):
+    """Engine selection and SQL construction consume the same checked query."""
+    checked = SimpleNamespace(filters=["region = 'US'"])
+    prepared = SimpleNamespace(filters=checked, dialect=Dialect.TRINO, execution=None)
+    result = SimpleNamespace(warnings=["preserved warning"])
+    prepare = AsyncMock()
+    build = AsyncMock(return_value=result)
+    cube = SimpleNamespace(cube_filters=["region = 'US'"])
+    with (
+        patch(
+            "datajunction_server.construction.build_v3.prepare_metrics_query",
+            prepare,
+        ),
+        patch(
+            "datajunction_server.construction.build_v3.build_metrics_sql",
+            build,
+        ),
+    ):
+        actual = await generate_metrics_sql(
+            session,
+            metrics=["m"],
+            dimensions=[],
+            matched_cube=cube,
+            prepared=prepared,
+        )
+    prepare.assert_not_awaited()
+    assert build.call_args.kwargs["filters"] is checked
+    assert build.call_args.kwargs["dialect"] == Dialect.TRINO
+    assert actual is result
+    assert actual.warnings == ["preserved warning"]

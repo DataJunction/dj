@@ -69,12 +69,12 @@ def _context(dimensions: list[str], filter_dimensions: set[str]) -> BuildContext
         dialect=Dialect.DRUID,
     )
     for dimension in dimensions:
-        ctx.require_dimension(
-            dimension,
+        use = (
             DimensionUse.FILTER
             if dimension in filter_dimensions
-            else DimensionUse.REQUIRED,
+            else DimensionUse.REQUESTED
         )
+        ctx.require_dimension(dimension, use)
     ctx.nodes = {"views": _metric_node()}
     ctx.parent_map = {"views": ["test.fact"]}
     return ctx

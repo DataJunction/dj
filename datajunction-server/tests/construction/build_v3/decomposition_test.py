@@ -1,16 +1,25 @@
 """Tests for decomposition module."""
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
 from datajunction_server.construction.build_v3.decomposition import (
     _reaggregate_dimension_requested,
+    bind_metric_scopes,
     get_base_metrics_for_derived,
     is_derived_metric,
 )
-from datajunction_server.construction.build_v3.metrics import _source_dimension_alias
-from datajunction_server.construction.build_v3.types import BuildContext
+from datajunction_server.construction.build_v3.types import (
+    BuildContext,
+    DecomposedMetricInfo,
+)
+from datajunction_server.construction.build_v3.filter_requirements import (
+    MetricFilterScope,
+)
+from datajunction_server.models.decompose import Aggregability
+from datajunction_server.sql.parsing.backends.antlr4 import parse
 from datajunction_server.models.node_type import NodeType
 
 
@@ -250,33 +259,6 @@ def test_reaggregate_dimension_requested_is_role_sensitive(
     )
 
 
-def test_source_dimension_alias_does_not_fall_back_for_roled_refs():
-    """A roled protected dimension must collapse by that role's physical alias."""
-    source_dimension_aliases = {
-        "v3.date.date_id": "date_id",
-        "v3.date.date_id[ship]": "date_id_ship",
-    }
-
-    assert (
-        _source_dimension_alias(
-            source_dimension_aliases,
-            "v3.date.date_id[order]",
-        )
-        is None
-    )
-    assert (
-        _source_dimension_alias(
-            source_dimension_aliases,
-            "v3.date.date_id[ship]",
-        )
-        == "date_id_ship"
-    )
-    assert (
-        _source_dimension_alias(source_dimension_aliases, "v3.date.date_id")
-        == "date_id"
-    )
-
-
 @pytest.mark.asyncio
 async def test_decomposition_with_dimension_parent_integration(
     module__client_with_build_v3,
@@ -314,3 +296,54 @@ async def test_decomposition_with_dimension_parent_integration(
     # Verify the metric appears in columns
     column_names = [col["name"] for col in result["columns"]]
     assert "trailing_wow_revenue_change" in column_names
+
+
+def test_scoped_alias_avoids_existing_metric_names():
+    """A private instance cannot shadow a real metric with the generated name."""
+    queries = {"base": "SELECT SUM(amount) FROM fact", "derived": "SELECT base * 2"}
+    nodes = {
+        name: SimpleNamespace(
+            name=name,
+            type=NodeType.METRIC,
+            current=SimpleNamespace(query=query),
+        )
+        for name, query in queries.items()
+    }
+    reserved = SimpleNamespace(name="base__scope_2", type=NodeType.METRIC)
+    nodes[reserved.name] = reserved
+    nodes["fact"] = SimpleNamespace(name="fact", type=NodeType.SOURCE)
+    ctx = BuildContext(
+        session=SimpleNamespace(),
+        metrics=["base", "derived"],
+        dimensions=[],
+        nodes=nodes,
+        parent_map={"base": ["fact"], "derived": ["base"]},
+    )
+    decomposed = {
+        name: DecomposedMetricInfo(
+            metric_node=nodes[name],
+            components=[],
+            aggregability=Aggregability.FULL,
+            combiner=query,
+            derived_ast=parse(query),
+        )
+        for name, query in queries.items()
+    }
+    scopes = {
+        "base": MetricFilterScope("base", ("country = 'US'",)),
+        "derived": MetricFilterScope(
+            "derived",
+            ("country = 'CA'",),
+            (MetricFilterScope("base", ("country = 'CA'",)),),
+        ),
+    }
+    groups, bound = bind_metric_scopes(ctx, decomposed, scopes)
+    assert set(bound) == {"base", "base__scope_3", "derived"}
+    assert ctx.nodes[reserved.name] is reserved
+    assert ctx.parent_map["derived"] == ["base__scope_3"]
+    assert "base__scope_3 * 2" in str(ctx.get_parsed_query("derived"))
+    assert str(ctx.get_parsed_query("base")) == str(parse(queries["base"]))
+    assert {group.filters: group.metric_aliases for group in groups} == {
+        ("country = 'US'",): {"base": "base"},
+        ("country = 'CA'",): {"base": "base__scope_3"},
+    }

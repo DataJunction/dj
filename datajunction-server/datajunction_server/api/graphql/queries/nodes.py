@@ -4,12 +4,13 @@ Find nodes GraphQL queries.
 
 import logging
 from enum import Enum
-from typing import Annotated
+from typing import Annotated, Any
 
 import strawberry
 from strawberry.scalars import JSON
 from strawberry.types import Info
 
+from datajunction_server.api.graphql.sql_planner import find_nodes_planned
 from datajunction_server.api.graphql.resolvers.nodes import (
     count_nodes_by,
     count_nodes_grouped,
@@ -433,35 +434,65 @@ async def find_nodes_paginated(
         else None
     )
 
-    nodes_list = await find_nodes_by(
-        info=info,
-        names=names,
-        fragment=fragment,
-        node_types=node_types,
-        tags=tags,
-        dimensions=dimensions,
-        tables=tables,
-        edited_by=edited_by,
-        namespace=namespace,
+    # Selection-driven SQL planner; ``None`` means it declined.
+    nodes_list: list[Any] | None = await find_nodes_planned(
+        info,
         limit=limit + 1,
-        before=before,
         after=after,
-        order_by=order_by,
-        ascending=ascending,
-        mode=mode,
-        owned_by=owned_by,
-        include_team=include_team,
-        missing_description=missing_description,
-        missing_owner=missing_owner,
-        statuses=statuses,
-        has_materialization=has_materialization,
-        orphaned_dimension=orphaned_dimension,
-        search=search,
-        custom_metadata_filters=pyd_filters,
-        # Ranking is for the unpaginated query; a rank-ordered first page can't
-        # be resumed from a cursor.
-        rank_search=False,
+        names=names,
+        node_types=node_types,
+        namespace=namespace,
+        unsupported={
+            "search": search,
+            "fragment": fragment,
+            "tags": tags,
+            "dimensions": dimensions,
+            "tables": tables,
+            "edited_by": edited_by,
+            "before": before,
+            "mode": mode,
+            "owned_by": owned_by,
+            "include_team": include_team,
+            "missing_description": missing_description,
+            "missing_owner": missing_owner,
+            "statuses": statuses,
+            "has_materialization": has_materialization,
+            "orphaned_dimension": orphaned_dimension,
+            "custom_metadata_filters": custom_metadata_filters,
+            "ascending": ascending,
+            "order_by": order_by != NodeSortField.CREATED_AT,
+        },
     )
+    if nodes_list is None:
+        nodes_list = await find_nodes_by(
+            info=info,
+            names=names,
+            fragment=fragment,
+            node_types=node_types,
+            tags=tags,
+            dimensions=dimensions,
+            tables=tables,
+            edited_by=edited_by,
+            namespace=namespace,
+            limit=limit + 1,
+            before=before,
+            after=after,
+            order_by=order_by,
+            ascending=ascending,
+            mode=mode,
+            owned_by=owned_by,
+            include_team=include_team,
+            missing_description=missing_description,
+            missing_owner=missing_owner,
+            statuses=statuses,
+            has_materialization=has_materialization,
+            orphaned_dimension=orphaned_dimension,
+            search=search,
+            custom_metadata_filters=pyd_filters,
+            # Ranking is for the unpaginated query; a rank-ordered first page can't
+            # be resumed from a cursor.
+            rank_search=False,
+        )
 
     # Run a separate count query only when the client asked for totalCount
     total_count: int | None = None
