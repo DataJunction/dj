@@ -2116,8 +2116,15 @@ def test_semantic_fingerprint_normalizes_equivalent_numbers():
 
     sql_integer = TransformSpec(name="sql_number", query="SELECT 1")
     sql_integral_float = TransformSpec(name="sql_number", query="SELECT 1.0")
-    assert sql_integer.semantic_diff(sql_integral_float) == ([], [])
+    # The frozen v1 fingerprint keeps `1` and `1.0` equal. The deploy diff does
+    # not: integer and decimal arithmetic can give different results (DJ-33).
+    assert sql_integer.semantic_diff(sql_integral_float) == (["query"], [])
     assert fingerprint(sql_integer) == fingerprint(sql_integral_float)
+    sql_exponent = MetricSpec(name="m", query="SELECT SUM(x) * 1e2 FROM t")
+    sql_hundred = MetricSpec(name="m", query="SELECT SUM(x) * 100 FROM t")
+    assert sql_exponent.semantic_diff(sql_hundred) == (["query"], [])
+    formatted = MetricSpec(name="m", query="SELECT  SUM(x)*1e2  FROM t")
+    assert sql_exponent.semantic_diff(formatted) == ([], [])
 
 
 @pytest.mark.parametrize(
