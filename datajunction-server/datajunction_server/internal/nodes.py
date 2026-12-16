@@ -2540,17 +2540,21 @@ async def _propagate_update_downstream(
                 cache.delete(upstream_cache_key)
 
         if downstream.type == NodeType.CUBE:
-            # Any tier rebuilds, and the churn is deliberate. Narrowing this by
-            # comparing the upstream's resolved columns was rejected: a query edit
-            # can move a filter, a join or a CASE threshold while leaving every
-            # column and type identical, and each changes every row the cube serves.
-            # Nothing short of reading the SQL tells those apart, so a changed query
-            # makes anything built from it suspect. Only NONE is skipped, the one
-            # case where DJ knows nothing material happened.
+            # Only a MAJOR upstream change rebuilds. Narrowing this by comparing the
+            # upstream's resolved columns was rejected: a query edit can move a
+            # filter, a join or a CASE threshold while leaving every column and type
+            # identical, and each changes every row the cube serves. But a query edit
+            # is always MAJOR. A MINOR change on a non-cube node is metadata only
+            # (description, display name, owners, tags, mode, custom metadata, metric
+            # units or direction), so no row the cube serves can change. Rebuilding
+            # for it would cut a new cube revision and, on a materialized cube, a new
+            # workflow and datasource with a gap until the first run. Metadata the
+            # cube copied from the upstream stays as it was until the next rebuild.
+            # The deployment path applies the same rule in `_deploy_cubes`.
             #
             # A rebuild can fail, and one cube's failure must not cost the remaining
             # downstreams theirs.
-            if change_tier is not ChangeTier.NONE:
+            if change_tier is ChangeTier.MAJOR:
                 try:
                     await _rebuild_downstream_cube(
                         session,

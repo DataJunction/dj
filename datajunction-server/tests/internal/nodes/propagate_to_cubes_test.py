@@ -4,8 +4,8 @@ Propagation of an upstream change into downstream cubes.
 A cube used to be excluded from downstream propagation entirely, so an upstream
 edit left it serving a materialized table built against a definition that no
 longer existed. The only way to recompile it was a no-op edit to the cube itself.
-These tests pin that an upstream change now bumps the cube, at the upstream's own
-tier, whether or not the cube's shape moved.
+These tests pin that a major upstream change now bumps the cube, whether or not
+the cube's shape moved, and that a minor (metadata only) upstream change does not.
 """
 
 from unittest.mock import patch
@@ -177,10 +177,13 @@ async def test_upstream_filter_change_bumps_cube_with_unchanged_shape(
 
 
 @pytest.mark.asyncio
-async def test_upstream_minor_change_bumps_cube_minor(
+async def test_upstream_minor_change_leaves_cube_alone(
     client_with_cube_downstream: AsyncClient,
 ):
-    """A cube inherits the upstream's tier, so a minor upstream edit is minor here."""
+    """
+    A minor upstream edit is metadata only, so no row the cube serves changes. A new
+    cube revision for it would rebuild the cube's materialization for nothing.
+    """
     client = client_with_cube_downstream
 
     response = await client.patch(
@@ -190,7 +193,25 @@ async def test_upstream_minor_change_bumps_cube_minor(
     assert response.status_code == 200, response.text
     assert response.json()["version"] == "v2.1"
 
-    assert await _version(client, CUBE) == "v1.1"
+    assert await _version(client, CUBE) == "v1.0"
+
+
+@pytest.mark.asyncio
+async def test_metric_metadata_change_leaves_cube_alone(
+    client_with_cube_downstream: AsyncClient,
+):
+    """The same holds for a metric directly under the cube: a new display name
+    and description are minor, and the cube keeps its revision."""
+    client = client_with_cube_downstream
+
+    response = await client.patch(
+        "/nodes/default.total_price",
+        json={"display_name": "Total Price (USD)", "description": "Redescribed"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["version"] == "v1.1"
+
+    assert await _version(client, CUBE) == "v1.0"
 
 
 @pytest.mark.asyncio

@@ -3510,6 +3510,85 @@ class TestDeployments:
         assert await version_of("repairs_cube") == "v2.0"
 
     @pytest.mark.asyncio
+    async def test_deployment_leaves_a_cube_alone_over_a_metadata_change(
+        self,
+        client,
+        default_hard_hats,
+        default_hard_hat,
+        default_us_states,
+        default_us_state,
+        default_avg_length_of_employment,
+    ):
+        """
+        A metadata-only change above a cube changes no row the cube serves, so the
+        cube keeps its revision (and with it its materialization). The PATCH path
+        does the same.
+        """
+        namespace = "upstream_metadata_deploy"
+        cube = CubeSpec(
+            name="default.repairs_cube",
+            display_name="Repairs Cube",
+            description="Cube for analyzing repair orders",
+            dimensions=["${prefix}default.hard_hat.state"],
+            metrics=["${prefix}default.avg_length_of_employment"],
+            owners=["dj"],
+        )
+
+        async def deploy(source: SourceSpec, metric: MetricSpec) -> dict:
+            data = await deploy_and_wait(
+                client,
+                DeploymentSpec(
+                    namespace=namespace,
+                    nodes=[
+                        spec.model_copy(deep=True)
+                        for spec in (
+                            source,
+                            default_hard_hat,
+                            default_us_states,
+                            default_us_state,
+                            metric,
+                            cube,
+                        )
+                    ],
+                ),
+            )
+            assert data["status"] == "success", data
+            return data
+
+        async def version_of(node: str) -> str:
+            response = await client.get(f"/nodes/{namespace}.default.{node}/")
+            assert response.status_code == 200, response.text
+            return response.json()["version"]
+
+        await deploy(default_hard_hats, default_avg_length_of_employment)
+        assert await version_of("repairs_cube") == "v1.0"
+
+        data = await deploy(
+            default_hard_hats.model_copy(
+                deep=True,
+                update={"description": "Redescribed source"},
+            ),
+            default_avg_length_of_employment.model_copy(
+                deep=True,
+                update={
+                    "display_name": "Avg Tenure",
+                    "direction": MetricDirection.HIGHER_IS_BETTER,
+                },
+            ),
+        )
+
+        assert await version_of("hard_hats") == "v1.1"
+        assert await version_of("avg_length_of_employment") == "v1.1"
+        assert await version_of("repairs_cube") == "v1.0"
+        assert [
+            (result["status"], result["operation"], result["message"])
+            for result in data["results"]
+            if result["name"] == f"{namespace}.default.repairs_cube"
+        ] == [
+            ("skipped", "noop", "Unchanged (upstream changes are metadata only)"),
+        ]
+
+    @pytest.mark.asyncio
     async def test_patch_and_deployment_agree_on_version(
         self,
         client,
