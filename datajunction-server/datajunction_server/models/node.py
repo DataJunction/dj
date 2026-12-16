@@ -345,6 +345,14 @@ class AvailabilityStateBase(TemporalPartitionRange):
     # Request-only hint; excluded from serialization.
     node_version: str | None = Field(default=None, exclude=True)
 
+    # Replace the stored availability instead of merging into it. A merge keeps
+    # the lowest min and the highest max ever posted, so it can never move `min`
+    # forward. A producer that knows the whole range the table holds -- a FULL
+    # rebuild, or a table with a retention rule -- sets this, so data the table
+    # dropped is no longer claimed. Request-only hint; excluded from
+    # serialization.
+    replace: bool = Field(default=False, exclude=True)
+
     # An ordered list of categorical partitions like ["country", "group_id"]
     # or ["region_id", "age_group"]
     categorical_partitions: list[str] | None = Field(default_factory=list)

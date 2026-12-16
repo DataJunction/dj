@@ -1224,22 +1224,26 @@ class TestAvailabilityState:
             max_temporal_partition: list[str] | None = None,
             partitions: list[dict] | None = None,
             categorical_partitions: list[str] | None = None,
+            replace: bool | None = None,
         ):
             if categorical_partitions is None:
                 categorical_partitions = ["country", "postal_code"]
+            payload = {
+                "catalog": "default",
+                "schema_": "dimensions",
+                "table": "local_hard_hats",
+                "valid_through_ts": 20230101,
+                "categorical_partitions": categorical_partitions,
+                "temporal_partitions": ["birth_date"],
+                "min_temporal_partition": min_temporal_partition,
+                "max_temporal_partition": max_temporal_partition,
+                "partitions": partitions,
+            }
+            if replace is not None:
+                payload["replace"] = replace
             return await module__client_with_roads.post(
                 f"/data/{node_name}/availability/",
-                json={
-                    "catalog": "default",
-                    "schema_": "dimensions",
-                    "table": "local_hard_hats",
-                    "valid_through_ts": 20230101,
-                    "categorical_partitions": categorical_partitions,
-                    "temporal_partitions": ["birth_date"],
-                    "min_temporal_partition": min_temporal_partition,
-                    "max_temporal_partition": max_temporal_partition,
-                    "partitions": partitions,
-                },
+                json=payload,
             )
 
         return _post
@@ -1368,6 +1372,64 @@ class TestAvailabilityState:
         assert availability["min_temporal_partition"] == ["20230101"]
         assert availability["max_temporal_partition"] == ["20230110"]
         assert availability["partitions"] == []
+
+    @pytest.mark.asyncio
+    async def test_replace_node_level_availability_smaller_time_range(
+        self,
+        module__client_with_roads: AsyncClient,
+        post_local_hard_hats_availability,
+    ):
+        """
+        A post with `replace` sets the posted range, even a smaller one, instead of
+        merging into the stored range. This is how a producer reports that the table
+        dropped old data (a FULL rebuild of a smaller table, or a retention rule).
+        `replace` is not stored with the availability.
+        """
+        response = await post_local_hard_hats_availability(
+            min_temporal_partition=["20230101"],
+            max_temporal_partition=["20230110"],
+            partitions=[
+                {
+                    "value": ["DE", "ABC123D"],
+                    "min_temporal_partition": ["20230101"],
+                    "max_temporal_partition": ["20230105"],
+                    "valid_through_ts": 20230101,
+                },
+            ],
+        )
+        assert response.status_code == 200, response.json()
+
+        response = await post_local_hard_hats_availability(
+            min_temporal_partition=["20230103"],
+            max_temporal_partition=["20230108"],
+            partitions=[],
+            replace=True,
+        )
+        assert response.status_code == 200, response.json()
+
+        response = await module__client_with_roads.get(
+            "/nodes/default.local_hard_hats/",
+        )
+        availability = response.json()["availability"]
+        assert availability["min_temporal_partition"] == ["20230103"]
+        assert availability["max_temporal_partition"] == ["20230108"]
+        assert availability["partitions"] == []
+        assert "replace" not in availability
+
+        # Without `replace`, a later post merges into the replaced range again.
+        response = await post_local_hard_hats_availability(
+            min_temporal_partition=["20230104"],
+            max_temporal_partition=["20230109"],
+            partitions=[],
+            replace=False,
+        )
+        assert response.status_code == 200, response.json()
+        response = await module__client_with_roads.get(
+            "/nodes/default.local_hard_hats/",
+        )
+        availability = response.json()["availability"]
+        assert availability["min_temporal_partition"] == ["20230103"]
+        assert availability["max_temporal_partition"] == ["20230109"]
 
     @pytest.mark.asyncio
     async def test_set_partition_level_availability_smaller_time_range(
