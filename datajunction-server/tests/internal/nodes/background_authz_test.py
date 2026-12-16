@@ -161,6 +161,7 @@ async def _assert_gated_on_write(mocker, task, username, ran) -> None:
         )
 
 
+@pytest.mark.run_background_tasks
 @pytest.mark.asyncio
 @pytest.mark.parametrize("recreate", [False, True], ids=["create", "recreate"])
 async def test_create_schedules_background_work_against_the_namespace(
@@ -300,6 +301,7 @@ async def test_frozen_measures_gated_on_the_create_target(
     )
 
 
+@pytest.mark.run_background_tasks
 @pytest.mark.asyncio
 async def test_downstream_revalidation_not_gated_on_caller_write(
     client: AsyncClient,

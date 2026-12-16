@@ -9,6 +9,7 @@ from httpx import AsyncClient
 from datajunction_server.models.node import NodeStatus
 
 
+@pytest.mark.run_background_tasks
 @pytest.mark.asyncio
 async def test_update_source_node(
     client_with_roads: AsyncClient,

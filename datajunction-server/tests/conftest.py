@@ -44,6 +44,7 @@ from sqlalchemy import event, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
+
 from testcontainers.core.waiting_utils import wait_for_logs
 from testcontainers.postgres import PostgresContainer
 
@@ -112,6 +113,39 @@ def transpile_to_duckdb(sql: str) -> str:
 
 
 PostgresCluster = namedtuple("PostgresCluster", ["writer", "reader"])
+
+
+_active_item = None
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item):
+    """Remember the running test, so module scoped clients can see its marks."""
+    global _active_item
+    _active_item = item
+    try:
+        return (yield)
+    finally:
+        _active_item = None
+
+
+async def run_background_tasks(tasks, request) -> None:
+    """
+    Drain the post-response tasks captured by the `background_tasks` fixtures.
+
+    Tests skip them by default: they only derive data (column lineage, frozen
+    measures) that most tests never read. Mark a test, class or module with
+    `@pytest.mark.run_background_tasks` to run them after each request. While
+    a test body runs its own marks count; shared fixtures are set up with the
+    marks of the node they belong to (the module, for a module scoped one).
+    """
+    node = _active_item or request.node
+    if node.get_closest_marker("run_background_tasks"):
+        for func, f_args, f_kwargs in tasks:
+            result = func(*f_args, **f_kwargs)
+            if asyncio.iscoroutine(result):
+                await result
+    tasks.clear()
 
 
 @pytest.fixture(scope="module")
@@ -807,11 +841,7 @@ async def clean_client(
 
             async def wrapped_request(method, url, *args, **kwargs):
                 response = await original_request(method, url, *args, **kwargs)
-                for func, f_args, f_kwargs in background_tasks:
-                    result = func(*f_args, **f_kwargs)
-                    if asyncio.iscoroutine(result):
-                        await result
-                background_tasks.clear()
+                await run_background_tasks(background_tasks, request)
                 return response
 
             test_client.request = wrapped_request
@@ -1138,11 +1168,7 @@ async def client(
 
             async def wrapped_request(method, url, *args, **kwargs):
                 response = await original_request(method, url, *args, **kwargs)
-                for func, f_args, f_kwargs in background_tasks:
-                    result = func(*f_args, **f_kwargs)
-                    if asyncio.iscoroutine(result):
-                        await result
-                background_tasks.clear()
+                await run_background_tasks(background_tasks, request)
                 return response
 
             test_client.request = wrapped_request
@@ -1631,11 +1657,7 @@ async def module__client(
 
             async def wrapped_request(method, url, *args, **kwargs):
                 response = await original_request(method, url, *args, **kwargs)
-                for func, f_args, f_kwargs in module__background_tasks:
-                    result = func(*f_args, **f_kwargs)
-                    if asyncio.iscoroutine(result):
-                        await result
-                module__background_tasks.clear()
+                await run_background_tasks(module__background_tasks, request)
                 # Empty the identity map between requests, the way production
                 # does by handing each request its own session. Sharing one
                 # session across a module leaves partially-loaded instances
@@ -1987,11 +2009,7 @@ async def module__clean_client(
 
             async def wrapped_request(method, url, *args, **kwargs):
                 response = await original_request(method, url, *args, **kwargs)
-                for func, f_args, f_kwargs in module__background_tasks:
-                    result = func(*f_args, **f_kwargs)
-                    if asyncio.iscoroutine(result):
-                        await result
-                module__background_tasks.clear()
+                await run_background_tasks(module__background_tasks, request)
                 # See the note above: production gives each request its own
                 # session, so clear the identity map to match.
                 session.expunge_all()
@@ -2149,11 +2167,7 @@ async def isolated_client(
 
             async def wrapped_request(method, url, *args, **kwargs):
                 response = await original_request(method, url, *args, **kwargs)
-                for func, f_args, f_kwargs in background_tasks:
-                    result = func(*f_args, **f_kwargs)
-                    if asyncio.iscoroutine(result):
-                        await result
-                background_tasks.clear()
+                await run_background_tasks(background_tasks, request)
                 return response
 
             test_client.request = wrapped_request

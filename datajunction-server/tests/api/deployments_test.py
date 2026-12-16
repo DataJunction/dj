@@ -3342,6 +3342,7 @@ class TestDeployments:
             f"{namespace}.default.hard_hat.state",
         ]
 
+    @pytest.mark.run_background_tasks
     @pytest.mark.asyncio
     async def test_patch_and_deployment_agree_on_an_upstream_change(
         self,

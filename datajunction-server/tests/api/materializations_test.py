@@ -1144,6 +1144,7 @@ async def test_spark_sql_full(
     }
 
 
+@pytest.mark.run_background_tasks
 @pytest.mark.asyncio
 async def test_spark_sql_incremental(
     module__client_with_roads: AsyncClient,
@@ -1907,6 +1908,7 @@ async def test_hard_deleting_cube_completes_when_query_service_fails(
     assert response.status_code == 404
 
 
+@pytest.mark.run_background_tasks
 @pytest.mark.asyncio
 async def test_deactivating_cube_stops_its_materialization_workflows(
     module__client_with_roads: AsyncClient,
