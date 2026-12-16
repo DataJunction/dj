@@ -7789,13 +7789,13 @@ class TestDeclaredCubeMaterializations:
         assert mock_qs.materialize_cube.call_count == 2
         assert mock_qs.deactivate_cube_workflow.call_args_list == []
         assert await self._persisted_materializations(client, cube_name) == [
+            (full_name, "0 6 * * *", "full", True),
             (
                 self._materialization_name(namespace),
                 "59 23 * * *",
                 "incremental_time",
                 True,
             ),
-            (full_name, "0 6 * * *", "full", True),
         ]
 
         # Both round-trip back out, so a cube pulled and pushed keeps both.
@@ -8338,13 +8338,13 @@ class TestDeclaredCubeMaterializations:
         scheduled = mock_qs.materialize_cube.call_args.kwargs["materialization_input"]
         assert scheduled.strategy == MaterializationStrategy.FULL
         assert await self._persisted_materializations(client, cube_name) == [
+            (full_name, "0 6 * * *", "full", True),
             (
                 self._materialization_name(namespace),
                 "59 23 * * *",
                 "incremental_time",
                 True,
             ),
-            (full_name, "0 6 * * *", "full", True),
         ]
 
     @pytest.mark.asyncio
@@ -8398,13 +8398,13 @@ class TestDeclaredCubeMaterializations:
             mock.call(cube_name, version="v1.0", request_headers=mock.ANY),
         ]
         assert await self._persisted_materializations(client, cube_name) == [
+            (full_name, "0 6 * * *", "full", True),
             (
                 self._materialization_name(namespace),
                 "59 23 * * *",
                 "incremental_time",
                 True,
             ),
-            (full_name, "0 6 * * *", "full", True),
         ]
 
     @pytest.mark.asyncio
@@ -8461,13 +8461,13 @@ class TestDeclaredCubeMaterializations:
             mock.call(cube_name, version="v1.0", request_headers=mock.ANY),
         ]
         assert await self._persisted_materializations(client, cube_name) == [
+            (full_name, "0 6 * * *", "full", False),
             (
                 self._materialization_name(namespace),
                 "59 23 * * *",
                 "incremental_time",
                 False,
             ),
-            (full_name, "0 6 * * *", "full", False),
         ]
 
     @pytest.mark.asyncio
@@ -8516,13 +8516,13 @@ class TestDeclaredCubeMaterializations:
         )
         assert data["status"] == "success", data
         assert await self._persisted_materializations(client, cube_name) == [
+            (full_name, "0 6 * * *", "full", True),
             (
                 self._materialization_name(namespace),
                 "59 23 * * *",
                 "incremental_time",
                 True,
             ),
-            (full_name, "0 6 * * *", "full", True),
         ]
 
         mock_qs.reset_mock()
@@ -8550,13 +8550,13 @@ class TestDeclaredCubeMaterializations:
         rescheduled = mock_qs.materialize_cube.call_args.kwargs["materialization_input"]
         assert rescheduled.strategy == MaterializationStrategy.INCREMENTAL_TIME
         assert await self._persisted_materializations(client, cube_name) == [
+            (full_name, "0 6 * * *", "full", False),
             (
                 self._materialization_name(namespace),
                 "59 23 * * *",
                 "incremental_time",
                 True,
             ),
-            (full_name, "0 6 * * *", "full", False),
         ]
 
     @pytest.mark.asyncio
@@ -8632,13 +8632,13 @@ class TestDeclaredCubeMaterializations:
             mock.call(cube_name, version="v1.0", request_headers=mock.ANY),
         ]
         assert await self._persisted_materializations(client, cube_name) == [
-            (legacy_name, "@daily", "incremental_time", False),
             (
                 self._materialization_name(namespace),
                 "0 6 * * *",
                 "incremental_time",
                 True,
             ),
+            (legacy_name, "@daily", "incremental_time", False),
         ]
 
     @pytest.mark.asyncio
@@ -8694,13 +8694,13 @@ class TestDeclaredCubeMaterializations:
         assert [item["message"] for item in data["warnings"]] == [warning]
         assert mock_qs.method_calls == []
         assert await self._persisted_materializations(client, cube_name) == [
+            (full_name, "0 6 * * *", "full", True),
             (
                 self._materialization_name(namespace),
                 "59 23 * * *",
                 "incremental_time",
                 True,
             ),
-            (full_name, "0 6 * * *", "full", True),
         ]
 
     @pytest.mark.asyncio

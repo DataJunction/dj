@@ -2029,6 +2029,7 @@ class NodeRevision(
     materializations: Mapped[list[Materialization]] = relationship(
         back_populates="node_revision",
         cascade="all, delete-orphan",
+        order_by="Materialization.name",
     )
 
     @property
