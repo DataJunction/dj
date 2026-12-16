@@ -1033,6 +1033,88 @@ class TestPreAggTableFunctions:
             "sem.date_id": 1,
         }
 
+    def test_build_grain_group_from_preagg_table_planned_in_other_order(self):
+        """
+        One pre-agg serves every order of its grain, but its table keeps the
+        aliases of the plan order. A cube that lists the dimensions in the
+        other order must read each dimension by its semantic name.
+        """
+        from types import SimpleNamespace
+
+        component = MetricComponent(
+            name="revenue_sum",
+            expression="amount",
+            aggregation="SUM",
+            merge="SUM",
+            rule=AggregationRule(type=Aggregability.FULL),
+        )
+        # The cube lists [product.name, customer.name]: name, customer_name.
+        gg = _create_grain_group(
+            sql="SELECT 1",
+            columns=[
+                {
+                    "name": "name",
+                    "semantic_name": "v3.product.name",
+                    "semantic_type": "dimension",
+                },
+                {
+                    "name": "customer_name",
+                    "semantic_name": "v3.customer.name",
+                    "semantic_type": "dimension",
+                },
+                {"name": "revenue_sum", "semantic_type": "metric_component"},
+            ],
+            grain=["name", "customer_name"],
+            parent_name="orders",
+            components=[component],
+        )
+        # The pre-agg was planned as [customer.name, product.name].
+        preagg = SimpleNamespace(
+            columns=[
+                V3ColumnMetadata(
+                    name="name",
+                    semantic_name="v3.customer.name",
+                    type="string",
+                    semantic_type="dimension",
+                ),
+                V3ColumnMetadata(
+                    name="product_name",
+                    semantic_name="v3.product.name",
+                    type="string",
+                    semantic_type="dimension",
+                ),
+                V3ColumnMetadata(
+                    name="revenue_sum",
+                    semantic_name="v3.revenue",
+                    type="double",
+                    semantic_type="metric_component",
+                ),
+            ],
+        )
+
+        result = _build_grain_group_from_preagg_table(
+            gg,
+            "catalog.schema.orders_preagg_abc12345",
+            preagg=preagg,  # type: ignore[arg-type]
+        )
+
+        assert_sql_equal(
+            str(result.query),
+            """
+            SELECT
+              product_name AS name,
+              name AS customer_name,
+              SUM(revenue_sum) AS revenue_sum
+            FROM catalog.schema.orders_preagg_abc12345
+            GROUP BY product_name, name
+            """,
+        )
+        assert result.grain == ["name", "customer_name"]
+        assert result.dimension_group_by_positions == {
+            "v3.product.name": 0,
+            "v3.customer.name": 1,
+        }
+
     def test_preagg_table_merge_converts_for_druid(self):
         """The cube combiner converts sketches and reports the stored type."""
         component = MetricComponent(
