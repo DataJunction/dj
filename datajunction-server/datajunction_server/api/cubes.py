@@ -35,7 +35,9 @@ from datajunction_server.internal.access.authorization import (
     get_access_checker,
 )
 from datajunction_server.internal.materializations import (
+    _upsert_from_materialization,
     build_cube_materialization,
+    get_declared_cube_materialization,
     stop_cube_materialization_workflows,
 )
 from datajunction_server.internal.nodes import (
@@ -308,12 +310,16 @@ async def cube_materialization_info(
     session: AsyncSession = Depends(get_session),
 ) -> DruidCubeMaterializationInput:
     """
-    The standard cube materialization config. DJ makes sensible materialization choices
-    where possible.
+    The cube materialization config.
+
+    When the current cube revision has an active Druid cube materialization, the
+    strategy, schedule, lookback window and name come from it. If it has more than
+    one, the first one (by id) is used. Otherwise DJ makes sensible choices: the
+    "incremental time" strategy, and a schedule and lookback window from the
+    partition granularity. Then `name` is empty.
 
     Requirements:
     - The cube must have a temporal partition column specified.
-    - The job strategy will always be "incremental time".
 
     Outputs:
     "measures_materializations":
@@ -363,21 +369,29 @@ async def cube_materialization_info(
         Granularity.QUARTER: "0 0 1 */3 *",  # Runs at midnight on the first day of each quarter
         Granularity.YEAR: "0 0 1 1 *",  # Runs at midnight on January 1st every year
     }
-    upsert = UpsertCubeMaterialization(
-        job=MaterializationJobTypeEnum.DRUID_CUBE.value.name,
-        strategy=(
-            MaterializationStrategy.INCREMENTAL_TIME
-            if temporal_partition
-            else MaterializationStrategy.FULL
-        ),
-        lookback_window=granularity_lookback_defaults.get(
-            temporal_partition.partition.granularity,
-            granularity_lookback_defaults[Granularity.DAY],
-        ),
-        schedule=granularity_cron_defaults.get(
-            temporal_partition.partition.granularity,
-            granularity_cron_defaults[Granularity.DAY],
-        ),
+    stored = await get_declared_cube_materialization(
+        session,
+        node.current.id,  # type: ignore
+    )
+    upsert = (
+        _upsert_from_materialization(stored)
+        if stored
+        else UpsertCubeMaterialization(
+            job=MaterializationJobTypeEnum.DRUID_CUBE.value.name,
+            strategy=(
+                MaterializationStrategy.INCREMENTAL_TIME
+                if temporal_partition
+                else MaterializationStrategy.FULL
+            ),
+            lookback_window=granularity_lookback_defaults.get(
+                temporal_partition.partition.granularity,
+                granularity_lookback_defaults[Granularity.DAY],
+            ),
+            schedule=granularity_cron_defaults.get(
+                temporal_partition.partition.granularity,
+                granularity_cron_defaults[Granularity.DAY],
+            ),
+        )
     )
     cube_config = await build_cube_materialization(
         session,
@@ -385,12 +399,13 @@ async def cube_materialization_info(
         upsert,
     )
     return DruidCubeMaterializationInput(
-        name="",
+        name=stored.name if stored else "",
         cube=cube_config.cube,
         dimensions=cube_config.dimensions,
         metrics=cube_config.metrics,
         strategy=upsert.strategy,
         schedule=upsert.schedule,
+        lookback_window=upsert.lookback_window,
         job=upsert.job.name,  # type: ignore
         retention=cube_config.retention,
         measures_materializations=cube_config.measures_materializations,
