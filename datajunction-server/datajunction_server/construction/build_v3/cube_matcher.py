@@ -24,10 +24,14 @@ from datajunction_server.construction.build_v3.dimension_refs import (
 )
 from datajunction_server.construction.build_v3.dimensions import parse_dimension_ref
 from datajunction_server.construction.build_v3.filters import (
+    bounds_from_filters,
     parse_and_resolve_filters,
 )
 from datajunction_server.construction.build_v3.metrics import (
     generate_metrics_sql,
+)
+from datajunction_server.construction.build_v3.preagg_freshness import (
+    cube_covers_query_range,
 )
 from datajunction_server.construction.build_v3.types import (
     BuildContext,
@@ -58,6 +62,7 @@ from datajunction_server.models.reaggregate import (
 from datajunction_server.naming import amenable_name
 from datajunction_server.sql.decompose import MetricComponentExtractor
 from datajunction_server.sql.parsing import ast
+from datajunction_server.utils import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -489,6 +494,9 @@ async def find_matching_cube(
        Coverage is role-sensitive (``date_id[order]`` is not satisfied by
        ``date_id[ship]``). Metric-threshold filters (HAVING) are NOT required.
     3. Cube has availability state (materialized) - configurable with require_availability
+    4. With ``cube_range_gating`` on (and availability required), the cube's
+       availability range covers each date bound the filters state on its
+       temporal partition. Otherwise the query falls back.
 
     Args:
         session: Database session
@@ -511,6 +519,12 @@ async def find_matching_cube(
         return None
     # The full role-sensitive coverage requirement: requested dims ∪ filter dims.
     required_dims = set(dimensions) | set(required_filter_dims)  # type: ignore[arg-type]
+    # The bounds the filters state, for the availability range gate.
+    gate_range = bool(
+        require_availability and filters and get_settings().cube_range_gating,
+    )
+    lower_bounds = bounds_from_filters(filters or [], upper=False) if gate_range else {}
+    upper_bounds = bounds_from_filters(filters or [], upper=True) if gate_range else {}
 
     # Build query for cubes
     statement = (
@@ -626,6 +640,13 @@ async def find_matching_cube(
                 f"[BuildV3] Cube {cube_rev.name} dims {cube_dims} "
                 f"don't cover fixed_grain partition(s) {missing_grain}",
             )
+            continue
+        # Last, so a cube skipped for another reason logs no range warning.
+        if gate_range and not cube_covers_query_range(
+            cube_rev,
+            lower_bounds,
+            upper_bounds,
+        ):
             continue
 
         # Found a match - prefer smallest grain (less roll-up work)

@@ -24,11 +24,12 @@ a partition value is never interpreted as a point in time, only compared against
 a filter literal written in the same encoding. ``valid_through_ts`` stands in for
 a missing ``max_temporal_partition`` -- externally registered pre-aggs report
 nothing else -- but its encoding is contradicted across the repo, so it is used
-only where its magnitude is consistent with the value it's compared against.
+only against the query's upper bound, and only where its magnitude is
+consistent with the value it's compared against.
 
-Pre-aggregations only. Cubes and node-level materializations have their own
-availability checks and are not gated here. Off unless
-``preagg_freshness_gating`` is set.
+Cubes get the same range check in ``cube_covers_query_range``, off unless
+``cube_range_gating`` is set. Node-level materializations are not gated here.
+The pre-agg gate is off unless ``preagg_freshness_gating`` is set.
 """
 
 from __future__ import annotations
@@ -49,9 +50,12 @@ from datajunction_server.models.partition import render_partition_value
 from datajunction_server.utils import get_settings
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from datajunction_server.config import Settings
     from datajunction_server.construction.build_v3.types import BuildContext
     from datajunction_server.database.availabilitystate import AvailabilityState
+    from datajunction_server.database.node import NodeRevision
     from datajunction_server.database.preaggregation import PreAggregation
 
 logger = logging.getLogger(__name__)
@@ -159,6 +163,37 @@ def _report_incomparable(
     )
 
 
+def _uncovered_bound(
+    covered: tuple[int | None, int | None],
+    requested: tuple[int | None, int | None],
+) -> tuple[str | None, tuple[int, int] | None]:
+    """
+    Why a bound the query states falls outside the covered range, or None, and
+    the first ``(covered, requested)`` pair in different encodings, or None.
+
+    Every stated bound must lie inside ``[covered_from, covered_through]``. A
+    floor past the covered end asks for nothing the table holds, the same as a
+    ceiling before its start, so each bound is checked against both ends. An
+    unreported end, or one in another encoding, is not judged. Only the first
+    pair in another encoding is returned, so a caller logs it once.
+    """
+    incomparable: tuple[int, int] | None = None
+    for side, value in zip(("from", "through"), requested):
+        if value is None:
+            continue
+        for edge, limit in zip(("from", "through"), covered):
+            if limit is None:
+                continue
+            if not _is_comparable(limit, value):
+                incomparable = incomparable or (limit, value)
+            elif (value < limit) if edge == "from" else (value > limit):
+                return (
+                    f"covers {edge} {limit} but the query asks for data {side} {value}",
+                    incomparable,
+                )
+    return None, incomparable
+
+
 def _within_staleness_budget(
     ctx: BuildContext,
     preagg: PreAggregation,
@@ -213,45 +248,142 @@ def preagg_is_fresh(ctx: BuildContext, preagg: PreAggregation) -> bool:
 
     availability = preagg.availability
     covered_from = _axis_value(availability, availability.min_temporal_partition, axis)
-    covered_through = _axis_value(
+    partition_through = _axis_value(
         availability,
         availability.max_temporal_partition,
         axis,
     )
-    if covered_through is None:
-        # Externally registered pre-aggs report only the scalar watermark.
-        covered_through = availability.valid_through_ts
 
     ref = axis.grain_ref
     requested_from = lower_bounds_by_ref(ctx, preagg.node_revision_id).get(ref)
     requested_through = upper_bounds_by_ref(ctx, preagg.node_revision_id).get(ref)
 
-    if requested_from is not None and covered_from is not None:
-        if not _is_comparable(covered_from, requested_from):
-            _report_incomparable(preagg, covered_from, requested_from)
-        elif requested_from < covered_from:
-            logger.info(
-                "[BuildV3] Pre-agg %s covers from %s but the query asks for "
-                "data from %s",
-                preagg.id,
-                covered_from,
-                requested_from,
+    # Real min/max partitions are checked against both ends of the range.
+    reason, incomparable = _uncovered_bound(
+        (covered_from, partition_through),
+        (requested_from, requested_through),
+    )
+    covered_through = partition_through
+    if covered_through is None:
+        # Externally registered pre-aggs report only the scalar watermark. Its
+        # encoding is often epoch ms, so it stands in for the max partition
+        # only against the query's upper bound, never against its lower bound.
+        covered_through = availability.valid_through_ts
+        if not reason:
+            reason, through_incomparable = _uncovered_bound(
+                (None, covered_through),
+                (None, requested_through),
             )
-            return False
-
+            incomparable = incomparable or through_incomparable
+    if reason:
+        logger.info("[BuildV3] Pre-agg %s %s", preagg.id, reason)
+        return False
+    if incomparable:
+        _report_incomparable(preagg, *incomparable)
     if requested_through is None:
         return _within_staleness_budget(ctx, preagg, axis, covered_through, settings)
-
-    if not _is_comparable(covered_through, requested_through):
-        _report_incomparable(preagg, covered_through, requested_through)
-        return True
-    if requested_through > covered_through:
-        logger.info(
-            "[BuildV3] Pre-agg %s covers through %s but the query asks for "
-            "data through %s",
-            preagg.id,
-            covered_through,
-            requested_through,
-        )
-        return False
     return True
+
+
+def _cube_bound(name: str, values: list[str] | None) -> tuple[int | None, str]:
+    """
+    A cube availability bound when it is a lone integer value, else None and
+    why it is not.
+
+    A cube is judged only on a single temporal partition, so a lone value is
+    that partition's, whatever name the producer reported for it. A list of
+    several values is declined rather than guessed at.
+    """
+    if not values:
+        return None, f"{name} is missing"
+    if len(values) > 1:
+        return None, f"{name} has {len(values)} values"
+    value = _as_int(values[0])
+    if value is None:
+        return None, f"{name} {values[0]!r} is not an integer"
+    return value, ""
+
+
+def cube_covers_query_range(
+    cube: NodeRevision,
+    lower_bounds: Mapping[str, int],
+    upper_bounds: Mapping[str, int],
+) -> bool:
+    """
+    Whether the range a cube's availability reports contains the range the
+    query asks for on the cube's temporal partition.
+
+    ``lower_bounds`` and ``upper_bounds`` are the query's bounds keyed by
+    dimension reference (see ``bounds_from_filters``). Only a side the query
+    states is checked, and there is no staleness budget for an open side. True
+    when the cube has no availability, no single temporal partition, or a
+    bound that is missing, not a lone integer, or in another encoding -- the
+    same cases ``preagg_is_fresh`` declines. When the query states a bound and
+    the cube cannot be judged, one warning names the cube and the reason. A
+    cube with no temporal partition is normal, so that case logs at DEBUG. The
+    caller checks ``cube_range_gating``.
+    """
+    availability = cube.availability
+    if availability is None:
+        return True
+
+    temporal_columns = cube.temporal_partition_columns()
+    if len(temporal_columns) != 1:
+        refs = {column.cube_element_name for column in temporal_columns}
+        stated = lower_bounds.keys() | upper_bounds.keys()
+        if not temporal_columns:
+            # Normal for a cube with no temporal partition, so not a warning.
+            # Any bound may be on the date the cube cannot be judged on.
+            if stated:
+                logger.debug(
+                    "[BuildV3] Cube %s has no temporal partition, so its range "
+                    "cannot be judged -- not gating on its range.",
+                    cube.name,
+                )
+        elif stated & refs:
+            _report_unjudged_cube(
+                cube,
+                [f"it has {len(temporal_columns)} temporal partitions, not 1"],
+            )
+        return True
+
+    ref = temporal_columns[0].cube_element_name
+    requested = (lower_bounds.get(ref), upper_bounds.get(ref))
+    if requested == (None, None):
+        return True
+
+    covered_from, from_problem = _cube_bound(
+        "min_temporal_partition",
+        availability.min_temporal_partition,
+    )
+    covered_through, through_problem = _cube_bound(
+        "max_temporal_partition",
+        availability.max_temporal_partition,
+    )
+    reason, incomparable = _uncovered_bound((covered_from, covered_through), requested)
+    if reason:
+        logger.info("[BuildV3] Cube %s %s", cube.name, reason)
+        return False
+
+    problems = [problem for problem in (from_problem, through_problem) if problem]
+    if incomparable:
+        problems.append(
+            "coverage {} is not in the same encoding as the requested bound {}".format(
+                *incomparable,
+            ),
+        )
+    if problems:
+        _report_unjudged_cube(cube, problems)
+    return True
+
+
+def _report_unjudged_cube(cube: NodeRevision, problems: list[str]) -> None:
+    """
+    Note that a cube's range can't be judged for a bounded query. One warning
+    per gate call holds every problem.
+    """
+    logger.warning(
+        "[BuildV3] Cube %s range cannot be judged: %s -- not gating on its range.",
+        cube.name,
+        "; ".join(problems),
+    )

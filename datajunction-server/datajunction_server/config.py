@@ -349,6 +349,15 @@ class Settings(BaseSettings):  # pragma: no cover
     # `preagg_freshness_gating` is on.
     preagg_max_staleness_seconds: int | None = None
 
+    # Range gating for cubes. When enabled, a cube is only matched for a query if
+    # the range its availability reports (`min_temporal_partition`/
+    # `max_temporal_partition`) contains the range the query's filters ask for
+    # on the cube's temporal partition. Only the bounds the query states are
+    # checked. If the range is not covered, the query falls back to the metrics'
+    # own engine. Off by default: a cube whose availability under-reports its
+    # range would lose queries it can serve today.
+    cube_range_gating: bool = False
+
     # Cube view output location
     # Used when generating CREATE OR REPLACE VIEW DDL for cube views
     view_catalog: str = "default"
