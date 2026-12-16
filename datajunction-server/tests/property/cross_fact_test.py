@@ -10,9 +10,9 @@ from hypothesis import strategies as st
 from tests.property.budget import examples
 from tests.property.graph import (
     assert_same_results,
-    build_graph,
     create_metric,
     reference,
+    shared_graph,
 )
 from tests.property.interaction_graph import link, materialize, query, source
 from tests.property.interaction_scenarios import grouped_scenarios
@@ -27,14 +27,13 @@ from tests.property.scenario import METRIC_BY_DEFINITION, values
 async def test_cross_fact_ratio_joins_aggregates_without_fanout(
     module__client_with_roads,
     duckdb_conn,
+    graph_cache,
     aggregation,
     routing,
     scenario,
     data,
 ):
     client, conn = module__client_with_roads, duckdb_conn
-    graph = await build_graph(client, conn, scenario)
-    other_table, other_fact = graph.fact_table + "_other", graph.prefix + "other"
     other_rows = tuple(
         data.draw(
             st.lists(
@@ -48,38 +47,61 @@ async def test_cross_fact_ratio_joins_aggregates_without_fanout(
             label="second fact",
         ),
     )
-    conn.execute(f'CREATE TABLE "default".pbt.{other_table} (k INT, x INT, y INT)')
+
+    async def create_nodes(graph):
+        other_fact = graph.prefix + "other"
+        await source(
+            client,
+            other_fact,
+            graph.fact_table + "_other",
+            [("k", "int"), ("x", "int"), ("y", "int")],
+        )
+        await link(
+            client,
+            other_fact,
+            graph.dim,
+            f"{other_fact}.k = {graph.dim}.k",
+            join_type="left",
+        )
+        first = await create_metric(
+            client,
+            graph,
+            "first",
+            f"SELECT {aggregation} FROM {graph.fact}",
+        )
+        second = await create_metric(
+            client,
+            graph,
+            "second",
+            f"SELECT SUM(x) FROM {other_fact}",
+        )
+        ratio = await create_metric(
+            client,
+            graph,
+            "ratio",
+            f"SELECT {first} / {second}",
+        )
+        return first, second, ratio
+
+    # The nodes (and, when routed, their planned tables) depend on the aggregation
+    # and routing, not on the generated rows.
+    graph, (first, second, ratio) = await shared_graph(
+        graph_cache,
+        ("cross_fact", aggregation, routing, scenario.join_type),
+        client,
+        conn,
+        scenario,
+        create_nodes,
+    )
+    other_table = graph.fact_table + "_other"
+    conn.execute(
+        f'CREATE OR REPLACE TABLE "default".pbt.{other_table} (k INT, x INT, y INT)',
+    )
     if other_rows:
         conn.executemany(
             f'INSERT INTO "default".pbt.{other_table} VALUES (?, ?, ?)',
             other_rows,
         )
-    await source(
-        client,
-        other_fact,
-        other_table,
-        [("k", "int"), ("x", "int"), ("y", "int")],
-    )
-    await link(
-        client,
-        other_fact,
-        graph.dim,
-        f"{other_fact}.k = {graph.dim}.k",
-        join_type="left",
-    )
-    first = await create_metric(
-        client,
-        graph,
-        "first",
-        f"SELECT {aggregation} FROM {graph.fact}",
-    )
-    second = await create_metric(
-        client,
-        graph,
-        "second",
-        f"SELECT SUM(x) FROM {other_fact}",
-    )
-    ratio = await create_metric(client, graph, "ratio", f"SELECT {first} / {second}")
     tables = []
     if routing != "live":
         # Only the second fact is materialized. A coarser grain cannot answer

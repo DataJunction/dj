@@ -13,6 +13,7 @@ from tests.property.graph import (
     by_group,
     create_metric,
     reference,
+    shared_graph,
 )
 from tests.property.interaction_graph import materialize, query
 from tests.property.interaction_scenarios import grouped_scenarios
@@ -26,26 +27,45 @@ from tests.property.interaction_scenarios import grouped_scenarios
 async def test_fixed_grain_share_broadcasts_at_declared_grain(
     module__client_with_roads,
     duckdb_conn,
+    graph_cache,
     partitioned,
     routed,
     scenario,
 ):
     client, conn = module__client_with_roads, duckdb_conn
-    graph = await build_graph(client, conn, scenario)
-    total = await create_metric(
+
+    async def create_nodes(graph):
+        total = await create_metric(
+            client,
+            graph,
+            "total",
+            f"SELECT SUM(x) FROM {graph.fact}",
+        )
+        fixed = await create_metric(
+            client,
+            graph,
+            "fixed",
+            f"SELECT SUM(x) FROM {graph.fact}",
+            fixed_grain=[graph.dimension("label")] if partitioned else [],
+        )
+        share = await create_metric(
+            client,
+            graph,
+            "share",
+            f"SELECT {total} / {fixed}",
+        )
+        return total, fixed, share
+
+    # The nodes (and, when routed, their planned tables) depend on the declared
+    # grain and routing, not on the generated rows.
+    graph, (total, fixed, share) = await shared_graph(
+        graph_cache,
+        ("share", partitioned, routed, scenario.join_type),
         client,
-        graph,
-        "total",
-        f"SELECT SUM(x) FROM {graph.fact}",
+        conn,
+        scenario,
+        create_nodes,
     )
-    fixed = await create_metric(
-        client,
-        graph,
-        "fixed",
-        f"SELECT SUM(x) FROM {graph.fact}",
-        fixed_grain=[graph.dimension("label")] if partitioned else [],
-    )
-    share = await create_metric(client, graph, "share", f"SELECT {total} / {fixed}")
     dimensions = [graph.dimension(d) for d in scenario.dimensions]
     tables = (
         await materialize(client, conn, graph, [total, fixed], dimensions)
@@ -87,27 +107,42 @@ async def test_fixed_grain_share_broadcasts_at_declared_grain(
 async def test_snapshot_ratio_collapses_operands_before_dividing(
     module__client_with_roads,
     duckdb_conn,
+    graph_cache,
     collapse,
     scenario,
 ):
     client, conn = module__client_with_roads, duckdb_conn
-    graph = await build_graph(client, conn, scenario)
-    declaration = {"rules": [{"dimension": graph.dimension("bucket"), "fn": collapse}]}
-    metrics = [
-        await create_metric(
+
+    async def create_nodes(graph):
+        declaration = {
+            "rules": [{"dimension": graph.dimension("bucket"), "fn": collapse}],
+        }
+        metrics = [
+            await create_metric(
+                client,
+                graph,
+                f"snapshot_{column}",
+                f"SELECT SUM({column}) FROM {graph.fact}",
+                reaggregate=declaration,
+            )
+            for column in ("x", "y")
+        ]
+        ratio = await create_metric(
             client,
             graph,
-            f"snapshot_{column}",
-            f"SELECT SUM({column}) FROM {graph.fact}",
-            reaggregate=declaration,
+            "ratio",
+            f"SELECT {metrics[0]} / {metrics[1]}",
         )
-        for column in ("x", "y")
-    ]
-    ratio = await create_metric(
+        return metrics, ratio
+
+    # The nodes depend on the collapse function, not on the generated rows.
+    graph, (metrics, ratio) = await shared_graph(
+        graph_cache,
+        ("snapshot", collapse, scenario.join_type),
         client,
-        graph,
-        "ratio",
-        f"SELECT {metrics[0]} / {metrics[1]}",
+        conn,
+        scenario,
+        create_nodes,
     )
     aggregate = {
         "first_value": "ARG_MIN({v}, bucket)",

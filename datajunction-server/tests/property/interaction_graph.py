@@ -55,7 +55,7 @@ async def materialize(client, conn, graph, metrics, dimensions):
     for i, preagg in enumerate(plan["preaggs"]):
         table = f"{graph.fact_table}_routed_{i}"
         conn.execute(
-            f'CREATE TABLE "default".pbt.{table} AS '
+            f'CREATE OR REPLACE TABLE "default".pbt.{table} AS '
             + transpile_to_duckdb(preagg["sql"]),
         )
         await post(
