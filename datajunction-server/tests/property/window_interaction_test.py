@@ -10,7 +10,6 @@ from tests.property.budget import examples
 from tests.property.graph import (
     assert_same_results,
     create_metric,
-    load_tables,
     post,
     shared_graph,
 )
