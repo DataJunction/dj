@@ -10,7 +10,7 @@ that SQL and the plain aggregate, and the two answers must agree.
 import duckdb
 import pytest
 import sqlglot
-from hypothesis import assume, given, settings
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from datajunction_server.construction.build_v3.decomposition import (
@@ -21,7 +21,6 @@ from datajunction_server.sql.parsing.backends.antlr4 import parse
 from tests.property.budget import examples
 from tests.property.comparison import PropertyMismatch, same_value
 from tests.property.known_issues import (
-    COUNT_COMPONENT_NAME_COLLISION,
     COVARIANCE_COUNTS_HALF_NULL_ROWS,
 )
 
@@ -135,18 +134,12 @@ def components_of(metric: str):
     return components
 
 
-def check_component_names(first: str, second: str, *, skip_known: bool) -> None:
+def check_component_names(first: str, second: str) -> None:
     by_name = {c.name: c for c in components_of(first)}
     for component in components_of(second):
         other = by_name.get(component.name)
         if other is None:
             continue
-        if skip_known:
-            spelled_differently = {other.aggregation, component.aggregation} == {
-                "COUNT",
-                f"COUNT({component.expression})",
-            }
-            assume(not spelled_differently)
         if (other.expression, other.aggregation, other.merge) != (
             component.expression,
             component.aggregation,
@@ -167,9 +160,8 @@ def test_same_component_name_means_same_component(first, second):
     parent that produce a component with the same name must define it the same
     way, or registering the second metric's measures fails.
     """
-    check_component_names(first, second, skip_known=True)
+    check_component_names(first, second)
 
 
-@COUNT_COMPONENT_NAME_COLLISION.xfail()
-def test_known_issue_count_component_collision():
-    check_component_names("COUNT(x)", "COVAR_POP(x, y)", skip_known=False)
+def test_count_component_shared_with_covariance():
+    check_component_names("COUNT(x)", "COVAR_POP(x, y)")

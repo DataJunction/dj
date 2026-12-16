@@ -723,7 +723,9 @@ class CovarianceDecompositionBase(AggDecomposition):
             ComponentDef("_sum_x", "SUM({0})", "SUM", arg_index=0),
             ComponentDef("_sum_y", "SUM({1})", "SUM", arg_index=1),
             ComponentDef("_sum_xy", "SUM({0} * {1})", "SUM", arg_index=None),
-            ComponentDef("_count", "COUNT({0})", "SUM", arg_index=0),
+            # Plain "COUNT" over the first argument, as AVG, COUNT and VAR_* make.
+            # The component name is the same, so the frozen measure must match.
+            ComponentDef("_count", "COUNT", "SUM", arg_index=0),
         ]
 
     def _make_covar_pop(self, components: list[MetricComponent]) -> ast.Expression:
@@ -866,7 +868,9 @@ class CorrDecomposition(AggDecomposition):
             ComponentDef("_sum_x_sq", "SUM(POWER({0}, 2))", "SUM", arg_index=0),
             ComponentDef("_sum_y_sq", "SUM(POWER({1}, 2))", "SUM", arg_index=1),
             ComponentDef("_sum_xy", "SUM({0} * {1})", "SUM", arg_index=None),
-            ComponentDef("_count", "COUNT({0})", "SUM", arg_index=0),
+            # Plain "COUNT" over the first argument, as AVG, COUNT and VAR_* make.
+            # The component name is the same, so the frozen measure must match.
+            ComponentDef("_count", "COUNT", "SUM", arg_index=0),
         ]
 
     def combine(

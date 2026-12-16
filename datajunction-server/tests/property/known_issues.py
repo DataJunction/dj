@@ -48,10 +48,6 @@ COVARIANCE_COUNTS_HALF_NULL_ROWS = KnownIssue(
     "COVAR_POP/COVAR_SAMP/CORR decompositions count rows where only one of the "
     "two arguments is NULL",
 )
-COUNT_COMPONENT_NAME_COLLISION = KnownIssue(
-    "COUNT(x) from AVG/COUNT/VAR and from COVAR/CORR share a component name but "
-    "record the aggregation as `COUNT` vs `COUNT(x)`, so frozen measures conflict",
-)
 EMPTY_PREAGG_COUNT_IS_NULL = KnownIssue(
     "a COUNT served from a pre-aggregation with no matching rows is NULL rather than 0",
 )
