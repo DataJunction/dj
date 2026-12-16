@@ -1347,6 +1347,11 @@ ADDITIVE_RESULT_FIELDS = (
 ADDITIVE_INFO_FIELDS = ("check_results",)
 
 
+# How often a test asks whether a deployment finished. A deployment takes well
+# under a second here, so a coarse interval is most of the test's wall time.
+DEPLOYMENT_POLL_SECONDS = 0.05
+
+
 async def deploy_and_poll(client, deployment_spec: DeploymentSpec):
     """Deploy and wait, keeping every field the API returned."""
     response = await client.post(
@@ -1359,7 +1364,7 @@ async def deploy_and_poll(client, deployment_spec: DeploymentSpec):
         DeploymentStatus.FAILED.value,
         DeploymentStatus.SUCCESS.value,
     ):
-        await asyncio.sleep(1)
+        await asyncio.sleep(DEPLOYMENT_POLL_SECONDS)
         response = await client.get(f"/deployments/{deployment_uuid}")
         data = response.json()
     return data
@@ -1391,7 +1396,7 @@ async def impact_and_poll(client, deployment_spec: DeploymentSpec):
         DeploymentStatus.FAILED.value,
         DeploymentStatus.SUCCESS.value,
     ):
-        await asyncio.sleep(1)
+        await asyncio.sleep(DEPLOYMENT_POLL_SECONDS)
         response = await client.get(f"/deployments/{deployment_uuid}")
         data = response.json()
     return data
