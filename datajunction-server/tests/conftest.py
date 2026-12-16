@@ -112,6 +112,13 @@ def transpile_to_duckdb(sql: str) -> str:
         return sql
 
 
+# Module scoped engines are used from several event loops, and a pooled
+# connection is bound to the loop it was opened on, so they stay on NullPool.
+# Function scoped ones live and die inside one test's loop and can pool.
+NULL_POOL = {"poolclass": NullPool}
+POOL = {"pool_size": 3, "max_overflow": 10}
+
+
 PostgresCluster = namedtuple("PostgresCluster", ["writer", "reader"])
 
 
@@ -577,19 +584,26 @@ def postgres_container() -> PostgresContainer:
         yield postgres
 
 
-def create_session_factory(postgres_container) -> Awaitable[AsyncSession]:
+def create_session_factory(
+    postgres_container,
+    pool: dict = NULL_POOL,
+) -> Awaitable[AsyncSession]:
     """
     Returns a factory function that creates a new AsyncSession each time it is called.
+
+    The engine is exposed as `.engine`; a pooled one must be disposed by the caller.
     """
     engine = create_async_engine(
         url=postgres_container.get_connection_url(),
-        poolclass=NullPool,
+        **pool,
     )
 
     async def init_db():
         async with engine.begin() as conn:
             await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm;"))
             await conn.run_sync(Base.metadata.create_all)
+        # asyncio.run closes this loop; connections must not outlive it.
+        await engine.dispose()
 
     # Make sure DB is initialized once
     # NOTE: Use asyncio.run() instead of get_event_loop().run_until_complete()
@@ -607,7 +621,7 @@ def create_session_factory(postgres_container) -> Awaitable[AsyncSession]:
     async def get_session_factory() -> AsyncSession:
         return async_session_factory()
 
-    # Return the session factory and cleanup
+    get_session_factory.engine = engine  # type: ignore[attr-defined]
     return get_session_factory  # type: ignore
 
 
@@ -623,7 +637,7 @@ async def session(
     """
     engine = create_async_engine(
         url=func__postgres_container.get_connection_url(),
-        poolclass=NullPool,  # NullPool avoids lock binding issues across event loops
+        **POOL,
     )
 
     async_session_factory = async_sessionmaker(
@@ -664,7 +678,7 @@ async def clean_session(
 
     engine = create_async_engine(
         url=func__clean_postgres_container.get_connection_url(),
-        poolclass=NullPool,  # NullPool avoids lock binding issues across event loops
+        **POOL,
     )
 
     # Create tables in the clean database
@@ -786,7 +800,7 @@ async def clean_client(
     # Create engine and session
     engine = create_async_engine(
         url=db_url,
-        poolclass=NullPool,  # Avoids lock binding issues across event loops
+        **POOL,
     )
 
     # Create tables in the clean database
@@ -1073,8 +1087,13 @@ def query_service_client(
 
 @pytest.fixture
 def session_factory(func__postgres_container) -> Awaitable[AsyncSession]:
-    """Function-scoped session factory using the shared function-scoped database."""
-    return create_session_factory(func__postgres_container)
+    """
+    Function-scoped session factory using the shared function-scoped database.
+
+    Its pooled engine belongs to the test's event loop, so the clients that
+    take this fixture dispose it on teardown.
+    """
+    return create_session_factory(func__postgres_container, POOL)
 
 
 @pytest.fixture(scope="module")
@@ -1175,6 +1194,7 @@ async def client(
             yield test_client
 
     app.dependency_overrides.clear()
+    await session_factory.engine.dispose()
 
 
 async def post_and_raise_if_error(client: AsyncClient, endpoint: str, json: dict):
@@ -1466,6 +1486,7 @@ async def client_qs(
                 yield test_client
 
         app.dependency_overrides.clear()
+        await session_factory.engine.dispose()
 
 
 @pytest_asyncio.fixture
@@ -1687,7 +1708,7 @@ async def module__session(
     """
     engine = create_async_engine(
         url=module__postgres_container.get_connection_url(),
-        poolclass=NullPool,  # Avoids lock binding issues across event loops
+        **NULL_POOL,
     )
     # NOTE: Skip table creation - tables already exist from template clone
 
@@ -1947,7 +1968,7 @@ async def module__clean_client(
     # Create engine and session
     engine = create_async_engine(
         url=db_url,
-        poolclass=NullPool,  # Avoids lock binding issues across event loops
+        **NULL_POOL,
     )
 
     # Create tables in the clean database
@@ -2102,7 +2123,7 @@ async def isolated_client(
     # Create engine and session
     engine = create_async_engine(
         url=db_url,
-        poolclass=NullPool,  # Avoids lock binding issues across event loops
+        **POOL,
     )
 
     # Create tables in the clean database. A clone already has them.
