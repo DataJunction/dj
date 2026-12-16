@@ -7,6 +7,8 @@ Hypothesis profiles for the property tests, chosen with `DJ_PBT_PROFILE`:
 - nightly: ten times the examples, random, with shrinking.
 """
 
+import os
+
 from hypothesis import HealthCheck, Phase, settings
 
 from tests.property.budget import profile
@@ -32,3 +34,9 @@ settings.register_profile(
 )
 settings.register_profile("nightly", **COMMON)
 settings.load_profile(profile())
+
+# The SQL planner properties run only where a profile is chosen explicitly (the
+# nightly workflow), not in the regular test shards.
+collect_ignore = (
+    [] if os.environ.get("DJ_PBT_PROFILE") else ["sql_planner_property_test.py"]
+)

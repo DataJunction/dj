@@ -36,6 +36,7 @@ from datajunction_server.api.graphql.scalars.metricmetadata import (
     MetricMetadata,
     ReaggregateSpec,
 )
+from datajunction_server.api.graphql.sql_planner import PlannedRow
 from datajunction_server.api.graphql.scalars.user import User
 from datajunction_server.api.graphql.utils import extract_fields
 from datajunction_server.construction.build_v3.dimension_refs import (
@@ -374,6 +375,8 @@ class NodeRevision:
         """
         Returns the dimension links for this node revision.
         """
+        if isinstance(self, PlannedRow):
+            return self.dimension_links  # type: ignore[return-value]
         # Pre-seed each link's node rev to short-circuit the lazy load.
         for link in self.dimension_links:
             set_committed_value(link, "node_revision", self)
@@ -714,6 +717,8 @@ class NodeRevision:
         """
         Metrics for a cube node
         """
+        if isinstance(root, PlannedRow):
+            return root.cube_metrics  # type: ignore[return-value]
         if root.type != NodeType.CUBE:
             return []
 
@@ -766,6 +771,8 @@ class NodeRevision:
         """
         Dimensions for a cube node
         """
+        if isinstance(root, PlannedRow):
+            return root.cube_dimensions  # type: ignore[return-value]
         if root.type != NodeType.CUBE:
             return []
 
