@@ -44,6 +44,9 @@ from datajunction_server.internal.caching.query_cache_manager import (
     QueryRequestParams,
 )
 from datajunction_server.internal.history import ActivityType, EntityType
+from datajunction_server.internal.materializations import (
+    adopted_materialization_of,
+)
 from datajunction_server.models import access
 from datajunction_server.models.cube_materialization import (
     version_from_materialized_table,
@@ -89,6 +92,7 @@ async def add_availability_state(
             joinedload(Node.current).options(
                 selectinload(NodeRevision.catalog),
                 selectinload(NodeRevision.availability),
+                selectinload(NodeRevision.materializations),
             ),
         ],
         raise_if_not_exists=True,
@@ -114,11 +118,18 @@ async def add_availability_state(
     # <node>_<version>_<hash>); absent both, the current revision is used (prior
     # behavior). An explicitly-supplied unknown version is rejected; a derived
     # version that resolves to no revision falls back to the current revision.
+    # A current revision that adopted the materialization built for the target
+    # version (a trivial cube edit, see `_adopt_cube_materializations`) owns its
+    # table, so the availability follows the table to the current revision.
     target_version = data.node_version or version_from_materialized_table(
         data.table,
         node_name,
     )
-    if target_version and target_version != node_revision.version:
+    if (
+        target_version
+        and target_version != node_revision.version
+        and not adopted_materialization_of(node_revision, target_version)
+    ):
         resolved = (
             await session.execute(
                 select(NodeRevision)
