@@ -1507,7 +1507,8 @@ async def test_var_samp(session: AsyncSession, create_metric):
         str(derived_sql),
         """
       SELECT
-        SUM(price_count_726db899) * SUM(price_sum_sq_726db899) - POWER(SUM(price_sum_726db899), 2) / NULLIF(SUM(price_count_726db899) * SUM(price_count_726db899) - 1, 0)
+        (SUM(price_count_726db899) * SUM(price_sum_sq_726db899) - POWER(SUM(price_sum_726db899), 2)) /
+        NULLIF(SUM(price_count_726db899) * (SUM(price_count_726db899) - 1), 0)
       FROM parent_node""",
     )
 
@@ -1564,9 +1565,9 @@ async def test_stddev_samp(session: AsyncSession, create_metric):
         """
       SELECT
         SQRT(
-          SUM(price_count_726db899) * SUM(price_sum_sq_726db899) -
-          POWER(SUM(price_sum_726db899), 2) /
-          NULLIF(SUM(price_count_726db899) * SUM(price_count_726db899) - 1, 0)
+          (SUM(price_count_726db899) * SUM(price_sum_sq_726db899) -
+          POWER(SUM(price_sum_726db899), 2)) /
+          NULLIF(SUM(price_count_726db899) * (SUM(price_count_726db899) - 1), 0)
         )
       FROM parent_node""",
     )
@@ -1652,6 +1653,60 @@ async def test_corr(session: AsyncSession, create_metric):
     assert "_sum_y_sq_" in by_agg["SUM(POWER(y, 2))"].name
     assert "_sum_xy_" in by_agg["SUM(x * y)"].name
     assert "_count_" in by_agg["COUNT(x)"].name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "aggregation",
+    [
+        "VAR_POP(price)",
+        "VAR_SAMP(price)",
+        "STDDEV_POP(price)",
+        "STDDEV_SAMP(price)",
+        "COVAR_POP(price, quantity)",
+        "COVAR_SAMP(price, quantity)",
+        "CORR(price, quantity)",
+    ],
+)
+async def test_statistical_combiner_text_computes_the_function(
+    session: AsyncSession,
+    create_metric,
+    aggregation: str,
+):
+    """
+    The printed combiner SQL gives the same number as the original function.
+
+    The combiner text is stored and parsed again, so a missing bracket in the
+    text silently changes the formula. Run the printed text in DuckDB over
+    the merged components, and compare it with the function on the raw rows.
+    """
+    import duckdb
+
+    metric_rev = await create_metric(f"SELECT {aggregation} FROM parent_node")
+    measures, derived_sql = await MetricComponentExtractor(metric_rev.id).extract(
+        session,
+    )
+
+    con = duckdb.connect()
+    con.execute(
+        "CREATE TABLE parent_node AS SELECT * FROM (VALUES "
+        "(1.0, 2.0), (2.0, 4.0), (3.0, 7.0), (5.0, 6.0)) AS t(price, quantity)",
+    )
+    accumulate = ", ".join(
+        f"{m.aggregation if '(' in m.aggregation else f'{m.aggregation}({m.expression})'}"
+        f" AS {m.name}"
+        for m in measures
+    )
+    # Two partial rows, so the combiner merges pre-aggregated values.
+    con.execute(
+        f"CREATE TABLE components AS "
+        f"SELECT {accumulate} FROM parent_node WHERE price < 3 "
+        f"UNION ALL SELECT {accumulate} FROM parent_node WHERE price >= 3",
+    )
+    combiner = str(derived_sql.select.projection[0])
+    from_combiner = con.execute(f"SELECT {combiner} FROM components").fetchone()[0]
+    expected = con.execute(f"SELECT {aggregation} FROM parent_node").fetchone()[0]
+    assert from_combiner == pytest.approx(expected)
 
 
 # =============================================================================

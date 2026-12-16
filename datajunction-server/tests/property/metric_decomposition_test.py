@@ -23,7 +23,6 @@ from tests.property.comparison import PropertyMismatch, same_value
 from tests.property.known_issues import (
     COUNT_COMPONENT_NAME_COLLISION,
     COVARIANCE_COUNTS_HALF_NULL_ROWS,
-    PRINTER_DROPS_PARENTHESES,
 )
 
 METRICS = [
@@ -45,10 +44,6 @@ METRICS = [
     "CORR(x, y)",
 ]
 BROKEN = {
-    "VAR_SAMP(x)": PRINTER_DROPS_PARENTHESES,
-    "VARIANCE(x)": PRINTER_DROPS_PARENTHESES,
-    "STDDEV_SAMP(x)": PRINTER_DROPS_PARENTHESES,
-    "STDDEV(x)": PRINTER_DROPS_PARENTHESES,
     "COVAR_POP(x, y)": COVARIANCE_COUNTS_HALF_NULL_ROWS,
     "COVAR_SAMP(x, y)": COVARIANCE_COUNTS_HALF_NULL_ROWS,
     "CORR(x, y)": COVARIANCE_COUNTS_HALF_NULL_ROWS,
@@ -123,8 +118,8 @@ def test_rollup_matches_direct_aggregate(conn, metric, column_type, rows):
     check_rollup(conn, metric, column_type, rows)
 
 
-@PRINTER_DROPS_PARENTHESES.xfail()
-def test_known_issue_sample_variance_rollup(conn):
+def test_sample_variance_rollup(conn):
+    """The sample variance combiner keeps its brackets when printed."""
     check_rollup(conn, "VAR_SAMP(x)", "INTEGER", [(0, 0, 0, None), (0, 0, 1, None)])
 
 
