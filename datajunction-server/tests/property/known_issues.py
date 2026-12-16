@@ -38,8 +38,7 @@ class KnownIssue:
 
 PRINTER_DROPS_PARENTHESES = KnownIssue(
     "SQL assembled from AST nodes built in code prints without the parentheses "
-    "its nesting needs: sample variance/stddev/correlation combiners and "
-    "`-(-x)` as `--x`",
+    "its nesting needs: `-(-x)` as `--x`",
 )
 PRINTER_NUMERIC_UNARY_INSTABILITY = KnownIssue(
     "reparsing a printed numeric unary operation folds it into a Number, "

@@ -147,6 +147,18 @@ def _bracketed(expr: ast.Expression) -> ast.Expression:
     return bracketed
 
 
+def _grouped(expr: ast.Expression) -> ast.Expression:
+    """
+    Mark expr as bracketed, in place, and return it.
+
+    The AST printer does not add brackets by precedence. A combiner that puts
+    a `+`/`-` operand under a `*`/`/` must group it, or the printed SQL (which
+    is stored and parsed again) has another meaning than the AST.
+    """
+    expr.parenthesized = True
+    return expr
+
+
 # =============================================================================
 # Decomposition Framework
 # =============================================================================
@@ -568,18 +580,32 @@ class VarianceDecompositionBase(AggDecomposition):
         sum_x = make_func("SUM", sum_col)
         sum_x_sq = make_func("SUM", sum_sq_col)
 
-        # Numerator: n * sum_x_sq - sum_x²
-        numerator = ast.BinaryOp(
-            op=ast.BinaryOpKind.Minus,
-            left=ast.BinaryOp(op=ast.BinaryOpKind.Multiply, left=n, right=sum_x_sq),
-            right=make_func("POWER", sum_x, ast.Number(2)),
+        # Numerator: (n * sum_x_sq - sum_x²)
+        numerator = _grouped(
+            ast.BinaryOp(
+                op=ast.BinaryOpKind.Minus,
+                left=ast.BinaryOp(
+                    op=ast.BinaryOpKind.Multiply,
+                    left=n,
+                    right=sum_x_sq,
+                ),
+                right=make_func("POWER", sum_x, ast.Number(2)),
+            ),
         )
 
-        # Denominator: n * (n - 1)
-        denominator = ast.BinaryOp(
-            op=ast.BinaryOpKind.Multiply,
-            left=n,
-            right=ast.BinaryOp(op=ast.BinaryOpKind.Minus, left=n, right=ast.Number(1)),
+        # Denominator: NULLIF(n * (n - 1), 0). NULLIF also keeps it one operand.
+        denominator = safe_denominator(
+            ast.BinaryOp(
+                op=ast.BinaryOpKind.Multiply,
+                left=n,
+                right=_grouped(
+                    ast.BinaryOp(
+                        op=ast.BinaryOpKind.Minus,
+                        left=n,
+                        right=ast.Number(1),
+                    ),
+                ),
+            ),
         )
 
         return ast.BinaryOp(
@@ -722,8 +748,12 @@ class CovarianceDecompositionBase(AggDecomposition):
         # E[X] * E[Y] = (sum(x)/n) * (sum(y)/n)
         product_of_means = ast.BinaryOp(
             op=ast.BinaryOpKind.Multiply,
-            left=ast.BinaryOp(op=ast.BinaryOpKind.Divide, left=sum_x, right=n),
-            right=ast.BinaryOp(op=ast.BinaryOpKind.Divide, left=sum_y, right=n),
+            left=_grouped(
+                ast.BinaryOp(op=ast.BinaryOpKind.Divide, left=sum_x, right=n),
+            ),
+            right=_grouped(
+                ast.BinaryOp(op=ast.BinaryOpKind.Divide, left=sum_y, right=n),
+            ),
         )
 
         return ast.BinaryOp(
@@ -748,18 +778,32 @@ class CovarianceDecompositionBase(AggDecomposition):
         sum_y = make_func("SUM", sum_y_col)
         sum_xy = make_func("SUM", sum_xy_col)
 
-        # Numerator: n * sum(xy) - sum(x) * sum(y)
-        numerator = ast.BinaryOp(
-            op=ast.BinaryOpKind.Minus,
-            left=ast.BinaryOp(op=ast.BinaryOpKind.Multiply, left=n, right=sum_xy),
-            right=ast.BinaryOp(op=ast.BinaryOpKind.Multiply, left=sum_x, right=sum_y),
+        # Numerator: (n * sum(xy) - sum(x) * sum(y))
+        numerator = _grouped(
+            ast.BinaryOp(
+                op=ast.BinaryOpKind.Minus,
+                left=ast.BinaryOp(op=ast.BinaryOpKind.Multiply, left=n, right=sum_xy),
+                right=ast.BinaryOp(
+                    op=ast.BinaryOpKind.Multiply,
+                    left=sum_x,
+                    right=sum_y,
+                ),
+            ),
         )
 
-        # Denominator: n * (n - 1)
-        denominator = ast.BinaryOp(
-            op=ast.BinaryOpKind.Multiply,
-            left=n,
-            right=ast.BinaryOp(op=ast.BinaryOpKind.Minus, left=n, right=ast.Number(1)),
+        # Denominator: NULLIF(n * (n - 1), 0). NULLIF also keeps it one operand.
+        denominator = safe_denominator(
+            ast.BinaryOp(
+                op=ast.BinaryOpKind.Multiply,
+                left=n,
+                right=_grouped(
+                    ast.BinaryOp(
+                        op=ast.BinaryOpKind.Minus,
+                        left=n,
+                        right=ast.Number(1),
+                    ),
+                ),
+            ),
         )
 
         return ast.BinaryOp(
@@ -852,25 +896,43 @@ class CorrDecomposition(AggDecomposition):
         sum_y_sq = make_func("SUM", sum_y_sq_col)
         sum_xy = make_func("SUM", sum_xy_col)
 
-        # Covariance numerator: n * sum(xy) - sum(x) * sum(y)
-        covar_num = ast.BinaryOp(
-            op=ast.BinaryOpKind.Minus,
-            left=ast.BinaryOp(op=ast.BinaryOpKind.Multiply, left=n, right=sum_xy),
-            right=ast.BinaryOp(op=ast.BinaryOpKind.Multiply, left=sum_x, right=sum_y),
+        # Covariance numerator: (n * sum(xy) - sum(x) * sum(y))
+        covar_num = _grouped(
+            ast.BinaryOp(
+                op=ast.BinaryOpKind.Minus,
+                left=ast.BinaryOp(op=ast.BinaryOpKind.Multiply, left=n, right=sum_xy),
+                right=ast.BinaryOp(
+                    op=ast.BinaryOpKind.Multiply,
+                    left=sum_x,
+                    right=sum_y,
+                ),
+            ),
         )
 
-        # Variance X: n * sum(x²) - sum(x)²
-        var_x = ast.BinaryOp(
-            op=ast.BinaryOpKind.Minus,
-            left=ast.BinaryOp(op=ast.BinaryOpKind.Multiply, left=n, right=sum_x_sq),
-            right=make_func("POWER", sum_x, ast.Number(2)),
+        # Variance X: (n * sum(x²) - sum(x)²)
+        var_x = _grouped(
+            ast.BinaryOp(
+                op=ast.BinaryOpKind.Minus,
+                left=ast.BinaryOp(
+                    op=ast.BinaryOpKind.Multiply,
+                    left=n,
+                    right=sum_x_sq,
+                ),
+                right=make_func("POWER", sum_x, ast.Number(2)),
+            ),
         )
 
-        # Variance Y: n * sum(y²) - sum(y)²
-        var_y = ast.BinaryOp(
-            op=ast.BinaryOpKind.Minus,
-            left=ast.BinaryOp(op=ast.BinaryOpKind.Multiply, left=n, right=sum_y_sq),
-            right=make_func("POWER", sum_y, ast.Number(2)),
+        # Variance Y: (n * sum(y²) - sum(y)²)
+        var_y = _grouped(
+            ast.BinaryOp(
+                op=ast.BinaryOpKind.Minus,
+                left=ast.BinaryOp(
+                    op=ast.BinaryOpKind.Multiply,
+                    left=n,
+                    right=sum_y_sq,
+                ),
+                right=make_func("POWER", sum_y, ast.Number(2)),
+            ),
         )
 
         # Denominator: sqrt(var_x * var_y)
