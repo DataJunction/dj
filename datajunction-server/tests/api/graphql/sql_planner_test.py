@@ -686,3 +686,14 @@ async def test_planner_tags_statement() -> None:
     assert "EXISTS (SELECT tagnoderelationship.node_id" in sql
     assert "tag.name IN (" in sql
     assert " IN (" not in str(plan.main_statement(limit=5).compile())
+
+
+def test_find_nodes_without_node_fields_declines() -> None:
+    """A ``findNodes`` selection with no node fields is declined, not planned."""
+    from strawberry.types.nodes import SelectedField
+
+    from datajunction_server.api.graphql.sql_planner import Decline
+
+    root = SelectedField(name="findNodes", directives={}, arguments={}, selections=[])
+    with pytest.raises(Decline):
+        plan_page(mock.Mock(selected_fields=[root]), connection=False)
