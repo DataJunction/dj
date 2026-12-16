@@ -561,6 +561,7 @@ class PagePlan:
         names: list[str] | None = None,
         node_types: list | None = None,
         namespace: str | None = None,
+        tags: list[str] | None = None,
     ) -> Select:
         """The single statement for the page (default order: created_at DESC, id DESC)."""
         cols: list = []
@@ -578,6 +579,17 @@ class PagePlan:
             stmt = stmt.where(_name_in(names))
         if node_types:
             stmt = stmt.where(Node.type.in_(node_types))
+        if tags:  # any of the tags, by exact name, as the ORM path does
+            stmt = stmt.where(
+                sa.exists(
+                    sa.select(TagNodeRelationship.node_id)
+                    .join(Tag, Tag.id == TagNodeRelationship.tag_id)
+                    .where(
+                        TagNodeRelationship.node_id == Node.id,
+                        Tag.name.in_(tags),
+                    ),
+                ),
+            )
         if cursor is not None:
             # Inclusive of the cursor row, as the existing path's cursor is.
             stmt = stmt.where(
@@ -590,18 +602,26 @@ class PagePlan:
 _TOP_LEVEL_FIELDS = {"page_info", "edges", "total_count"}
 
 
-def plan_page(info: Info) -> PagePlan:
-    """Plan the connection selection of ``findNodesPaginated`` or raise ``Decline``."""
+def plan_page(info: Info, connection: bool = True) -> PagePlan:
+    """
+    Plan the selection of ``findNodesPaginated`` (a connection) or, with
+    ``connection=False``, of ``findNodes`` (the node fields directly), or raise ``Decline``.
+    """
     tree: dict[str, Any] = {}
     for selected in info.selected_fields:
         _merge_fields(tree, selection_tree(selected.selections))
-    if not set(tree) <= _TOP_LEVEL_FIELDS:
-        raise Decline("connection_field")
-    node_selection = ((tree.get("edges") or {}).get("node")) or None
-    if node_selection is None or set(tree["edges"]) != {"node"}:
-        raise Decline("no_node_selection")
-    # The cursor of each node is built from its id and created_at.
-    node_selection = {**node_selection, "id": None, "created_at": None}
+    if connection:
+        if not set(tree) <= _TOP_LEVEL_FIELDS:
+            raise Decline("connection_field")
+        node_selection = ((tree.get("edges") or {}).get("node")) or None
+        if node_selection is None or set(tree["edges"]) != {"node"}:
+            raise Decline("no_node_selection")
+        # The cursor of each node is built from its id and created_at.
+        node_selection = {**node_selection, "id": None, "created_at": None}
+    else:
+        node_selection = tree
+        if not node_selection:
+            raise Decline("no_node_selection")
     return PagePlan(
         node=_compile(NODE, node_selection),
         wants_git_info="git_info" in node_selection,
@@ -612,6 +632,7 @@ def precheck_page(
     info: Info,
     after: str | None,
     unsupported: dict[str, Any],
+    connection: bool = True,
 ) -> tuple[PagePlan, NodeCursor | None]:
     """
     Everything that can make the SQL planner decline, decided before any query runs:
@@ -627,7 +648,7 @@ def precheck_page(
             raise Decline("bad_cursor") from None
         if cursor.sort_by not in (None, "created_at"):
             raise Decline("cursor_other_sort")
-    return plan_page(info), cursor
+    return plan_page(info, connection), cursor
 
 
 async def find_nodes_planned(
@@ -639,23 +660,33 @@ async def find_nodes_planned(
     node_types: list | None,
     namespace: str | None,
     unsupported: dict[str, Any],
+    tags: list[str] | None = None,
+    connection: bool = True,
 ) -> list[PlannedRow] | None:
     """
     Fetch a page of nodes via the SQL planner, or return ``None`` to decline so the
     caller uses the ORM path. ``unsupported`` holds the arguments the SQL planner
-    cannot honour; any truthy value declines.
+    cannot honour; any truthy value declines. ``connection=False`` is for
+    ``findNodes``, whose selection is the node fields themselves.
     """
     if not sql_planner_enabled(info.context):
         return None
     try:
-        plan, cursor = precheck_page(info, after, unsupported)
+        plan, cursor = precheck_page(info, after, unsupported, connection)
     except Decline as reason:
         logger.debug("graphql SQL planner declined: %s", reason)
         count("dj.graphql.sql_planner", result="declined", reason=reason.reason)
         return None
 
     start = time.monotonic()
-    stmt = plan.main_statement(limit, cursor, names, node_types, namespace)
+    stmt = plan.main_statement(
+        limit,
+        cursor,
+        names,
+        node_types,
+        namespace,
+        tags,
+    )
     try:
         async with resolver_session(info) as session:
             result = await execute_with_retry(session, stmt)

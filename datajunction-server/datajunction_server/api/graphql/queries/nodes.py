@@ -246,6 +246,38 @@ async def find_nodes(
         else None
     )
 
+    # Selection-driven SQL planner; ``None`` means it declined.
+    planned: list[Any] | None = await find_nodes_planned(
+        info,
+        limit=limit,
+        after=None,
+        names=names,
+        node_types=node_types,
+        namespace=namespace,
+        tags=tags,
+        connection=False,
+        unsupported={
+            "search": search,
+            "fragment": fragment,
+            "dimensions": dimensions,
+            "tables": tables,
+            "edited_by": edited_by,
+            "mode": mode,
+            "owned_by": owned_by,
+            "include_team": include_team,
+            "missing_description": missing_description,
+            "missing_owner": missing_owner,
+            "statuses": statuses,
+            "has_materialization": has_materialization,
+            "orphaned_dimension": orphaned_dimension,
+            "custom_metadata_filters": custom_metadata_filters,
+            "ascending": ascending,
+            "order_by": order_by != NodeSortField.CREATED_AT,
+        },
+    )
+    if planned is not None:
+        return planned
+
     return await find_nodes_by(  # type: ignore
         info=info,
         names=names,
@@ -442,10 +474,10 @@ async def find_nodes_paginated(
         names=names,
         node_types=node_types,
         namespace=namespace,
+        tags=tags,
         unsupported={
             "search": search,
             "fragment": fragment,
-            "tags": tags,
             "dimensions": dimensions,
             "tables": tables,
             "edited_by": edited_by,
