@@ -11,22 +11,26 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from httpx import AsyncClient
 
+from datajunction_server.api.graphql.queries import nodes as nodes_queries
+from datajunction_server.api.graphql.resolvers import nodes as nodes_resolvers
+
 from .sql_planner_hardening_test import post
 from .sql_planner_test import sql_planner
 
+# ``names`` is a filter the SQL planner supports; ``fragment`` would make it decline.
 SCALAR_QUERY = """
-query Q($name: String) {
-  findNodesPaginated(fragment: $name, nodeTypes: [CUBE], limit: 50) {
+query Q($names: [String!]) {
+  findNodesPaginated(names: $names, nodeTypes: [CUBE], limit: 50) {
     edges { node { name current { cubeMetrics { name } cubeDimensions { name } } } }
   }
 }
 """
-# Selecting a non-scalar field forces the ORM full path.
+# Selecting ``columns`` rules out the ORM scalar-only fast path; the planner supports it.
 FULL_QUERY = """
-query Q($name: String) {
-  findNodesPaginated(fragment: $name, nodeTypes: [CUBE], limit: 50) {
+query Q($names: [String!]) {
+  findNodesPaginated(names: $names, nodeTypes: [CUBE], limit: 50) {
     edges { node { name current {
-      columns { name } cubeMetrics { name } cubeDimensions { name type }
+      columns { name } cubeMetrics { name } cubeDimensions { name }
     } } }
   }
 }
@@ -124,14 +128,30 @@ async def make_nodes(client: AsyncClient, ns: str):
 async def all_paths(client: AsyncClient, cube: str) -> dict[str, tuple[list, list]]:
     """(cubeMetrics, cubeDimensions) names, in response order, for every path."""
     out = {}
-    for label, query, planner in [
-        ("planner", SCALAR_QUERY, True),
-        ("orm_scalar_only", SCALAR_QUERY, False),
-        ("orm_full", FULL_QUERY, False),
-        ("planner_enabled_full_selection", FULL_QUERY, True),
+    # label, query, planner on, ORM path used, raw-column scalar-only fast path used
+    for label, query, planner, orm, scalar_only in [
+        ("planner", SCALAR_QUERY, True, False, False),
+        ("orm_scalar_only", SCALAR_QUERY, False, True, True),
+        ("orm_full", FULL_QUERY, False, True, False),
+        ("planner_enabled_full_selection", FULL_QUERY, True, False, False),
     ]:
-        with sql_planner(planner):
-            response = await post(client, query, {"name": cube})
+        with (
+            sql_planner(planner),
+            patch.object(
+                nodes_queries,
+                "find_nodes_by",
+                wraps=nodes_queries.find_nodes_by,
+            ) as orm_path,
+            patch.object(
+                nodes_resolvers,
+                "_attach_raw_columns",
+                wraps=nodes_resolvers._attach_raw_columns,
+            ) as raw_columns,
+        ):
+            response = await post(client, query, {"names": [cube]})
+        # Each label must really take the path it names.
+        assert orm_path.call_count == int(orm), label
+        assert raw_columns.call_count == int(scalar_only), label
         edges = response.json()["data"]["findNodesPaginated"]["edges"]
         current = next(e["node"] for e in edges if e["node"]["name"] == cube)["current"]
         out[label] = (
