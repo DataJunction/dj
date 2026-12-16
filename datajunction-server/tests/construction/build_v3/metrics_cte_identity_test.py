@@ -541,6 +541,7 @@ def test_window_and_filter_wrappers_avoid_existing_names(collision, source):
     window = group("SELECT day FROM evidence", "fact")
     window.columns = [day]
     window.is_window_grain_group = True
+    window.source_group_indices = (0,)
     window.window_order_by_dim = "example.date.day"
     window.window_metrics_served = ["example.previous"]
     measures = GeneratedMeasuresSQL(
