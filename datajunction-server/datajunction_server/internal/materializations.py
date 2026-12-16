@@ -353,6 +353,34 @@ def _materialization_name(
     )
 
 
+async def get_declared_cube_materialization(
+    session: AsyncSession,
+    node_revision_id: int,
+) -> Materialization | None:
+    """
+    The first active fused Druid cube materialization of a cube revision, by id.
+
+    A cube planner row is left out: it does not come from a declared block.
+    """
+    rows = (
+        (
+            await session.execute(
+                select(Materialization)
+                .where(
+                    Materialization.node_revision_id == node_revision_id,
+                    Materialization.deactivated_at.is_(None),
+                    Materialization.job
+                    == MaterializationJobTypeEnum.DRUID_CUBE.value.job_class,
+                )
+                .order_by(Materialization.id),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return next((row for row in rows if not row.is_cube_planner), None)
+
+
 def _upsert_from_materialization(
     materialization: Materialization,
 ) -> UpsertCubeMaterialization | UpsertMaterialization:
