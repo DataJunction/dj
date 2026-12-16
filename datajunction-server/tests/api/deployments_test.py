@@ -62,7 +62,10 @@ from datajunction_server.models.node import (
     NodeType,
 )
 from datajunction_server.database.user import PrincipalKind
-from datajunction_server.models.cube_materialization import PrincipalRef
+from datajunction_server.models.cube_materialization import (
+    PrincipalRef,
+    materialized_table_name,
+)
 from datajunction_server.models.preaggregation import CubeBackfillInput
 from datajunction_server.service_clients import QueryServiceClient
 from datajunction_server.utils import get_query_service_client
@@ -6758,6 +6761,170 @@ class TestDeclaredCubeMaterializations:
             materialization.workflow_names
             for materialization in deployed.current.materializations
         ] == [workflow_names]
+
+    @pytest.mark.asyncio
+    async def test_trivial_cube_edit_adopts_the_materialization(
+        self,
+        session,
+        client,
+        upstreams,
+        mock_qs,
+    ):
+        """
+        A description edit makes a new cube revision, but the old table is still
+        valid. The new revision adopts the materialization as it is: the same config
+        (so the same table, datasource and workflow) and the same availability.
+        Nothing is scheduled and nothing is stopped. Later availability posts for the
+        old table land on the new revision, and a later push that changes nothing
+        still touches nothing. A schedule change then rebuilds as usual, and stops
+        the adopted workflow by its recorded name.
+        """
+        namespace = "cube_mat_adopt"
+        cube_name = f"{namespace}.default.repairs_cube"
+        workflow_names = [f"dj.{cube_name}.v1_0.main"]
+        mock_qs.materialize_cube.return_value = MaterializationInfo(
+            urls=["http://fake.url/job"],
+            output_tables=[],
+            workflow_names=workflow_names,
+        )
+        block = MaterializationSpec(schedule="0 6 * * *", lookback_window="1 DAY")
+
+        async def deploy(**overrides) -> None:
+            data = await deploy_and_wait(
+                client,
+                DeploymentSpec(
+                    namespace=namespace,
+                    nodes=[*upstreams, self._cube(materialization=block, **overrides)],
+                ),
+            )
+            assert data["status"] == "success", data
+
+        async def post_availability(max_partition: str) -> None:
+            response = await client.post(
+                f"/data/{cube_name}/availability/",
+                json={
+                    "catalog": "default",
+                    "table": table,
+                    "valid_through_ts": 20240105,
+                    "min_temporal_partition": ["20240101"],
+                    "max_temporal_partition": [max_partition],
+                },
+            )
+            assert response.status_code == 200, response.text
+
+        async def current() -> dict:
+            response = await client.get(f"/nodes/{cube_name}/")
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        await deploy()
+        table = "dj__" + materialized_table_name(cube_name, "v1.0", "0123abcd")
+        await post_availability("20240105")
+        mock_qs.reset_mock()
+
+        await deploy(description="Cube for analyzing repair orders, redescribed")
+        node = await current()
+        assert node["version"] == "v1.1"
+        assert mock_qs.method_calls == []
+        assert [
+            (mat["name"], mat["deactivated_at"] is None)
+            for mat in node["materializations"]
+        ] == [(self._materialization_name(namespace), True)]
+        assert node["availability"]["table"] == table
+        assert node["availability"]["max_temporal_partition"] == ["20240105"]
+        session.expire_all()
+        rows = (
+            (
+                await session.execute(
+                    select(NodeRevision.version, Materialization)
+                    .join(
+                        NodeRevision,
+                        NodeRevision.id == Materialization.node_revision_id,
+                    )
+                    .where(NodeRevision.name == cube_name)
+                    .order_by(NodeRevision.version),
+                )
+            )
+            .tuples()
+            .all()
+        )
+        assert [
+            (
+                version,
+                row.config["cube"]["version"],
+                row.workflow_names,
+                row.deactivated_at is None,
+            )
+            for version, row in rows
+        ] == [
+            ("v1.0", "v1.0", workflow_names, False),
+            ("v1.1", "v1.0", workflow_names, True),
+        ]
+
+        # The adopted workflow posts for its v1.0 table; the post follows the table.
+        await post_availability("20240106")
+        assert (await current())["availability"]["max_temporal_partition"] == [
+            "20240106",
+        ]
+
+        await deploy(description="Cube for analyzing repair orders, redescribed")
+        assert mock_qs.method_calls == []
+
+        block = MaterializationSpec(schedule="0 7 * * *", lookback_window="1 DAY")
+        await deploy(description="Cube for analyzing repair orders, rescheduled")
+        assert (await current())["version"] == "v1.2"
+        assert mock_qs.materialize_cube.call_count == 1
+        mock_qs.deactivate_workflows.assert_called_once_with(
+            workflow_names=workflow_names,
+            request_headers=mock.ANY,
+        )
+
+    @pytest.mark.asyncio
+    async def test_cube_reorder_rebuilds_the_materialization(
+        self,
+        client,
+        upstreams,
+        mock_qs,
+    ):
+        """
+        A dimension reorder leaves the old table valid, but it can give two columns
+        that share a short name each other's alias, and an adopted config keeps the
+        old aliases. So a reorder rebuilds the materialization.
+        """
+        namespace = "cube_mat_reorder"
+        cube_name = f"{namespace}.default.repairs_cube"
+        workflow_names = [f"dj.{cube_name}.v1_0.main"]
+        mock_qs.materialize_cube.return_value = MaterializationInfo(
+            urls=["http://fake.url/job"],
+            output_tables=[],
+            workflow_names=workflow_names,
+        )
+        block = MaterializationSpec(schedule="0 6 * * *", lookback_window="1 DAY")
+        dimensions = [
+            "${prefix}default.hard_hat.state",
+            "${prefix}default.hard_hat.hire_date",
+        ]
+        for order in (dimensions, list(reversed(dimensions))):
+            mock_qs.reset_mock()
+            data = await deploy_and_wait(
+                client,
+                DeploymentSpec(
+                    namespace=namespace,
+                    nodes=[
+                        *upstreams,
+                        self._cube(materialization=block, dimensions=order),
+                    ],
+                ),
+            )
+            assert data["status"] == "success", data
+            assert mock_qs.materialize_cube.call_count == 1
+
+        response = await client.get(f"/nodes/{cube_name}/")
+        assert response.json()["version"] == "v1.1"
+        mock_qs.deactivate_workflows.assert_called_once_with(
+            workflow_names=workflow_names,
+            request_headers=mock.ANY,
+        )
 
     @pytest.mark.asyncio
     async def test_unchanged_declaration_touches_nothing(

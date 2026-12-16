@@ -8,12 +8,14 @@ from datetime import UTC, date, timedelta
 from typing import Any
 
 from pydantic import ValidationError
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import select
 from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from datajunction_server.construction.build import get_default_criteria
 from datajunction_server.construction.build_v2 import QueryBuilder
+from datajunction_server.database.availabilitystate import AvailabilityState
 from datajunction_server.database.backfill import Backfill
 from datajunction_server.database.column import Column
 from datajunction_server.database.history import (
@@ -385,6 +387,49 @@ def _upsert_from_materialization(
     )
 
 
+def _upsert_from_block(block: MaterializationSpec) -> UpsertCubeMaterialization:
+    """The materialization intent that a declared block asks for."""
+    return UpsertCubeMaterialization(
+        job=MaterializationJobTypeEnum.DRUID_CUBE.value.name,  # type: ignore
+        strategy=block.strategy,
+        schedule=block.schedule,
+        lookback_window=block.lookback_window,
+        retention=block.retention,
+        coverage=block.coverage,
+        druid=block.druid,
+        spark=block.spark,
+        platform=block.platform,
+    )
+
+
+def _block_matches(
+    materialization: Materialization,
+    block: MaterializationSpec,
+) -> bool:
+    """Whether a declared block asks for what a persisted materialization does."""
+    return _upsert_from_materialization(materialization) == _upsert_from_block(block)
+
+
+def _built_for_version(materialization: Materialization) -> str | None:
+    """The cube version that a fused cube materialization's config was built for."""
+    config = materialization.config if isinstance(materialization.config, dict) else {}
+    cube = config.get("cube")
+    return cube.get("version") if isinstance(cube, dict) else None
+
+
+def adopted_materialization_of(revision: NodeRevision, version: str) -> bool:
+    """
+    Whether `revision` has an active materialization that was built for the cube
+    version `version`, that is, one it adopted from that revision. Its workflow
+    still writes a table named for `version`.
+    """
+    return any(
+        materialization.deactivated_at is None
+        and _built_for_version(materialization) == version
+        for materialization in revision.materializations
+    )
+
+
 @dataclass
 class CoverageBackfill:
     """
@@ -513,17 +558,7 @@ async def reconcile_declared_materializations(
             await create_new_materialization(
                 session,
                 revision,
-                UpsertCubeMaterialization(
-                    job=MaterializationJobTypeEnum.DRUID_CUBE.value.name,  # type: ignore
-                    strategy=block.strategy,
-                    schedule=block.schedule,
-                    lookback_window=block.lookback_window,
-                    retention=block.retention,
-                    coverage=block.coverage,
-                    druid=block.druid,
-                    spark=block.spark,
-                    platform=block.platform,
-                ),
+                _upsert_from_block(block),
                 access_checker,
                 current_user=current_user,
             ),
@@ -552,8 +587,17 @@ async def reconcile_declared_materializations(
         # `create_new_materialization` sets the backref, which would insert a
         # duplicate row alongside the one being updated.
         built.node_revision = None  # type: ignore
+        # A row adopted from an earlier revision keeps the config built for that
+        # revision, so its config never equals a fresh build. It is unchanged when
+        # the block asks for what the row already does.
         unchanged = (
-            existing.config == built.config
+            (
+                existing.config == built.config
+                or (
+                    _built_for_version(existing) not in (None, revision.version)
+                    and _block_matches(existing, block)
+                )
+            )
             and existing.schedule == built.schedule
             and existing.strategy == built.strategy
             and existing.deactivated_at is None
@@ -568,6 +612,124 @@ async def reconcile_declared_materializations(
         existing.deactivated_at = None
         reconciled.append(ReconciledMaterialization(block, existing, True))
     return reconciled, superseded
+
+
+def _can_adopt(
+    old_revision: NodeRevision,
+    new_revision: NodeRevision,
+    superseded: Sequence[Materialization],
+    declared: Sequence[MaterializationSpec],
+) -> bool:
+    """
+    Whether a new cube revision can take over the superseded revision's
+    materializations as they are.
+
+    The caller has already decided that the old table is still valid. This adds the
+    conditions for keeping the config unchanged:
+    - The metrics and dimensions are in the same order. A reorder can give two
+      columns that share a short name each other's alias, and the adopted config
+      keeps the old aliases.
+    - Every row is a fused cube materialization that records its workflow names, so
+      a later swap or teardown stops the workflow that really runs.
+    - A declared block asks for what the row already does. Otherwise the push
+      changes the schedule (or another setting) and the row must be rebuilt.
+    """
+    if (
+        old_revision.cube_node_metrics != new_revision.cube_node_metrics
+        or old_revision.cube_node_dimensions != new_revision.cube_node_dimensions
+    ):
+        return False
+    for materialization in superseded:
+        if (
+            _built_for_version(materialization) is None
+            or not materialization.workflow_names
+        ):
+            return False
+        if declared and not any(
+            _block_matches(materialization, block) for block in declared
+        ):
+            return False
+    return True
+
+
+async def _adopt_cube_materializations(
+    session: AsyncSession,
+    old_revision: NodeRevision,
+    new_revision: NodeRevision,
+    superseded: Sequence[Materialization],
+    *,
+    current_user: User,
+) -> CubeMaterializationSwap:
+    """
+    Move the superseded revision's materializations to the new revision unchanged.
+
+    Each row is copied with its config, so it keeps the table, the datasource and
+    the workflow it was built with, and the old row is deactivated. The availability
+    is copied too, so the new revision serves the same data at once. Nothing is
+    scheduled and nothing is stopped: the workflow keeps running, and the
+    availability it posts follows its table to the new revision
+    (`api/data.py`). The returned swap carries no query service work.
+    """
+    for materialization in superseded:
+        session.add(
+            Materialization(
+                name=materialization.name,
+                node_revision=new_revision,
+                config=materialization.config,
+                schedule=materialization.schedule,
+                strategy=materialization.strategy,
+                job=materialization.job,
+                workflow_names=materialization.workflow_names,
+            ),
+        )
+        materialization.deactivated_at = UTCDatetime.now(UTC)  # type: ignore
+    await session.refresh(old_revision, ["availability"])
+    availability = old_revision.availability
+    new_revision.availability = (
+        _copy_availability(availability) if availability is not None else None
+    )
+    names = [mat.name for mat in superseded]
+    session.add(
+        History(
+            entity_type=EntityType.MATERIALIZATION,
+            entity_name=old_revision.name,
+            node=old_revision.name,
+            activity_type=ActivityType.STATUS_CHANGE,
+            details={
+                "message": (
+                    f"Cube updated to {new_revision.version}. The previous "
+                    "version's table is still valid, so the new version adopted "
+                    "its materializations and availability. The workflows keep "
+                    "running."
+                ),
+                "previous_version": old_revision.version,
+                "new_version": new_revision.version,
+                "adopted_materializations": names,
+                "previous_table_usable": True,
+            },
+            user=current_user.username,
+        ),
+    )
+    await session.flush()
+    return CubeMaterializationSwap(
+        cube_name=old_revision.name,
+        previous_version=old_revision.version,
+        new_revision_id=new_revision.id,
+        new_version=new_revision.version,
+        rebuilt_names=[],
+        superseded=[],
+    )
+
+
+def _copy_availability(state: AvailabilityState) -> AvailabilityState:
+    """A new availability state with the same values as `state`."""
+    return AvailabilityState(
+        **{
+            attr.key: getattr(state, attr.key)
+            for attr in sa_inspect(AvailabilityState).column_attrs
+            if attr.key not in ("id", "updated_at")
+        },
+    )
 
 
 async def swap_cube_materializations(
@@ -600,8 +762,10 @@ async def swap_cube_materializations(
 
     `previous_table_usable` is the caller's answer to whether the superseded
     revision's materialized table is still valid (`is_non_trivial_cube_change`
-    inverted), recorded on the history event so an operator can tell whether the
-    rebuild can adopt the existing data or needs a fresh build and backfill.
+    inverted). When it is, and `_can_adopt` agrees, the new revision adopts the
+    materializations instead (`_adopt_cube_materializations`): the same table, the
+    same datasource and the same running workflow, with nothing to schedule or stop.
+    The answer is also recorded on the history event.
 
     Touches only DJ-side state, and returns the query service work still owed --
     `None` when the cube had nothing materialized and there is no work at all. The
@@ -642,6 +806,20 @@ async def swap_cube_materializations(
         .scalar_one_or_none()
     )
     new_revision = loaded or new_revision
+
+    if previous_table_usable and _can_adopt(
+        old_revision,
+        new_revision,
+        superseded,
+        declared,
+    ):
+        return await _adopt_cube_materializations(
+            session,
+            old_revision,
+            new_revision,
+            superseded,
+            current_user=current_user,
+        )
 
     rebuilt: list[Materialization] = []
     for materialization in superseded:
