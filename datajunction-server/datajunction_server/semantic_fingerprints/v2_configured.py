@@ -110,8 +110,14 @@ def _semantic_reference(
 ) -> tuple[object, tuple[ComponentKey, ...]] | None:
     ref = _dimension_ref(reference, specs)
     if ref is None:
-        if "." not in reference and "[" not in reference:
-            return {"field": reference}, ()
+        field, separator, role = reference.partition("[")
+        if "." not in field:
+            # Bare fields are qualified against the metric parent in add_demand;
+            # dots in a role path do not make the field itself qualified.
+            return {
+                "field": field,
+                **({"role": role.removesuffix("]")} if separator else {}),
+            }, ()
         return None
     node, field, role = ref
     output = ComponentKey(node, "output", field)
@@ -153,6 +159,8 @@ def _derived_formula_contract(
     specs: Mapping[str, NodeSpec],
     own_contract: object,
     own_dependencies: Iterable[ComponentKey],
+    *,
+    has_effective_filters: bool = False,
 ) -> tuple[object, tuple[ComponentKey, ...]]:
     raw_query = metric.rendered_query or ""
     try:
@@ -171,7 +179,7 @@ def _derived_formula_contract(
         )
         bound_columns = {}
         dependencies = set(own_dependencies)
-        has_contextual_input = False
+        has_contextual_input = has_effective_filters
         for column in expression.find_all(ast.Column):
             name = _resolved_node(column.identifier(quotes=False), specs)
             if not name or not isinstance(specs.get(name), MetricSpec) or column.role:
@@ -957,7 +965,10 @@ async def compute_configured_v2_fingerprints(
         str,
         dict[str, tuple[object, tuple[ComponentKey, ...]]],
     ] = defaultdict(dict)
-    formula_contracts: dict[str, tuple[object, tuple[ComponentKey, ...]]] = {}
+    formula_contracts: dict[
+        tuple[str, bool],
+        tuple[object, tuple[ComponentKey, ...]],
+    ] = {}
     derived_inputs: dict[str, tuple[MetricSpec, ...] | None] = {}
 
     def contract_for(
@@ -1041,14 +1052,18 @@ async def compute_configured_v2_fingerprints(
         contract, contract_dependencies = semantic_contract
         if parent is None:
             children = cast(tuple[MetricSpec, ...], derived_inputs[metric_name])
-            if metric_name not in formula_contracts:
-                formula_contracts[metric_name] = _derived_formula_contract(
+            # Shared filters also configure nested inputs, regardless of which
+            # metric declared the default. Do not reuse an unfiltered contract.
+            formula_key = (metric_name, bool(filters))
+            if formula_key not in formula_contracts:
+                formula_contracts[formula_key] = _derived_formula_contract(
                     metric,
                     specs,
                     contract,
                     contract_dependencies,
+                    has_effective_filters=bool(filters),
                 )
-            derived_formulas[consumer][metric_name] = formula_contracts[metric_name]
+            derived_formulas[consumer][metric_name] = formula_contracts[formula_key]
             for child in children:
                 add_demand(
                     consumer,

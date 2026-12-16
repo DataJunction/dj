@@ -30,15 +30,15 @@ def _contextual_input_specs():
         {
             name: MetricSpec(
                 name=name,
-                query="SELECT SUM(amount) FROM ns.fact",
+                query=f"SELECT SUM(amount){adjustment} FROM ns.fact",
                 required_filters=[
                     FilterRequirement(
                         dimension=["ns.country.name"],
-                        default=f"ns.country.name = '{country}'",
+                        default="ns.country.name = 'US'",
                     ),
                 ],
             )
-            for name, country in (("ns.first", "US"), ("ns.second", "CA"))
+            for name, adjustment in (("ns.first", ""), ("ns.second", " + 1"))
         },
     )
     return specs
@@ -139,7 +139,7 @@ def test_contextual_input_changes_propagate_to_metric_and_cube(change):
     else:
         for name, default in {
             "ns.first": "ns.country.name = 'CA'",
-            "ns.second": "ns.country.name = 'US'",
+            "ns.second": "ns.country.name = 'CA'",
         }.items():
             requirement = after_specs[name].required_filters[0]
             after_specs[name].required_filters = [
