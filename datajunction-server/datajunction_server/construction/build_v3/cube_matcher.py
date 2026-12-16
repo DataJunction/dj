@@ -9,8 +9,10 @@ from scratch.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping, Sequence
 
 from sqlalchemy import and_, select
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, joinedload, load_only, noload, selectinload
 
@@ -50,7 +52,7 @@ from datajunction_server.database.column import Column
 from datajunction_server.database.engine import Engine
 from datajunction_server.database.node import Node, NodeRelationship, NodeRevision
 from datajunction_server.database.partition import Partition
-from datajunction_server.errors import DJInvalidInputException
+from datajunction_server.errors import DJInvalidInputException, DJWarning, ErrorCode
 from datajunction_server.instrumentation.provider import timed
 from datajunction_server.models.decompose import Aggregability
 from datajunction_server.models.dialect import Dialect
@@ -498,6 +500,10 @@ async def find_matching_cube(
        availability range covers each date bound the filters state on its
        temporal partition. Otherwise the query falls back.
 
+    With ``cube_serve_previous_version`` on, when no current revision matches,
+    the newest previous revision of a candidate cube can match instead (see
+    ``_find_previous_cube_revision``).
+
     Args:
         session: Database session
         metrics: List of metric node names
@@ -520,11 +526,14 @@ async def find_matching_cube(
     # The full role-sensitive coverage requirement: requested dims ∪ filter dims.
     required_dims = set(dimensions) | set(required_filter_dims)  # type: ignore[arg-type]
     # The bounds the filters state, for the availability range gate.
-    gate_range = bool(
-        require_availability and filters and get_settings().cube_range_gating,
+    settings = get_settings()
+    serve_previous = require_availability and settings.cube_serve_previous_version
+    gate_range = bool(require_availability and filters and settings.cube_range_gating)
+    read_bounds = bool(filters and (gate_range or serve_previous))
+    lower_bounds = (
+        bounds_from_filters(filters or [], upper=False) if read_bounds else {}
     )
-    lower_bounds = bounds_from_filters(filters or [], upper=False) if gate_range else {}
-    upper_bounds = bounds_from_filters(filters or [], upper=True) if gate_range else {}
+    upper_bounds = bounds_from_filters(filters or [], upper=True) if read_bounds else {}
 
     # Build query for cubes
     statement = (
@@ -593,63 +602,21 @@ async def find_matching_cube(
         cube_rev = cube_node.current
         if not cube_rev:
             continue  # pragma: no cover
-
-        # Check availability if required
-        if require_availability and not cube_rev.availability:
-            logger.debug(
-                f"[BuildV3] Cube {cube_rev.name} skipped: no availability",
-            )
-            continue
-
-        # Coverage: the cube must cover every REQUIRED dimension — requested
-        # grouping dims AND dimensions referenced in filters. A single
-        # role-sensitive subset check keeps grouping and filter coverage
-        # consistent (a filter on a dim the cube lacks would otherwise emit
-        # Druid SQL referencing a missing column).
-        cube_dims = set(cube_rev.cube_dimensions())
-
-        missing_required_dims = required_dims - cube_dims
-        cube_reaggregate_requirements = _reaggregate_requirements_for_cube_metrics(
+        if not _cube_revision_serves(
             cube_rev,
             metrics,
             dimensions,
-        )
-        for requirement in reaggregate_requirements:
-            if requirement not in cube_reaggregate_requirements:
-                cube_reaggregate_requirements.append(requirement)
-        missing_reaggregate_requirements = _missing_reaggregate_requirements(
-            cube_reaggregate_requirements,
-            cube_dims,
-        )
-        if missing_required_dims:
-            logger.debug(
-                f"[BuildV3] Cube {cube_rev.name} dims {cube_dims} "
-                f"don't cover required {required_dims}",
-            )
-            continue
-        if missing_reaggregate_requirements:
-            logger.debug(
-                f"[BuildV3] Cube {cube_rev.name} dims {cube_dims} "
-                f"don't cover reaggregate requirements "
-                f"{_format_reaggregate_requirements(missing_reaggregate_requirements)}",
-            )
-            continue
-        missing_grain = missing_fixed_grain_requirements(cube_rev, metrics)
-        if missing_grain:
-            logger.debug(
-                f"[BuildV3] Cube {cube_rev.name} dims {cube_dims} "
-                f"don't cover fixed_grain partition(s) {missing_grain}",
-            )
-            continue
-        # Last, so a cube skipped for another reason logs no range warning.
-        if gate_range and not cube_covers_query_range(
-            cube_rev,
-            lower_bounds,
-            upper_bounds,
+            required_dims,
+            reaggregate_requirements,
+            require_availability=require_availability,
+            gate_range=gate_range,
+            lower_bounds=lower_bounds,
+            upper_bounds=upper_bounds,
         ):
             continue
 
         # Found a match - prefer smallest grain (less roll-up work)
+        cube_dims = set(cube_rev.cube_dimensions())
         if len(cube_dims) < best_grain_size:
             best_match = cube_rev
             best_grain_size = len(cube_dims)
@@ -658,6 +625,18 @@ async def find_matching_cube(
                 f"(grain_size={len(cube_dims)})",
             )
 
+    if best_match is None and serve_previous and candidate_cubes:
+        best_match = await _find_previous_cube_revision(
+            session,
+            candidate_cubes,
+            metrics,
+            dimensions,
+            required_dims,
+            reaggregate_requirements,
+            lower_bounds=lower_bounds,
+            upper_bounds=upper_bounds,
+        )
+
     if best_match:
         logger.info(
             f"[BuildV3] Using cube {best_match.name} for "
@@ -665,6 +644,222 @@ async def find_matching_cube(
         )
 
     return best_match
+
+
+def _cube_revision_serves(
+    cube_rev: NodeRevision,
+    metrics: list[str],
+    dimensions: list[str],
+    required_dims: set[str],
+    reaggregate_requirements: list,
+    *,
+    require_availability: bool,
+    gate_range: bool,
+    lower_bounds: Mapping[str, int],
+    upper_bounds: Mapping[str, int],
+) -> bool:
+    """
+    Whether one cube revision can serve the query: rules 3 and 2 of
+    ``find_matching_cube`` (availability, dimension coverage, reaggregate and
+    fixed-grain requirements), then rule 4 (the range gate) when ``gate_range``.
+    """
+    # Check availability if required
+    if require_availability and not cube_rev.availability:
+        logger.debug(
+            f"[BuildV3] Cube {cube_rev.name} skipped: no availability",
+        )
+        return False
+
+    # Coverage: the cube must cover every REQUIRED dimension — requested
+    # grouping dims AND dimensions referenced in filters. A single
+    # role-sensitive subset check keeps grouping and filter coverage
+    # consistent (a filter on a dim the cube lacks would otherwise emit
+    # Druid SQL referencing a missing column).
+    cube_dims = set(cube_rev.cube_dimensions())
+
+    missing_required_dims = required_dims - cube_dims
+    cube_reaggregate_requirements = _reaggregate_requirements_for_cube_metrics(
+        cube_rev,
+        metrics,
+        dimensions,
+    )
+    for requirement in reaggregate_requirements:
+        if requirement not in cube_reaggregate_requirements:
+            cube_reaggregate_requirements.append(requirement)
+    missing_reaggregate_requirements = _missing_reaggregate_requirements(
+        cube_reaggregate_requirements,
+        cube_dims,
+    )
+    if missing_required_dims:
+        logger.debug(
+            f"[BuildV3] Cube {cube_rev.name} dims {cube_dims} "
+            f"don't cover required {required_dims}",
+        )
+        return False
+    if missing_reaggregate_requirements:
+        logger.debug(
+            f"[BuildV3] Cube {cube_rev.name} dims {cube_dims} "
+            f"don't cover reaggregate requirements "
+            f"{_format_reaggregate_requirements(missing_reaggregate_requirements)}",
+        )
+        return False
+    missing_grain = missing_fixed_grain_requirements(cube_rev, metrics)
+    if missing_grain:
+        logger.debug(
+            f"[BuildV3] Cube {cube_rev.name} dims {cube_dims} "
+            f"don't cover fixed_grain partition(s) {missing_grain}",
+        )
+        return False
+    # Last, so a cube skipped for another reason logs no range warning.
+    return not gate_range or cube_covers_query_range(
+        cube_rev,
+        lower_bounds,
+        upper_bounds,
+    )
+
+
+async def _find_previous_cube_revision(
+    session: AsyncSession,
+    candidate_cubes: Sequence[Node],
+    metrics: list[str],
+    dimensions: list[str],
+    required_dims: set[str],
+    reaggregate_requirements: list,
+    *,
+    lower_bounds: Mapping[str, int],
+    upper_bounds: Mapping[str, int],
+) -> NodeRevision | None:
+    """
+    The newest previous revision of a candidate cube that can serve the query,
+    or None (IMP-1, ``cube_serve_previous_version``).
+
+    After a version bump, the new revision has no data until its workflow runs,
+    and then only the days that run loaded. The previous revision's table still
+    holds what it held. A previous revision serves only when:
+
+    - it passes the same checks as a current revision, and its availability
+      range covers the query's range (the range gate always applies here);
+    - each requested metric has the same query as the current metric. The
+      metric components, and so the table columns, are named from that query.
+
+    Of the cubes that pass, the newest revision of each is a candidate, and the
+    smallest grain wins. The caller marks the result stale (see
+    ``build_sql_from_cube_impl``).
+    """
+    current_queries = dict(
+        (
+            await session.execute(
+                select(Node.name, NodeRevision.query)
+                .join(
+                    NodeRevision,
+                    and_(
+                        Node.id == NodeRevision.node_id,
+                        Node.current_version == NodeRevision.version,
+                    ),
+                )
+                .where(Node.name.in_(metrics)),
+            )
+        ).all(),
+    )
+    statement = (
+        select(NodeRevision)
+        .join(Node, Node.id == NodeRevision.node_id)
+        .where(NodeRevision.node_id.in_([cube.id for cube in candidate_cubes]))
+        .where(NodeRevision.version != Node.current_version)
+        .where(NodeRevision.availability.has())
+        .order_by(NodeRevision.id.desc())
+        .options(
+            noload(NodeRevision.created_by),
+            selectinload(NodeRevision.cube_elements).options(
+                selectinload(Column.node_revision).options(
+                    noload(NodeRevision.created_by),
+                ),
+            ),
+            joinedload(NodeRevision.availability),
+            selectinload(NodeRevision.materializations),
+            selectinload(NodeRevision.columns).options(
+                selectinload(Column.partition).selectinload(Partition.column),
+            ),
+        )
+    )
+    revisions = (await session.execute(statement)).unique().scalars().all()
+
+    best_match: NodeRevision | None = None
+    best_grain_size = float("inf")
+    tried: set[int] = set()
+    for cube_rev in revisions:
+        if cube_rev.node_id in tried:
+            continue
+        elements = {
+            element.name: element.node_revision for element in cube_rev.cube_elements
+        }
+        changed = [
+            metric
+            for metric in metrics
+            if (element := elements.get(amenable_name(metric))) is None
+            or element.query != current_queries.get(metric)
+        ]
+        if changed:
+            logger.debug(
+                "[BuildV3] Cube %s %s skipped: metrics %s changed since",
+                cube_rev.name,
+                cube_rev.version,
+                changed,
+            )
+            continue
+        if not _cube_revision_serves(
+            cube_rev,
+            metrics,
+            dimensions,
+            required_dims,
+            reaggregate_requirements,
+            require_availability=True,
+            gate_range=True,
+            lower_bounds=lower_bounds,
+            upper_bounds=upper_bounds,
+        ):
+            continue
+        tried.add(cube_rev.node_id)
+        cube_dims = set(cube_rev.cube_dimensions())
+        if len(cube_dims) < best_grain_size:
+            best_match = cube_rev
+            best_grain_size = len(cube_dims)
+    if best_match:
+        logger.info(
+            "[BuildV3] No current cube revision can serve metrics=%s, dims=%s. "
+            "Serving the previous revision %s %s.",
+            metrics,
+            dimensions,
+            best_match.name,
+            best_match.version,
+        )
+    return best_match
+
+
+def stale_cube_warning(cube: NodeRevision) -> DJWarning | None:
+    """
+    A warning when ``cube`` is not the current revision of its cube, else None.
+
+    Reads only what is loaded, so it never lazy-loads in async code.
+    ``NodeRevision.node`` is a selectin relationship, so every revision that
+    ``_find_previous_cube_revision`` returns has it.
+    """
+    if "node" in sa_inspect(cube).unloaded or cube.node.current_version == cube.version:
+        return None
+    node = cube.node
+    return DJWarning(
+        code=ErrorCode.STALE_CUBE_VERSION,
+        message=(
+            f"Served from cube {cube.name} version {cube.version}, not the "
+            f"current version {node.current_version}, because the current "
+            "version has no data for this query yet. The data can be out of date."
+        ),
+        debug={
+            "cube": cube.name,
+            "served_from_version": cube.version,
+            "current_version": node.current_version,
+        },
+    )
 
 
 async def validate_pinned_cube_covers_filters(
@@ -958,6 +1153,7 @@ def build_sql_from_cube_impl(
     # Set cube_name so /data/ endpoint knows to use Druid engine
     # cube is a NodeRevision, use its name directly
     result.cube_name = cube.name
+    ctx.add_warning(stale_cube_warning(cube))
     if result.dialect == Dialect.DRUID:
         result.druid_cluster = cube.druid_cluster
 

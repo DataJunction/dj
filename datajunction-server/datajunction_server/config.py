@@ -358,6 +358,16 @@ class Settings(BaseSettings):  # pragma: no cover
     # range would lose queries it can serve today.
     cube_range_gating: bool = False
 
+    # Serve a previous cube revision while the current one builds (IMP-1). When
+    # enabled and no current cube revision can serve a query (no availability yet,
+    # or its range does not cover the query), the newest previous revision of a
+    # candidate cube can serve it, if its availability covers the query's range
+    # and each requested metric has the same definition as the current metric.
+    # The old data can be out of date (an upstream change, a late fix), so the
+    # result carries a STALE_CUBE_VERSION warning. The range is always checked
+    # for a previous revision, also with `cube_range_gating` off. Off by default.
+    cube_serve_previous_version: bool = False
+
     # Cube view output location
     # Used when generating CREATE OR REPLACE VIEW DDL for cube views
     view_catalog: str = "default"
