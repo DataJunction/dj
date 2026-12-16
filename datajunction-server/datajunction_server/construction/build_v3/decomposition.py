@@ -108,42 +108,59 @@ def bind_metric_scopes(
     default gets a private instance name; its components remain unchanged so
     normal decomposition, pre-aggregation matching, and merging still apply.
     """
-    from copy import deepcopy
+    binder = _MetricScopeBinder(ctx, decomposed, scopes)
+    for scope in scopes.values():
+        binder.bind(scope)
+    return list(binder.groups.values()), binder.bound
 
-    from datajunction_server.construction.build_v3.cte import get_column_full_name
 
-    instances: dict[MetricFilterScope, str] = {
-        scope: name for name, scope in scopes.items()
-    }
-    original_parents = dict(ctx.parent_map)
-    original_queries = {
-        name: ctx.get_parsed_query(info.metric_node)
-        for name, info in decomposed.items()
-    }
-    bound: dict[str, DecomposedMetricInfo] = {}
-    groups: dict[tuple[str, tuple[str, ...]], MetricGroup] = {}
+class _MetricScopeBinder:
+    """Keep recursive binding state separate from the original dependency graph."""
 
-    def bind(scope: MetricFilterScope) -> str:
-        if scope not in instances:
+    def __init__(
+        self,
+        ctx: BuildContext,
+        decomposed: dict[str, DecomposedMetricInfo],
+        scopes: dict[str, MetricFilterScope],
+    ) -> None:
+        self.ctx = ctx
+        self.decomposed = decomposed
+        self.instances = {scope: name for name, scope in scopes.items()}
+        self.original_parents = dict(ctx.parent_map)
+        self.original_queries = {
+            name: ctx.get_parsed_query(info.metric_node)
+            for name, info in decomposed.items()
+        }
+        self.bound: dict[str, DecomposedMetricInfo] = {}
+        self.groups: dict[tuple[str, tuple[str, ...]], MetricGroup] = {}
+
+    def bind(self, scope: MetricFilterScope) -> str:
+        """Bind one dependency tree, reusing instances with the same row scope."""
+        from copy import deepcopy
+
+        from datajunction_server.construction.build_v3.cte import get_column_full_name
+
+        ctx = self.ctx
+        if scope not in self.instances:
             name = scope.metric
-            if name in instances.values():
-                index = len(instances)
+            if name in self.instances.values():
+                index = len(self.instances)
                 name = f"{scope.metric}__scope_{index}"
-                while name in ctx.nodes or name in instances.values():
+                while name in ctx.nodes or name in self.instances.values():
                     index += 1
                     name = f"{scope.metric}__scope_{index}"
-            instances[scope] = name
-        name = instances[scope]
-        if name in bound:
+            self.instances[scope] = name
+        name = self.instances[scope]
+        if name in self.bound:
             return name
-        bound[name] = decomposed[scope.metric]
-        dependencies = {child.metric: bind(child) for child in scope.children}
+        self.bound[name] = self.decomposed[scope.metric]
+        dependencies = {child.metric: self.bind(child) for child in scope.children}
         ctx.nodes[name] = ctx.nodes[scope.metric]
         ctx.parent_map[name] = [
             dependencies.get(parent, parent)
-            for parent in original_parents[scope.metric]
+            for parent in self.original_parents[scope.metric]
         ]
-        query = deepcopy(original_queries[scope.metric])
+        query = deepcopy(self.original_queries[scope.metric])
         for col in list(query.find_all(ast.Column)):
             ref = get_column_full_name(col)
             if ref in dependencies:
@@ -151,17 +168,13 @@ def bind_metric_scopes(
         ctx._parsed_query_cache[name] = query
         if not scope.children:
             parent = ctx.get_parent_node(ctx.nodes[scope.metric])
-            group = groups.setdefault(
+            group = self.groups.setdefault(
                 (parent.name, scope.filters),
                 MetricGroup(parent, [], filters=scope.filters),
             )
-            group.decomposed_metrics.append(decomposed[scope.metric])
+            group.decomposed_metrics.append(self.decomposed[scope.metric])
             group.metric_aliases[scope.metric] = name
         return name
-
-    for scope in scopes.values():
-        bind(scope)
-    return list(groups.values()), bound
 
 
 async def decompose_metric(
