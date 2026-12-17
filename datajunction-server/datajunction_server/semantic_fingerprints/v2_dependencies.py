@@ -2144,22 +2144,6 @@ def _bind_expression(
                 continue
             if joined:
                 provider, path, has_type = _resolve_join_column(node, source)
-                if provider.output_bindings is not None:
-                    if len(path) != 1:
-                        raise _Unsupported("unsupported_cte_column_path")
-                    if node.name.quote_style or any(
-                        part.quote_style for part in node.namespace or ()
-                    ):
-                        raise _Unsupported("unsupported_cte_identifier")
-                    output = provider.output_bindings.get(path[0].casefold())
-                    if output is None:
-                        raise _Unsupported("resolved_column_schema_missing")
-                    reference = reference_key
-                    inline_columns[reference] = output.expression
-                    dependencies.update(
-                        {f"cte:{label}": key for label, key in output.dependencies},
-                    )
-                    continue
                 if provider.is_source and not has_type:
                     raise _Unsupported("source_column_type_unavailable")
                 relation_index = _relation_index(source, provider)
@@ -2209,13 +2193,16 @@ def _bind_expression(
                 identity = (0, f"{root.name}.{field.name.name}")
                 input_relation = source.providers[0]
                 if input_relation.output_bindings is not None:
-                    output = input_relation.output_bindings[root.name.casefold()]
+                    root_output = input_relation.output_bindings[root.name.casefold()]
                     inline_columns[reference_key] = {
-                        "root": output.expression,
+                        "root": root_output.expression,
                         "field": field.name.name,
                     }
                     dependencies.update(
-                        {f"cte:{label}": key for label, key in output.dependencies},
+                        {
+                            f"cte:{label}": key
+                            for label, key in root_output.dependencies
+                        },
                     )
                 else:
                     dependencies[f"struct:{identity[1]}"] = ComponentKey(
