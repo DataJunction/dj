@@ -7953,10 +7953,10 @@ class TestDeclaredCubeMaterializations:
                 "spark.sql.shuffle.partitions": "200",
             },
         ]
-        # `druid` overrides one leaf and leaves its siblings alone.
+        # `druid` overrides one leaf and leaves its siblings alone. Its size
+        # setting replaces the generated one, because Druid accepts only one.
         assert incremental.combiners[0].druid_spec["tuningConfig"] == {
             "partitionsSpec": {
-                "targetPartitionSize": 5000000,
                 "targetRowsPerSegment": 1000000,
                 "type": "hashed",
             },

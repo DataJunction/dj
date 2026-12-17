@@ -28,6 +28,14 @@ from datajunction_server.models.node_type import NodeNameVersion
 from datajunction_server.models.partition import Granularity
 from datajunction_server.models.query import ColumnMetadata
 
+# The size settings of a Druid hashed partitionsSpec. Druid accepts at most one.
+DRUID_PARTITION_SIZE_KEYS = (
+    "targetRowsPerSegment",
+    "targetPartitionSize",
+    "maxRowsPerSegment",
+    "numShards",
+)
+
 # Re-export for backward compatibility
 __all__ = [
     "Aggregability",
@@ -481,6 +489,14 @@ class CombineMaterialization(BaseModel):
             },
         }
         if self.druid_overrides:
+            # Druid accepts at most one size setting in a hashed partitionsSpec. When
+            # the override sets one, drop the generated targetPartitionSize, or the
+            # merged spec has two and Druid rejects it.
+            partitions = (self.druid_overrides.get("tuningConfig") or {}).get(
+                "partitionsSpec",
+            ) or {}
+            if any(key in partitions for key in DRUID_PARTITION_SIZE_KEYS):
+                del druid_spec["tuningConfig"]["partitionsSpec"]["targetPartitionSize"]
             druid_spec = deep_merge(druid_spec, self.druid_overrides)
         return druid_spec
 
