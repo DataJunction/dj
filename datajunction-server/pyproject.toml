@@ -156,6 +156,9 @@ relative_files = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+markers = [
+    "run_background_tasks: run post-response background tasks after each request (skipped by default)",
+]
 testpaths = [
     "tests",
 ]

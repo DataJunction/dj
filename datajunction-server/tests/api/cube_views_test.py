@@ -192,6 +192,7 @@ class TestViewDDLEndpoint:
         }
 
 
+@pytest.mark.run_background_tasks
 class TestViewCreationOnLifecycle:
     """Tests that view creation is triggered on cube lifecycle events."""
 

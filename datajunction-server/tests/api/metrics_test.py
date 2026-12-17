@@ -1735,6 +1735,7 @@ async def test_read_metrics_uncached_returns_names(
     assert "default.num_repair_orders" in response.json()
 
 
+@pytest.mark.run_background_tasks
 @pytest.mark.asyncio
 async def test_read_metrics_when_cached(
     module__client: AsyncClient,

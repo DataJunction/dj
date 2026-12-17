@@ -44,6 +44,7 @@ from sqlalchemy import event, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
+
 from testcontainers.core.waiting_utils import wait_for_logs
 from testcontainers.postgres import PostgresContainer
 
@@ -111,7 +112,47 @@ def transpile_to_duckdb(sql: str) -> str:
         return sql
 
 
+# Module scoped engines are used from several event loops, and a pooled
+# connection is bound to the loop it was opened on, so they stay on NullPool.
+# Function scoped ones live and die inside one test's loop and can pool.
+NULL_POOL = {"poolclass": NullPool}
+POOL = {"pool_size": 3, "max_overflow": 10}
+
+
 PostgresCluster = namedtuple("PostgresCluster", ["writer", "reader"])
+
+
+_active_item = None
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item):
+    """Remember the running test, so module scoped clients can see its marks."""
+    global _active_item
+    _active_item = item
+    try:
+        return (yield)
+    finally:
+        _active_item = None
+
+
+async def run_background_tasks(tasks, request) -> None:
+    """
+    Drain the post-response tasks captured by the `background_tasks` fixtures.
+
+    Tests skip them by default: they only derive data (column lineage, frozen
+    measures) that most tests never read. Mark a test, class or module with
+    `@pytest.mark.run_background_tasks` to run them after each request. While
+    a test body runs its own marks count; shared fixtures are set up with the
+    marks of the node they belong to (the module, for a module scoped one).
+    """
+    node = _active_item or request.node
+    if node.get_closest_marker("run_background_tasks"):
+        for func, f_args, f_kwargs in tasks:
+            result = func(*f_args, **f_kwargs)
+            if asyncio.iscoroutine(result):
+                await result
+    tasks.clear()
 
 
 @pytest.fixture(scope="module")
@@ -543,19 +584,26 @@ def postgres_container() -> PostgresContainer:
         yield postgres
 
 
-def create_session_factory(postgres_container) -> Awaitable[AsyncSession]:
+def create_session_factory(
+    postgres_container,
+    pool: dict = NULL_POOL,
+) -> Awaitable[AsyncSession]:
     """
     Returns a factory function that creates a new AsyncSession each time it is called.
+
+    The engine is exposed as `.engine`; a pooled one must be disposed by the caller.
     """
     engine = create_async_engine(
         url=postgres_container.get_connection_url(),
-        poolclass=NullPool,
+        **pool,
     )
 
     async def init_db():
         async with engine.begin() as conn:
             await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm;"))
             await conn.run_sync(Base.metadata.create_all)
+        # asyncio.run closes this loop; connections must not outlive it.
+        await engine.dispose()
 
     # Make sure DB is initialized once
     # NOTE: Use asyncio.run() instead of get_event_loop().run_until_complete()
@@ -573,7 +621,7 @@ def create_session_factory(postgres_container) -> Awaitable[AsyncSession]:
     async def get_session_factory() -> AsyncSession:
         return async_session_factory()
 
-    # Return the session factory and cleanup
+    get_session_factory.engine = engine  # type: ignore[attr-defined]
     return get_session_factory  # type: ignore
 
 
@@ -589,7 +637,7 @@ async def session(
     """
     engine = create_async_engine(
         url=func__postgres_container.get_connection_url(),
-        poolclass=NullPool,  # NullPool avoids lock binding issues across event loops
+        **POOL,
     )
 
     async_session_factory = async_sessionmaker(
@@ -630,7 +678,7 @@ async def clean_session(
 
     engine = create_async_engine(
         url=func__clean_postgres_container.get_connection_url(),
-        poolclass=NullPool,  # NullPool avoids lock binding issues across event loops
+        **POOL,
     )
 
     # Create tables in the clean database
@@ -752,7 +800,7 @@ async def clean_client(
     # Create engine and session
     engine = create_async_engine(
         url=db_url,
-        poolclass=NullPool,  # Avoids lock binding issues across event loops
+        **POOL,
     )
 
     # Create tables in the clean database
@@ -807,11 +855,7 @@ async def clean_client(
 
             async def wrapped_request(method, url, *args, **kwargs):
                 response = await original_request(method, url, *args, **kwargs)
-                for func, f_args, f_kwargs in background_tasks:
-                    result = func(*f_args, **f_kwargs)
-                    if asyncio.iscoroutine(result):
-                        await result
-                background_tasks.clear()
+                await run_background_tasks(background_tasks, request)
                 return response
 
             test_client.request = wrapped_request
@@ -1041,10 +1085,24 @@ def query_service_client(
     yield qs_client
 
 
-@pytest.fixture
-def session_factory(func__postgres_container) -> Awaitable[AsyncSession]:
-    """Function-scoped session factory using the shared function-scoped database."""
-    return create_session_factory(func__postgres_container)
+@pytest_asyncio.fixture
+async def session_factory(
+    func__postgres_container,
+) -> AsyncGenerator[Awaitable[AsyncSession], None]:
+    """
+    Function-scoped session factory using the shared function-scoped database.
+
+    Its pooled engine belongs to the test's event loop, so this fixture disposes
+    it on teardown, before the database is dropped.
+    """
+    # create_session_factory runs its own event loop, so keep it off this one.
+    factory = await asyncio.to_thread(
+        create_session_factory,
+        func__postgres_container,
+        POOL,
+    )
+    yield factory
+    await factory.engine.dispose()  # type: ignore[attr-defined]
 
 
 @pytest.fixture(scope="module")
@@ -1138,11 +1196,7 @@ async def client(
 
             async def wrapped_request(method, url, *args, **kwargs):
                 response = await original_request(method, url, *args, **kwargs)
-                for func, f_args, f_kwargs in background_tasks:
-                    result = func(*f_args, **f_kwargs)
-                    if asyncio.iscoroutine(result):
-                        await result
-                background_tasks.clear()
+                await run_background_tasks(background_tasks, request)
                 return response
 
             test_client.request = wrapped_request
@@ -1631,11 +1685,7 @@ async def module__client(
 
             async def wrapped_request(method, url, *args, **kwargs):
                 response = await original_request(method, url, *args, **kwargs)
-                for func, f_args, f_kwargs in module__background_tasks:
-                    result = func(*f_args, **f_kwargs)
-                    if asyncio.iscoroutine(result):
-                        await result
-                module__background_tasks.clear()
+                await run_background_tasks(module__background_tasks, request)
                 # Empty the identity map between requests, the way production
                 # does by handing each request its own session. Sharing one
                 # session across a module leaves partially-loaded instances
@@ -1665,7 +1715,7 @@ async def module__session(
     """
     engine = create_async_engine(
         url=module__postgres_container.get_connection_url(),
-        poolclass=NullPool,  # Avoids lock binding issues across event loops
+        **NULL_POOL,
     )
     # NOTE: Skip table creation - tables already exist from template clone
 
@@ -1925,7 +1975,7 @@ async def module__clean_client(
     # Create engine and session
     engine = create_async_engine(
         url=db_url,
-        poolclass=NullPool,  # Avoids lock binding issues across event loops
+        **NULL_POOL,
     )
 
     # Create tables in the clean database
@@ -1987,11 +2037,7 @@ async def module__clean_client(
 
             async def wrapped_request(method, url, *args, **kwargs):
                 response = await original_request(method, url, *args, **kwargs)
-                for func, f_args, f_kwargs in module__background_tasks:
-                    result = func(*f_args, **f_kwargs)
-                    if asyncio.iscoroutine(result):
-                        await result
-                module__background_tasks.clear()
+                await run_background_tasks(module__background_tasks, request)
                 # See the note above: production gives each request its own
                 # session, so clear the identity map to match.
                 session.expunge_all()
@@ -2084,7 +2130,7 @@ async def isolated_client(
     # Create engine and session
     engine = create_async_engine(
         url=db_url,
-        poolclass=NullPool,  # Avoids lock binding issues across event loops
+        **POOL,
     )
 
     # Create tables in the clean database. A clone already has them.
@@ -2149,11 +2195,7 @@ async def isolated_client(
 
             async def wrapped_request(method, url, *args, **kwargs):
                 response = await original_request(method, url, *args, **kwargs)
-                for func, f_args, f_kwargs in background_tasks:
-                    result = func(*f_args, **f_kwargs)
-                    if asyncio.iscoroutine(result):
-                        await result
-                background_tasks.clear()
+                await run_background_tasks(background_tasks, request)
                 return response
 
             test_client.request = wrapped_request

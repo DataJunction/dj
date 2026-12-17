@@ -3231,11 +3231,15 @@ async def get_column_level_lineage(
         NodeType.SOURCE,
         NodeType.CUBE,
     ):
+        # Every column of a node reads the same query, so compile each node's
+        # query once rather than once per column.
+        compiled: dict[int, ast.Query] = {}
         return [
             await column_lineage(
                 session,
                 node_revision,
                 col.name,
+                compiled,
             )
             for col in node_revision.columns
         ]
@@ -3246,9 +3250,13 @@ async def column_lineage(
     session: AsyncSession,
     node_rev: NodeRevision,
     column_name: str,
+    compiled: dict[int, ast.Query],
 ) -> LineageColumn:
     """
     Helper function to determine the lineage for a column on a node.
+
+    ``compiled`` holds the compiled query of each node revision already seen,
+    keyed by id, so resolving many columns doesn't compile a query repeatedly.
     """
     if node_rev.type == NodeType.SOURCE:
         return LineageColumn(
@@ -3259,18 +3267,22 @@ async def column_lineage(
             lineage=[],
         )
 
-    ctx = CompileContext(session, DJException())
-    query = (
-        NodeRevision.format_metric_alias(
-            node_rev.query,  # type: ignore
-            node_rev.name,
+    if node_rev.id in compiled:
+        query_ast = compiled[node_rev.id]
+    else:
+        ctx = CompileContext(session, DJException())
+        query = (
+            NodeRevision.format_metric_alias(
+                node_rev.query,  # type: ignore
+                node_rev.name,
+            )
+            if node_rev.type == NodeType.METRIC
+            else node_rev.query
         )
-        if node_rev.type == NodeType.METRIC
-        else node_rev.query
-    )
-    query_ast = parse(query)
-    await query_ast.compile(ctx)
-    query_ast.select.add_aliases_to_unnamed_columns()
+        query_ast = parse(query)
+        await query_ast.compile(ctx)
+        query_ast.select.add_aliases_to_unnamed_columns()
+        compiled[node_rev.id] = query_ast  # type: ignore
 
     lineage_column = LineageColumn(
         column_name=column_name,
@@ -3322,6 +3334,7 @@ async def column_lineage(
                     current.name.name
                     if not current.is_struct_ref
                     else current.struct_column_name,
+                    compiled,
                 ),
             )
         else:

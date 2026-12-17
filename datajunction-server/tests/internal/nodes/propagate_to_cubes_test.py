@@ -117,6 +117,7 @@ async def client_with_cube_downstream(client_with_roads: AsyncClient) -> AsyncCl
     return client_with_roads
 
 
+@pytest.mark.run_background_tasks
 @pytest.mark.asyncio
 async def test_upstream_column_change_bumps_and_recompiles_cube(
     client_with_cube_downstream: AsyncClient,
@@ -146,6 +147,7 @@ async def test_upstream_column_change_bumps_and_recompiles_cube(
     ]
 
 
+@pytest.mark.run_background_tasks
 @pytest.mark.asyncio
 async def test_upstream_filter_change_bumps_cube_with_unchanged_shape(
     client_with_cube_downstream: AsyncClient,
@@ -176,6 +178,7 @@ async def test_upstream_filter_change_bumps_cube_with_unchanged_shape(
     ]
 
 
+@pytest.mark.run_background_tasks
 @pytest.mark.asyncio
 async def test_upstream_minor_change_bumps_cube_minor(
     client_with_cube_downstream: AsyncClient,
@@ -193,6 +196,7 @@ async def test_upstream_minor_change_bumps_cube_minor(
     assert await _version(client, CUBE) == "v1.1"
 
 
+@pytest.mark.run_background_tasks
 @pytest.mark.asyncio
 async def test_cube_not_downstream_is_untouched(
     client_with_cube_downstream: AsyncClient,
@@ -206,6 +210,7 @@ async def test_cube_not_downstream_is_untouched(
     assert await _version(client, UNRELATED_CUBE) == "v1.0"
 
 
+@pytest.mark.run_background_tasks
 @pytest.mark.asyncio
 async def test_cube_failure_does_not_abort_remaining_downstreams(
     client_with_roads: AsyncClient,
@@ -265,6 +270,7 @@ async def test_cube_failure_does_not_abort_remaining_downstreams(
     assert versions == ["v1.0", "v2.0"]
 
 
+@pytest.mark.run_background_tasks
 @pytest.mark.asyncio
 async def test_a_cube_failing_after_one_succeeded_keeps_the_success(
     client_with_roads: AsyncClient,
@@ -414,6 +420,7 @@ def test_version_change_tier():
     assert version_change_tier("v1.0", "v1.0") == ChangeTier.NONE
 
 
+@pytest.mark.run_background_tasks
 @pytest.mark.asyncio
 async def test_a_removed_column_a_metric_uses_invalidates_it_and_the_cube(
     client_with_cube_downstream: AsyncClient,

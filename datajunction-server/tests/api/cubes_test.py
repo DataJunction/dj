@@ -2123,6 +2123,7 @@ async def test_druid_cube_agg_materialization(
     assert druid_materialization["schedule"] == "@daily"
 
 
+@pytest.mark.run_background_tasks
 @pytest.mark.asyncio
 async def test_materialized_cube_sql(
     client_with_repairs_cube: AsyncClient,

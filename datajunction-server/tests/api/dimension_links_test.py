@@ -1075,6 +1075,7 @@ async def test_reference_dimension_links(
     ]
 
 
+@pytest.mark.run_background_tasks
 @pytest.mark.asyncio
 async def test_measures_sql_with_reference_dimension_links(
     dimensions_link_client: AsyncClient,

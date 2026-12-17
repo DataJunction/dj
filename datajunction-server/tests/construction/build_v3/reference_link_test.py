@@ -38,11 +38,11 @@ async def create_source(client, name, table, columns):
     )
 
 
-@pytest_asyncio.fixture
-async def ref_client(client_with_build_v3):
+@pytest_asyncio.fixture(scope="module")
+async def ref_client(module__client_with_build_v3):
     """Events carry plan_label as a reference to the plan dimension and also
     link to it on plan_key, once with no role and once with role alt."""
-    client = client_with_build_v3
+    client = module__client_with_build_v3
     await create_source(
         client,
         "v3.rl_src_events",
