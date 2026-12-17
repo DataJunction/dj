@@ -61,7 +61,11 @@ class PlanPreAggregationsRequest(BaseModel):
     )
     filters: list[str] | None = Field(
         default=None,
-        description="Optional SQL filters to apply",
+        description=(
+            "Not supported: a non-empty list is rejected, because a pre-agg is "
+            "shared by every query at its grain and measures. Filter at query "
+            "time or with cube filters."
+        ),
     )
 
     # Materialization config (applied to all created pre-aggs)

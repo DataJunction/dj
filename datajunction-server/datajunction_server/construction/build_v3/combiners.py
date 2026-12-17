@@ -44,7 +44,7 @@ from datajunction_server.database.preaggregation import (
     compute_preagg_hash_from_hashes,
     measure_identity_token,
 )
-from datajunction_server.errors import DJWarning
+from datajunction_server.errors import DJInvalidInputException, DJWarning
 from datajunction_server.models.column import SemanticType
 from datajunction_server.models.decompose import MetricComponent
 from datajunction_server.models.dialect import Dialect
@@ -519,6 +519,28 @@ class PreAggSourceInfo:
     )
 
 
+def _check_same_grain(grain_groups: list[GrainGroupSQL]) -> None:
+    """
+    Reject pre-agg grain groups that are not all at the same grain.
+
+    A limited-aggregability component (for example ``COUNT(DISTINCT order_id)``)
+    keeps its grain column (``order_id``) in its grain group. The combiner joins
+    the grain groups on the shared grain only, so the combined table loses that
+    column while the metric combiner still reads it, and the rows of the other
+    grain groups repeat once for each of its values. The fused cube path rejects
+    the same cubes ("measures queries at different grains").
+    """
+    if len({frozenset(gg.grain) for gg in grain_groups}) > 1:
+        raise DJInvalidInputException(
+            "DJ cannot combine pre-aggregations at different grains: "
+            + " vs ".join(
+                f"{gg.parent_name} at [{', '.join(gg.grain)}]" for gg in grain_groups
+            )
+            + ". A count distinct (or other limited-aggregability) metric keeps its "
+            "grain column, and the join on the shared dimensions would drop it.",
+        )
+
+
 async def build_combiner_sql_from_preaggs(
     session,
     metrics: list[str],
@@ -571,6 +593,7 @@ async def build_combiner_sql_from_preaggs(
 
     if not result.grain_groups:  # pragma: no cover
         raise ValueError("No grain groups generated")
+    _check_same_grain(result.grain_groups)
 
     ctx = result.ctx
     preagg_sources: list[PreAggSourceInfo] = []

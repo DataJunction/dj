@@ -986,6 +986,43 @@ class TestPlanPreaggregations:
         assert "Invalid strategy" in response.json()["message"]
 
     @pytest.mark.asyncio
+    async def test_plan_preaggs_rejects_filters(
+        self,
+        client_with_build_v3: AsyncClient,
+    ):
+        """
+        A filtered plan has the same identity as the unfiltered pre-agg, so it
+        would replace that row's SQL. DJ rejects filters instead, and
+        the unfiltered row keeps its SQL.
+        """
+        request = {
+            "metrics": ["v3.total_revenue"],
+            "dimensions": ["v3.order_details.status"],
+        }
+        response = await client_with_build_v3.post("/preaggs/plan", json=request)
+        assert response.status_code == 201
+        preagg = response.json()["preaggs"][0]
+
+        response = await client_with_build_v3.post(
+            "/preaggs/plan",
+            json={**request, "filters": ["v3.order_details.status = 'active'"]},
+        )
+        assert response.status_code == 422
+        assert "do not support filters" in response.json()["message"]
+
+        response = await client_with_build_v3.get(f"/preaggs/{preagg['id']}")
+        assert response.status_code == 200
+        assert response.json()["sql"] == preagg["sql"]
+
+        # An empty list is the same as no filters.
+        response = await client_with_build_v3.post(
+            "/preaggs/plan",
+            json={**request, "filters": []},
+        )
+        assert response.status_code == 201
+        assert response.json()["preaggs"][0]["id"] == preagg["id"]
+
+    @pytest.mark.asyncio
     async def test_plan_preaggs_returns_existing(
         self,
         client_with_build_v3: AsyncClient,

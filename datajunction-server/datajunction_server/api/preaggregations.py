@@ -553,6 +553,19 @@ async def plan_preaggregations(
             f"Valid strategies: {[s.value for s in VALID_PREAGG_STRATEGIES]}",
         )
 
+    # A pre-agg is shared by every cube and query at its grain and measures, and
+    # its identity (find_matching, preagg_hash) has no filters. A filtered plan
+    # would match the unfiltered row and replace its SQL, so the shared table
+    # would hold only the filtered rows. Filter at query time or with cube filters.
+    if data.filters:
+        raise DJInvalidInputException(
+            message=(
+                "Pre-aggregations do not support filters: a pre-agg is shared by "
+                "every query at its grain and measures. Remove `filters` and apply "
+                "them at query time, or as cube filters."
+            ),
+        )
+
     # Build measures SQL - this computes grain groups from metrics + dimensions
     # We set use_materialized=False since we're generating SQL for materialization
     # For INCREMENTAL_TIME strategy, include temporal filters with DJ_LOGICAL_TIMESTAMP()
@@ -561,7 +574,6 @@ async def plan_preaggregations(
         session=session,
         metrics=data.metrics,
         dimensions=data.dimensions,
-        filters=data.filters,
         dialect=Dialect.SPARK,
         use_materialized=False,
         include_temporal_filters=include_temporal_filters,
