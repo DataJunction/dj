@@ -1505,6 +1505,7 @@ async def update_any_node(
         access_checker=access_checker,  # type: ignore
         save_history=save_history,
         cache=cache,
+        loaded_node=node,
     )
 
 
@@ -1521,10 +1522,14 @@ async def update_node_with_query(
     save_history: Callable,
     cache: Cache | None = None,
     access_target: Resource | None = None,
+    loaded_node: Node | None = None,
 ) -> Node:
     """
     Update the named node with the changes defined in the UpdateNode object.
     Propagate these changes to all of the node's downstream children.
+
+    ``loaded_node`` is the node the caller already loaded in this session with the
+    same relationships (current revision and owners), which saves reloading it.
 
     ``access_target`` is the resource the calling endpoint authorized, used by the
     background work scheduled below. It defaults to the node, which is what the
@@ -1534,7 +1539,7 @@ async def update_node_with_query(
     Note: this function works for both source nodes and nodes with query (transforms,
     dimensions, metrics). We should update it to separate out the logic for source nodes
     """
-    node = await Node.get_by_name(
+    node = loaded_node or await Node.get_by_name(
         session,
         name,
         options=[
