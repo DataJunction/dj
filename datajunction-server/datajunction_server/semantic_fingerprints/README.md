@@ -374,6 +374,10 @@ planned artifact and physical table. Legacy callbacks without a V2 receipt
 remain accepted. Desired configuration alone cannot establish what produced
 existing data.
 
+The GET `/cubes/{name}/materialization` endpoint previews a plan without saving
+it and leaves the receipt unset. Echoable receipts come from persisted
+materialization workflows.
+
 **Integration boundary:** manifests are captured and availability receipts are
 validated. Automatic adoption of an old Druid table remains unimplemented.
 DJQuery's producer workflow must capture and echo receipts, and a consuming reuse

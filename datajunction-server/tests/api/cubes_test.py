@@ -3355,6 +3355,8 @@ async def test_cube_materialization_metadata(
         "display_name": "Example Repairs Cube",
     }
     assert results["job"] == "DRUID_CUBE"
+    # This preview does not persist a plan that could validate an echoed receipt.
+    assert results["fingerprint_v2"] is None
     assert results["lookback_window"] == "1 DAY"
     assert results["schedule"] == "0 0 * * *"
     assert results["strategy"] == "incremental_time"

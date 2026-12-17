@@ -310,7 +310,8 @@ async def cube_materialization_info(
 ) -> DruidCubeMaterializationInput:
     """
     The standard cube materialization config. DJ makes sensible materialization choices
-    where possible.
+    where possible. This endpoint previews the plan without saving it, so it does
+    not issue an availability receipt.
 
     Requirements:
     - The cube must have a temporal partition column specified.
@@ -387,11 +388,6 @@ async def cube_materialization_info(
     )
     return DruidCubeMaterializationInput(
         name="",
-        fingerprint_v2=await capture_materialization_fingerprint(
-            session,
-            node.current,
-            cube_config,
-        ),
         cube=cube_config.cube,
         dimensions=cube_config.dimensions,
         metrics=cube_config.metrics,

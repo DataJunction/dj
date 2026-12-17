@@ -2,6 +2,8 @@
 
 import hashlib
 
+import pytest
+
 from datajunction_server.models.cube_materialization import (
     CombineMaterialization,
     DruidCubeConfig,
@@ -203,6 +205,29 @@ def test_storage_contract_changes_with_grain_or_aggregate_state():
     changed_component = _contract_config(["flag"])
     changed_component.druid = {"transformSpec": {"transforms": []}}
     assert materialization_contract(changed_component) is None
+
+
+@pytest.mark.parametrize("planner", ["legacy", "v3"])
+def test_storage_contract_distinguishes_query_global_and_fixed_grains(planner):
+    config = _v3_contract_config() if planner == "v3" else _contract_config(["flag"])
+    component = (
+        config.measure_components[0]
+        if planner == "v3"
+        else config.measures_materializations[0].measures[0]
+    )
+    query_grain = materialization_contract(config)
+    component.rule.fixed_grain = []
+    global_grain = materialization_contract(config)
+    component.rule.fixed_grain = ["ns.fact.country", "ns.fact.day"]
+    fixed_grain = materialization_contract(config)
+    component.rule.fixed_grain = ["ns.fact.day", "ns.fact.country", "ns.fact.day"]
+    reordered_grain = materialization_contract(config)
+
+    assert query_grain is not None
+    assert global_grain is not None
+    assert fixed_grain is not None
+    assert len({query_grain.digest, global_grain.digest, fixed_grain.digest}) == 3
+    assert reordered_grain == fixed_grain
 
 
 def test_v3_contract_covers_final_cube_aliases_but_not_preagg_table_names():

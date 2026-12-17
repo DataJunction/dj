@@ -18,6 +18,7 @@ from datajunction_server.models.query import ColumnMetadata
 from datajunction_server.models.semantic_fingerprint import SemanticFingerprint
 from datajunction_server.semantic_fingerprints.normalization import (
     canonical_json,
+    normalize_fixed_grain,
     normalize_value,
 )
 from datajunction_server.sql.parsing.backends.exceptions import DJParseException
@@ -165,7 +166,7 @@ def _component_payload(component: MetricComponent) -> dict[str, object]:
         ),
         "aggregability": component.rule.type.value,
         "level": sorted(component.rule.level or []),
-        "fixed_grain": sorted(component.rule.fixed_grain or []),
+        "fixed_grain": normalize_fixed_grain(component.rule.fixed_grain),
         "reaggregate": normalize_value(
             component.rule.reaggregate.model_dump(mode="json"),
         )
