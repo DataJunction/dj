@@ -7,6 +7,8 @@ from __future__ import annotations
 import difflib
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
+from functools import lru_cache
 from http import HTTPStatus
 from typing import cast
 
@@ -22,6 +24,7 @@ from datajunction_server.construction.build_v3.dimension_refs import (
 )
 from datajunction_server.construction.build_v3.types import (
     BuildContext,
+    DecomposedMetricInfo,
     DimensionRef,
     DimensionUse,
     GrainGroup,
@@ -1132,24 +1135,193 @@ def build_join_clause(
     return join
 
 
-# Fan-out cardinalities (default MANY_TO_ONE is safe). See check_fanout_safety.
+# Declared cardinalities that fan out. The default MANY_TO_ONE is not proof that a
+# link is safe (it is the default, not a statement), so a link is also checked for
+# whether its join binds the dimension's full primary key. See link_fanout.
 UNSAFE_JOIN_CARDINALITIES = frozenset(
     {JoinCardinality.ONE_TO_MANY, JoinCardinality.MANY_TO_MANY},
 )
 
 
-def find_unsafe_cardinality_links(
+@dataclass(frozen=True)
+class FanoutLink:
+    """
+    A join-path link that can match one row of its node to many dimension rows.
+
+    A link fans out when its declared cardinality says so, or when its join does not
+    bind every primary key column of the dimension: then one join key value can
+    match many dimension rows (a bridge joined on one side of its key is the usual
+    case).
+    """
+
+    link: DimensionLink
+    # The dimension's primary key columns that the join does not bind. Empty when
+    # only the declared cardinality makes the link fan out.
+    uncovered_key: tuple[str, ...] = ()
+
+    @property
+    def cardinality(self) -> str:
+        """The declared cardinality, as its enum value."""
+        return JoinCardinality(self.link.join_cardinality).value
+
+    @property
+    def key(self) -> tuple[str, str, str]:
+        """(node, dimension, role) of the link; role is "" for none."""
+        return (
+            self.link.node_revision.name,
+            self.link.dimension.name,
+            self.link.role or "",
+        )
+
+    def details(self) -> dict:
+        """The link and why it fans out, for warning and error debug payloads."""
+        node_name, dimension_name, role = self.key
+        return {
+            "node": node_name,
+            "dimension": dimension_name,
+            "role": role or None,
+            "join_cardinality": self.cardinality,
+            "uncovered_primary_key": list(self.uncovered_key),
+        }
+
+    def describe(self) -> str:
+        """`node -> dimension[role] (why)` for messages."""
+        return describe_fanout_link(self.details())
+
+
+def describe_fanout_link(details: dict) -> str:
+    """`node -> dimension[role] (why)` from FanoutLink.details()."""
+    role = details.get("role")
+    reasons = []
+    if JoinCardinality(details["join_cardinality"]) in UNSAFE_JOIN_CARDINALITIES:
+        reasons.append(details["join_cardinality"])
+    if details.get("uncovered_primary_key"):
+        reasons.append(
+            "join does not cover primary key column(s) "
+            + ", ".join(details["uncovered_primary_key"]),
+        )
+    return (
+        f"{details['node']} -> {details['dimension']}"
+        f"{'[' + role + ']' if role else ''} ({'; '.join(reasons)})"
+    )
+
+
+def _column_of(expr: ast.Node, node_name: str) -> str | None:
+    """The column name if `expr` is a column of `node_name`, else None."""
+    if (
+        isinstance(expr, ast.Column)
+        and expr.name.namespace is not None
+        and expr.name.namespace.identifier() == node_name
+    ):
+        return expr.name.name
+    return None
+
+
+def _mentions_node(expr: ast.Node, node_name: str) -> bool:
+    """Whether `expr` reads any column of `node_name`."""
+    return any(
+        _column_of(col, node_name) is not None
+        for col in [expr, *expr.find_all(ast.Column)]
+    )
+
+
+@lru_cache(maxsize=4096)
+def join_bound_dimension_columns(
+    join_sql: str,
+    node_name: str,
+    dimension_name: str,
+) -> frozenset[str]:
+    """
+    The dimension columns that a link's join condition binds to one value per row
+    of the joining node: an equality to an expression that does not read the
+    dimension (a column of the node, or a constant).
+
+    Only equalities in the top-level AND chain count. An equality under OR binds
+    nothing, and a range condition (BETWEEN, <, >) can match many rows. For a
+    self-join the right operand is the dimension side, the same occurrence rule
+    build_join_clause uses to alias the two sides.
+    """
+    if not join_sql:
+        return frozenset()
+    on_clause = parse(f"SELECT 1 WHERE {join_sql}").select.where
+    self_join = node_name == dimension_name
+    bound: set[str] = set()
+    pending: list[ast.Node | None] = [on_clause]
+    while pending:
+        expr = pending.pop()
+        if not isinstance(expr, ast.BinaryOp):
+            continue
+        if expr.op in (ast.BinaryOpKind.And, ast.BinaryOpKind.LogicalAnd):
+            pending.extend([expr.left, expr.right])
+            continue
+        if expr.op not in (ast.BinaryOpKind.Eq, ast.BinaryOpKind.NullSafeEq):
+            continue
+        sides = (
+            [(expr.right, expr.left)]
+            if self_join
+            else [(expr.right, expr.left), (expr.left, expr.right)]
+        )
+        for dimension_side, other_side in sides:
+            column = _column_of(dimension_side, dimension_name)
+            if column and (self_join or not _mentions_node(other_side, dimension_name)):
+                bound.add(column)
+    return frozenset(bound)
+
+
+def uncovered_primary_key(ctx: BuildContext, link: DimensionLink) -> tuple[str, ...]:
+    """
+    The primary key columns of the link's dimension that its join does not bind.
+
+    Empty when the join binds the full key, or when the dimension declares no
+    primary key (nothing to check against).
+    """
+    dimension = ctx.nodes.get(link.dimension.name, link.dimension)
+    if dimension.current is None:  # pragma: no cover
+        return ()
+    primary_key = [col.name for col in dimension.current.primary_key()]
+    if not primary_key:
+        return ()
+    bound = join_bound_dimension_columns(
+        link.join_sql or "",
+        link.node_revision.name,
+        link.dimension.name,
+    )
+    return tuple(col for col in primary_key if col not in bound)
+
+
+def link_fanout(ctx: BuildContext, link: DimensionLink) -> FanoutLink | None:
+    """The link as a FanoutLink if it can fan out, else None."""
+    uncovered = uncovered_primary_key(ctx, link)
+    if uncovered or link.join_cardinality in UNSAFE_JOIN_CARDINALITIES:
+        return FanoutLink(link=link, uncovered_key=uncovered)
+    return None
+
+
+def find_fanout_links(
+    ctx: BuildContext,
     resolved_dimensions: list[ResolvedDimension],
-) -> list[DimensionLink]:
-    """Return the emitted join-path links whose cardinality can fan out."""
-    unsafe: list[DimensionLink] = []
+) -> list[FanoutLink]:
+    """Return the emitted join-path links that can fan out."""
+    fanout: list[FanoutLink] = []
     for resolved_dim in resolved_dimensions:
         if resolved_dim.is_local or not resolved_dim.join_path:
             continue
         for link in resolved_dim.join_path.links:
-            if link.join_cardinality in UNSAFE_JOIN_CARDINALITIES:
-                unsafe.append(link)
-    return unsafe
+            if found := link_fanout(ctx, link):
+                fanout.append(found)
+    return fanout
+
+
+def decomposed_metric_inflates(info: DecomposedMetricInfo) -> bool:
+    """
+    Whether duplicated rows inflate this base metric: a component that re-adds
+    duplicates on merge, or, for a metric with no components, an aggregation that
+    is sensitive to duplication. The same rule check_fanout_safety applies per
+    grain group.
+    """
+    if info.components:
+        return any(merge_inflates(component.merge) for component in info.components)
+    return is_metric_duplication_sensitive(info.derived_ast)
 
 
 def requested_metrics_for(ctx: BuildContext, metric_names: set[str]) -> list[str]:
@@ -1179,15 +1351,17 @@ def requested_metrics_for(ctx: BuildContext, metric_names: set[str]) -> list[str
 def check_fanout_safety(
     ctx: BuildContext,
     grain_group: GrainGroup,
-    unsafe_links: list[DimensionLink],
+    unsafe_links: list[FanoutLink],
 ) -> DJWarning | None:
     """
     Return a fan-out warning if this grain group aggregates a metric that row
     duplication would inflate across a fanning join.
 
-    A ONE_TO_MANY/MANY_TO_MANY link duplicates fact rows; whether that inflates a
+    A fan-out link (see FanoutLink) duplicates fact rows; whether that inflates a
     given metric is decided per aggregation (see is_duplication_invariant). We warn
-    rather than error: the user may know the data does not fan out.
+    rather than error: the user may know the data does not fan out. Cube
+    materialization turns this warning into an error (see
+    construction/build_v3/fanout.py).
     """
     if not unsafe_links:
         return None
@@ -1212,34 +1386,12 @@ def check_fanout_safety(
     base_metric_names = sorted(inflated_metrics)
     # Name what the caller asked for; the base metrics stay in debug for detail.
     metric_names = requested_metrics_for(ctx, inflated_metrics)
-    unsafe_link_keys = sorted(
-        {
-            (
-                link.node_revision.name,
-                link.dimension.name,
-                # Role disambiguates two links to the same dimension, which would
-                # otherwise collapse into one entry here.
-                link.role or "",
-                JoinCardinality(link.join_cardinality).value,
-            )
-            for link in unsafe_links
-        },
-    )
-    link_details = [
-        {
-            "node": node_name,
-            "dimension": dimension_name,
-            "role": role or None,
-            "join_cardinality": cardinality,
-        }
-        for node_name, dimension_name, role, cardinality in unsafe_link_keys
-    ]
-    link_descriptions = [
-        f"{node_name} -> {dimension_name}"
-        f"{'[' + role + ']' if role else ''} "
-        f"({cardinality})"
-        for node_name, dimension_name, role, cardinality in unsafe_link_keys
-    ]
+    # Role disambiguates two links to the same dimension, which would otherwise
+    # collapse into one entry here.
+    unique_links = {fanout.describe(): fanout for fanout in unsafe_links}
+    ordered = [unique_links[text] for text in sorted(unique_links)]
+    link_details = [fanout.details() for fanout in ordered]
+    link_descriptions = [fanout.describe() for fanout in ordered]
     metrics_str = ", ".join(metric_names)
     links_str = "; ".join(link_descriptions)
     # The join isn't necessarily one the caller asked for -- a filter or the metric
@@ -1252,9 +1404,9 @@ def check_fanout_safety(
         f"The join may come from a requested dimension, a filter, or the metric "
         f"expression itself. If a filter constrains the relationship to be "
         f"effectively one-to-one this result is correct; otherwise drop the "
-        f"reference to the offending dimension(s), or correct the link's "
+        f"reference to the offending dimension(s), or correct the link: set its "
         f"cardinality if the relationship is not actually one-to-many or "
-        f"many-to-many."
+        f"many-to-many, and join on the dimension's full primary key."
     )
     return DJWarning(
         code=ErrorCode.FANOUT_RISK,

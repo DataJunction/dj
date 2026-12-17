@@ -35,7 +35,7 @@ from datajunction_server.construction.build_v3.decomposition import (
 from datajunction_server.construction.build_v3.dimensions import (
     build_join_clause,
     check_fanout_safety,
-    find_unsafe_cardinality_links,
+    find_fanout_links,
     parse_dimension_ref,
     resolve_dimensions,
     resolve_metric_expression_dimensions,
@@ -2570,7 +2570,7 @@ def build_grain_group_sql(
         check_fanout_safety(
             ctx,
             grain_group,
-            find_unsafe_cardinality_links(effective_resolved_dimensions),
+            find_fanout_links(ctx, effective_resolved_dimensions),
         ),
     )
 

@@ -373,6 +373,7 @@ def _upsert_from_materialization(
             druid=config.get("druid"),
             spark=config.get("spark"),
             platform=config.get("platform"),
+            allow_fanout=bool(config.get("allow_fanout")),
         )
     return UpsertMaterialization(
         job=job_type.value.name,  # type: ignore
@@ -523,6 +524,7 @@ async def reconcile_declared_materializations(
                     druid=block.druid,
                     spark=block.spark,
                     platform=block.platform,
+                    allow_fanout=bool(block.allow_fanout),
                 ),
                 access_checker,
                 current_user=current_user,
@@ -675,6 +677,7 @@ async def swap_cube_materializations(
                         "lookback_window": block.lookback_window,
                         "retention": block.retention,
                         "coverage": block.coverage,
+                        "allow_fanout": bool(block.allow_fanout),
                     },
                 )
             new_materialization = await create_new_materialization(

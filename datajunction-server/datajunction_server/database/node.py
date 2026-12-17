@@ -832,6 +832,7 @@ class Node(Base):
                     druid=config.get("druid"),
                     spark=config.get("spark"),
                     platform=config.get("platform"),
+                    allow_fanout=config.get("allow_fanout"),
                 ),
             )
         return specs[0] if len(specs) == 1 else specs

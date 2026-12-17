@@ -1196,6 +1196,7 @@ def test_materialization_spec_defaults():
         "druid": None,
         "spark": None,
         "platform": None,
+        "allow_fanout": None,
     }
 
 
@@ -1211,6 +1212,7 @@ def test_materialization_spec_retention_override():
         "druid": None,
         "spark": None,
         "platform": None,
+        "allow_fanout": None,
     }
 
 
@@ -1234,6 +1236,7 @@ def test_materialization_spec_full_strategy_drops_lookback():
         "druid": None,
         "spark": None,
         "platform": None,
+        "allow_fanout": None,
     }
     assert declared == MaterializationSpec(
         schedule="0 6 * * *",
@@ -1260,6 +1263,7 @@ def test_materialization_spec_coverage_fixed_span():
         "druid": None,
         "spark": None,
         "platform": None,
+        "allow_fanout": None,
     }
 
 

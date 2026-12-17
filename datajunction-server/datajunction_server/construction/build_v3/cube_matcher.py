@@ -23,6 +23,10 @@ from datajunction_server.construction.build_v3.dimension_refs import (
     split_dimension_ref,
 )
 from datajunction_server.construction.build_v3.dimensions import parse_dimension_ref
+from datajunction_server.construction.build_v3.fanout import (
+    cube_fanout_risks,
+    fanout_blockers,
+)
 from datajunction_server.construction.build_v3.filters import (
     parse_and_resolve_filters,
 )
@@ -489,6 +493,10 @@ async def find_matching_cube(
        Coverage is role-sensitive (``date_id[order]`` is not satisfied by
        ``date_id[ship]``). Metric-threshold filters (HAVING) are NOT required.
     3. Cube has availability state (materialized) - configurable with require_availability
+    4. With require_availability, the query includes a dimension at or past each
+       fan-out link of the cube that inflates a requested metric (see
+       construction/build_v3/fanout.py). Otherwise the cube rows repeat across a
+       join the query does not ask for, and the query goes to the warehouse.
 
     Args:
         session: Database session
@@ -630,6 +638,22 @@ async def find_matching_cube(
 
         # Found a match - prefer smallest grain (less roll-up work)
         if len(cube_dims) < best_grain_size:
+            # Only a routed query reads the cube's rows; a lookup that does not
+            # require availability only reads the cube's partition columns.
+            if require_availability:
+                blockers = fanout_blockers(
+                    await cube_fanout_risks(session, cube_rev),
+                    metrics,
+                    required_dims,
+                )
+                if blockers:
+                    logger.info(
+                        "[BuildV3] Cube %s skipped: the query does not include a "
+                        "dimension at or past fan-out link(s) %s",
+                        cube_rev.name,
+                        [blocker.link for blocker in blockers],
+                    )
+                    continue
             best_match = cube_rev
             best_grain_size = len(cube_dims)
             logger.debug(
@@ -666,7 +690,9 @@ async def validate_pinned_cube_covers_filters(
 
     Raises:
         DJInvalidInputException: if a filter references a dimension the pinned
-            cube does not materialize (or a filter can't be parsed).
+            cube does not materialize (or a filter can't be parsed), or if the
+            query skips a dimension past a fan-out link of the cube (see
+            construction/build_v3/fanout.py).
     """
     required = await _required_filter_dimensions(session, filters)
     if required is _FILTER_COVERAGE_UNKNOWN:
@@ -691,6 +717,20 @@ async def validate_pinned_cube_covers_filters(
         for metric_revision in cube.metric_node_revisions()
         if metric_revision
     ]
+    blockers = fanout_blockers(
+        await cube_fanout_risks(session, cube),
+        metric_names,
+        required_dims,
+    )
+    if blockers:
+        covering = sorted(set().union(*(blocker.dimensions for blocker in blockers)))
+        raise DJInvalidInputException(
+            f"Pinned cube `{cube.name}` would return inflated values for this "
+            f"query: its rows repeat across fan-out link(s) "
+            f"{sorted(blocker.link for blocker in blockers)}. Include one of "
+            f"{covering} in the query, or do not pin the cube.",
+            http_status_code=422,
+        )
     validate_cube_covers_reaggregate_dimensions(
         cube,
         metric_names,
