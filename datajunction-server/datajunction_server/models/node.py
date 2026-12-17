@@ -1110,6 +1110,27 @@ class NodeOutput(GenericNodeOutputModel):
             selectinload(Node.owners),
         ]
 
+    @classmethod
+    def response_load_options(cls):
+        """
+        ORM options to load a node only to return it as this object.
+
+        Leaner than ``load_options``: see ``NodeRevision.output_load_options``.
+        The loaded node is meant to be serialized, not handed to code that walks
+        its parents or dimension links, and not locked for update.
+        """
+        from datajunction_server.database.node import (
+            Node,
+            NodeRevision,
+        )
+
+        return [
+            selectinload(Node.current).options(*NodeRevision.output_load_options()),
+            joinedload(Node.tags),
+            joinedload(Node.created_by),
+            selectinload(Node.owners),
+        ]
+
 
 class DAGNodeRevisionOutput(BaseModel):
     """

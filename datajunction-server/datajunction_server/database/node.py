@@ -42,6 +42,7 @@ from sqlalchemy.orm import (
     noload,
     relationship,
     selectinload,
+    raiseload,
     undefer,
 )
 from sqlalchemy.sql.base import ExecutableOption
@@ -2124,6 +2125,44 @@ class NodeRevision(
             selectinload(NodeRevision.availability),
             # Load created_by for API responses (but noload in /sql/ endpoint's custom options)
             selectinload(NodeRevision.created_by),
+        )
+
+    @classmethod
+    def output_load_options(cls):
+        """
+        Options for loading a revision only to serialize it as ``NodeOutput``.
+
+        Loads what the output reads and nothing else. Parents and dimension-link
+        targets are read by name only, so their current revisions and tags are not
+        loaded and raise if touched; required dimensions are not part of the
+        output. ``created_by`` is joined into the revision query, so this profile
+        must not be used on a locking (``FOR UPDATE``) read.
+        """
+        from datajunction_server.database.dimensionlink import DimensionLink
+
+        name_only = (
+            raiseload(Node.current),
+            raiseload(Node.tags),
+            noload(Node.created_by),
+        )
+        return (
+            selectinload(NodeRevision.columns).options(
+                joinedload(Column.attributes).joinedload(
+                    ColumnAttribute.attribute_type,
+                ),
+                joinedload(Column.dimension).options(*name_only),
+                joinedload(Column.partition),
+            ),
+            joinedload(NodeRevision.catalog),
+            selectinload(NodeRevision.parents).options(*name_only),
+            selectinload(NodeRevision.materializations),
+            selectinload(NodeRevision.metric_metadata),
+            selectinload(NodeRevision.availability),
+            selectinload(NodeRevision.dimension_links).options(
+                joinedload(DimensionLink.dimension).options(*name_only),
+                joinedload(DimensionLink.node_revision),
+            ),
+            joinedload(NodeRevision.created_by),
         )
 
     @classmethod

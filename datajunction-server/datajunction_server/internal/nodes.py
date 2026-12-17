@@ -266,7 +266,7 @@ async def create_a_source_node(
     return await Node.get_by_name(  # type: ignore
         session,
         node.name,
-        options=NodeOutput.load_options(),
+        options=NodeOutput.response_load_options(),
     )
 
 
@@ -379,7 +379,7 @@ async def create_a_node(
     return await Node.get_by_name(  # type: ignore
         session,
         node.name,
-        options=NodeOutput.load_options(),
+        options=NodeOutput.response_load_options(),
     )
 
 
