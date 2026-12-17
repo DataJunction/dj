@@ -2128,3 +2128,34 @@ async def test_graphql_common_dimensions_query_count(
         revision_loads
     )
     assert counts["same_parent"] == counts["one"], counts
+
+
+@pytest.mark.asyncio
+async def test_graphql_common_dimensions_counts_every_node(
+    client_with_build_v3: AsyncClient,
+) -> None:
+    """
+    Every requested node counts, however many there are, and unknown names are skipped.
+    """
+    client = client_with_build_v3
+    # The older revenue metric would fall outside the newest 100 nodes
+    new_metrics = []
+    for index in range(100):
+        response = await client.post(
+            "/nodes/metric/",
+            json={
+                "name": f"v3.extra_page_views_{index}",
+                "description": "Extra page views",
+                "query": "SELECT COUNT(view_id) FROM v3.page_views_enriched",
+                "mode": "published",
+            },
+        )
+        assert response.status_code in (200, 201), response.text
+        new_metrics.append(f"v3.extra_page_views_{index}")
+    assert await _graphql_common_dimensions(
+        client,
+        "v3.total_revenue",
+        "v3.missing_metric",
+        *new_metrics,
+    ) == [name for name, _ in V3_PARTIAL_OVERLAP]
+    assert await _graphql_common_dimensions(client) == []

@@ -5,7 +5,9 @@ DAG-related queries.
 from typing import Annotated
 
 import strawberry
-from sqlalchemy.orm import joinedload
+from sqlalchemy import select
+from sqlalchemy.orm import load_only, noload
+from sqlalchemy.sql.operators import is_
 from strawberry.types import Info
 
 from datajunction_server.api.graphql.resolvers.nodes import load_node_options
@@ -36,10 +38,21 @@ async def common_dimensions(
     """
     async with resolver_session(info) as dims_session:
         # Load nodes in the independent session
-        dims_nodes = await Node.find_by(
-            dims_session,
-            names=nodes,
-            options=[joinedload(Node.current)],
+        # Every requested node counts, and only these four fields are read
+        dims_nodes = (
+            (
+                await dims_session.execute(
+                    select(Node)
+                    .where(Node.name.in_(nodes or []), is_(Node.deactivated_at, None))
+                    .options(
+                        load_only(Node.id, Node.name, Node.type, Node.current_version),
+                        noload(Node.created_by),
+                        noload(Node.tags),
+                    ),
+                )
+            )
+            .scalars()
+            .all()
         )
         dimensions = await get_common_dimensions(dims_session, dims_nodes)  # type: ignore
 
