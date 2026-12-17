@@ -542,6 +542,8 @@ STATEMENTS = {
     "columns": {"columns"},
     "primaryKey": {"columns"},
     "gitInfo": {"git"},
+    # Read from the main row (a JSON column), not a keyed statement.
+    "requiredFilters": set(),
 }
 # Cube names load two more statements, only when the page holds a cube.
 CUBE_FIELDS = {"cubeMetrics", "cubeDimensions"}
