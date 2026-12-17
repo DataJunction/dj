@@ -121,6 +121,7 @@ from datajunction_server.models.query import QueryCreate
 from datajunction_server.service_clients import QueryServiceClient
 from datajunction_server.sql.dag import (
     _node_output_options,
+    dag_listing_options,
     get_dimension_attributes,
     get_dimension_inbound_bfs,
     get_dimension_outbound_bfs,
@@ -1403,6 +1404,7 @@ async def list_downstream_nodes(
         node_type=node_type,
         include_deactivated=False,
         depth=depth,
+        options=dag_listing_options(),
     )
 
     for node in downstreams:
