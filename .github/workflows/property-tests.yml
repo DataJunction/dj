@@ -50,19 +50,17 @@ jobs:
           path: datajunction-server/.hypothesis
           key: hypothesis-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: hypothesis-${{ runner.os }}-
-      # Same cache as the main test workflow: the templates are a function of
-      # the inputs hashed below, and a miss builds them from scratch.
-      - name: Template cache key
-        id: templates
-        run: |
-          major=$(psql "postgresql://dj:dj@localhost:5432/dj" -Atc "SHOW server_version_num" | cut -c1-2)
-          echo "pg=$major" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/dj-templates
-          key: templates-pg${{ steps.templates.outputs.pg }}-py3.11-${{ hashFiles('datajunction-server/datajunction_server/**', 'datajunction-server/tests/examples.py', 'datajunction-server/tests/examples/**', 'datajunction-server/tests/helpers/**', 'datajunction-server/pyproject.toml', 'datajunction-server/uv.lock') }}
       - name: Populate test templates
-        run: tests/helpers/provision_templates.sh "$RUNNER_TEMP/dj-templates"
+        run: |
+          PG="postgresql://dj:dj@localhost:5432"
+          PGX="postgresql+psycopg://dj:dj@localhost:5432"
+          psql "$PG/dj" -c "CREATE ROLE readonly_user WITH LOGIN PASSWORD 'readonly'"
+          psql "$PG/dj" -c "CREATE DATABASE template_all_examples"
+          uv run python tests/helpers/populate_template.py "$PGX/template_all_examples"
+          psql "$PG/dj" -c "CREATE DATABASE template_preaggs TEMPLATE template_all_examples"
+          uv run python tests/helpers/populate_preaggs_template.py "$PGX/template_preaggs"
+          psql "$PG/dj" -c "CREATE DATABASE template_dimension_links"
+          uv run python tests/helpers/populate_template.py "$PGX/template_dimension_links" COMPLEX_DIMENSION_LINK
       - name: Search and shrink
         id: search
         # Spread parametrized cases across workers instead of serializing an
