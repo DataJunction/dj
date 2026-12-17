@@ -91,6 +91,24 @@ jobs:
       - name: Set up Python ${{ matrix.python-version }}
         run: uv python install ${{ matrix.python-version }}
 
+      # The templates are a pure function of the server package, the example
+      # data, the scripts that load it and the dependencies, so key on all of
+      # them plus the Postgres major version and Python version. A miss, or
+      # a restore that fails its checks, falls back to building from scratch.
+      - name: Template cache key
+        id: templates
+        if: matrix.library == 'server' && (needs.changes.outputs.server == 'true' || needs.changes.outputs.workflow == 'true')
+        run: |
+          major=$(psql "postgresql://dj:dj@localhost:5432/dj" -Atc "SHOW server_version_num" | cut -c1-2)
+          echo "pg=$major" >> "$GITHUB_OUTPUT"
+
+      - name: Cache template databases
+        uses: actions/cache@v4
+        if: matrix.library == 'server' && (needs.changes.outputs.server == 'true' || needs.changes.outputs.workflow == 'true')
+        with:
+          path: ${{ runner.temp }}/dj-templates
+          key: templates-pg${{ steps.templates.outputs.pg }}-py${{ matrix.python-version }}-${{ hashFiles('datajunction-server/datajunction_server/**', 'datajunction-server/tests/examples.py', 'datajunction-server/tests/examples/**', 'datajunction-server/tests/helpers/**', 'datajunction-server/pyproject.toml', 'datajunction-server/uv.lock') }}
+
       - name: Run Tests
         # Editing this workflow has to exercise this workflow. Without the
         # `workflow` clause a change to test.yml matches no filter, every test
@@ -119,26 +137,15 @@ jobs:
           # Run linters
           uv run pre-commit run --all-files
 
-          # Build the template databases once for the whole job. Each xdist
+          # Provide the template databases once for the whole job. Each xdist
           # worker then clones them (~90ms) instead of building its own.
           if [ "${{ matrix.library }}" = "server" ]; then
-            PG="postgresql://dj:dj@localhost:5432"
-            PGX="postgresql+psycopg://dj:dj@localhost:5432"
-            export DJ_TEST_POSTGRES_URL="$PGX/dj"
+            export DJ_TEST_POSTGRES_URL="postgresql+psycopg://dj:dj@localhost:5432/dj"
 
-            # The suite creates this role for containers it starts itself; on a
-            # server it does not own, it cannot.
-            psql "$PG/dj" -c "CREATE ROLE readonly_user WITH LOGIN PASSWORD 'readonly'"
-
-            psql "$PG/dj" -c "CREATE DATABASE template_all_examples"
-            uv run python tests/helpers/populate_template.py "$PGX/template_all_examples"
-
-            psql "$PG/dj" -c "CREATE DATABASE template_preaggs TEMPLATE template_all_examples"
-            uv run python tests/helpers/populate_preaggs_template.py "$PGX/template_preaggs"
-
-            psql "$PG/dj" -c "CREATE DATABASE template_dimension_links"
-            uv run python tests/helpers/populate_template.py \
-              "$PGX/template_dimension_links" COMPLEX_DIMENSION_LINK
+            # Restores the templates from the cache when it hit, otherwise
+            # builds them (and the readonly_user role the suite needs) and
+            # leaves dumps in the directory for the cache step to save.
+            tests/helpers/provision_templates.sh "$RUNNER_TEMP/dj-templates"
           fi
 
           # Run tests
@@ -231,6 +238,22 @@ jobs:
       - name: Set up Python
         run: uv python install 3.13
 
+      # The templates are a pure function of the server package, the example
+      # data, the scripts that load it and the dependencies, so key on all of
+      # them plus the Postgres major version and Python version. A miss, or
+      # a restore that fails its checks, falls back to building from scratch.
+      - name: Template cache key
+        id: templates
+        run: |
+          major=$(psql "postgresql://dj:dj@localhost:5432/dj" -Atc "SHOW server_version_num" | cut -c1-2)
+          echo "pg=$major" >> "$GITHUB_OUTPUT"
+
+      - name: Cache template databases
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/dj-templates
+          key: templates-pg${{ steps.templates.outputs.pg }}-py3.13-${{ hashFiles('datajunction-server/datajunction_server/**', 'datajunction-server/tests/examples.py', 'datajunction-server/tests/examples/**', 'datajunction-server/tests/helpers/**', 'datajunction-server/pyproject.toml', 'datajunction-server/uv.lock') }}
+
       - name: Run shard ${{ matrix.shard }}
         working-directory: ./datajunction-server
         # Write to a name coverage's own erase() will not match. On startup
@@ -243,23 +266,12 @@ jobs:
         run: |
           uv sync --group test --python 3.13
 
-          PG="postgresql://dj:dj@localhost:5432"
-          PGX="postgresql+psycopg://dj:dj@localhost:5432"
-          export DJ_TEST_POSTGRES_URL="$PGX/dj"
+          export DJ_TEST_POSTGRES_URL="postgresql+psycopg://dj:dj@localhost:5432/dj"
 
-          # The suite creates this role for containers it starts itself; on a
-          # server it does not own, it cannot.
-          psql "$PG/dj" -c "CREATE ROLE readonly_user WITH LOGIN PASSWORD 'readonly'"
-
-          psql "$PG/dj" -c "CREATE DATABASE template_all_examples"
-          uv run python tests/helpers/populate_template.py "$PGX/template_all_examples"
-
-          psql "$PG/dj" -c "CREATE DATABASE template_preaggs TEMPLATE template_all_examples"
-          uv run python tests/helpers/populate_preaggs_template.py "$PGX/template_preaggs"
-
-          psql "$PG/dj" -c "CREATE DATABASE template_dimension_links"
-          uv run python tests/helpers/populate_template.py \
-            "$PGX/template_dimension_links" COMPLEX_DIMENSION_LINK
+          # Restores the templates from the cache when it hit, otherwise
+          # builds them (and the readonly_user role the suite needs) and
+          # leaves dumps in the directory for the cache step to save.
+          tests/helpers/provision_templates.sh "$RUNNER_TEMP/dj-templates"
 
           uv run pytest -n auto --dist=loadscope \
             --cov=datajunction_server --cov-report= \
