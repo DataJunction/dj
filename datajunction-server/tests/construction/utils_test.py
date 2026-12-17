@@ -66,13 +66,15 @@ async def test_get_dj_node_raise_unknown_node_exception(session: AsyncSession):
         # A numeric value on a string column stays quoted
         (0, "string", "'0'"),
         (False, "varchar", "'False'"),
-        # A value the column type can't hold falls back to a quoted string
-        ("Unknown", "int", "'Unknown'"),
-        ("Unknown", "boolean", "'Unknown'"),
-        (True, "int", "'True'"),
-        (3, "boolean", "'3'"),
-        ("nan", "int", "'nan'"),
-        ("inf", "float", "'inf'"),
+        # A value a numeric or boolean column can't hold gives no literal,
+        # so the column keeps its NULLs and its type (DJ-12)
+        ("Unknown", "int", None),
+        ("Unknown", "bigint", None),
+        ("Unknown", "boolean", None),
+        (True, "int", None),
+        (3, "boolean", None),
+        ("nan", "int", None),
+        ("inf", "float", None),
         # Without a usable column type, the value's own type decides
         (0, None, "0"),
         (True, None, "True"),
@@ -88,4 +90,7 @@ def test_dimension_link_default_literal(default_value, column_type, expected):
     A dimension link's default value renders to match its target column.
     """
     literal = dimension_link_default_literal(default_value, column_type)
-    assert str(literal) == expected
+    if expected is None:
+        assert literal is None
+    else:
+        assert str(literal) == expected

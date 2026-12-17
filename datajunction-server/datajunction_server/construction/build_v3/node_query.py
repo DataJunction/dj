@@ -626,7 +626,13 @@ def _build_with_dimensions(
             continue
         clean_alias = ctx.alias_registry.register(resolved.original_ref)
         projection.append(
-            build_dimension_col_expr(resolved, main_alias, dim_aliases, clean_alias),
+            build_dimension_col_expr(
+                resolved,
+                main_alias,
+                dim_aliases,
+                clean_alias,
+                ctx=ctx,
+            ),
         )
 
     # FROM clause: source uses physical-table ref; non-source uses the

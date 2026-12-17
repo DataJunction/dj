@@ -1644,6 +1644,68 @@ async def test_dimension_link_with_numeric_default_value(
 
 
 @pytest.mark.asyncio
+async def test_dimension_link_string_default_skips_numeric_columns(
+    dimensions_link_client: AsyncClient,
+):
+    """
+    A string default value wraps the dimension's string columns only. A
+    numeric column keeps its NULLs: COALESCE(int_col, 'Unknown') would make
+    the column a string (DJ-12).
+    """
+    response = await dimensions_link_client.post(
+        "/nodes/default.events/link",
+        json={
+            "dimension_node": "default.users",
+            "join_type": "left",
+            "join_on": (
+                "default.events.user_id = default.users.user_id "
+                "AND default.events.event_start_date = default.users.snapshot_date"
+            ),
+            "join_cardinality": "one_to_one",
+        },
+    )
+    assert response.status_code == 201
+    response = await dimensions_link_client.post(
+        "/nodes/default.users/link",
+        json={
+            "dimension_node": "default.countries",
+            "join_type": "left",
+            "join_on": (
+                "default.users.registration_country = default.countries.country_code"
+            ),
+            "join_cardinality": "many_to_one",
+            "default_value": "Unknown",
+        },
+    )
+    assert response.status_code == 201
+
+    response = await dimensions_link_client.get(
+        "/sql/metrics/v3/",
+        params={
+            "metrics": ["default.elapsed_secs"],
+            "dimensions": [
+                "default.countries.name",
+                "default.countries.population",
+            ],
+        },
+    )
+    assert response.status_code == 200
+    sql = response.json()["sql"]
+    assert "COALESCE(t3.name, 'Unknown') AS name" in sql
+    assert "t3.population AS population" in sql or "t3.population," in sql
+    assert "'Unknown') AS population" not in sql
+
+    response = await dimensions_link_client.get(
+        "/sql/default.events?dimensions=default.countries.population"
+        "&dimensions=default.countries.name",
+    )
+    assert response.status_code == 200
+    sql = response.json()["sql"]
+    assert "COALESCE(t3.name, 'Unknown') AS name" in sql
+    assert "'Unknown') AS population" not in sql
+
+
+@pytest.mark.asyncio
 async def test_relink_changes_default_value_type(
     dimensions_link_client: AsyncClient,
 ):

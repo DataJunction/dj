@@ -1028,24 +1028,25 @@ def build_dimension_col_expr(
     table_alias = get_dimension_table_alias(resolved_dim, main_alias, dim_aliases)
     col_ref = make_column_ref(resolved_dim.column_name, table_alias)
 
-    default_value = None
-    column_type = None
+    default_literal = None
     if resolved_dim.join_path and resolved_dim.join_path.links:
         last_link = resolved_dim.join_path.links[-1]
-        default_value = last_link.default_value
-        if ctx and resolved_dim.node_name in ctx.nodes:
-            column_type = get_column_type(
-                ctx.nodes[resolved_dim.node_name],
-                resolved_dim.column_name,
+        if last_link.default_value is not None:
+            column_type = None
+            if ctx and resolved_dim.node_name in ctx.nodes:
+                column_type = get_column_type(
+                    ctx.nodes[resolved_dim.node_name],
+                    resolved_dim.column_name,
+                )
+            default_literal = dimension_link_default_literal(
+                last_link.default_value,
+                column_type,
             )
 
-    if default_value is not None:
+    if default_literal is not None:
         coalesce_func = ast.Function(
             ast.Name("COALESCE"),
-            args=[
-                col_ref,
-                dimension_link_default_literal(default_value, column_type),
-            ],
+            args=[col_ref, default_literal],
         )
         col_expr = coalesce_func.set_alias(ast.Name(clean_alias))
         col_expr.set_as(True)
@@ -2118,6 +2119,7 @@ def build_grain_group_from_preagg(
                     cast(str, scan_alias),
                     dim_aliases,
                     output_alias,
+                    ctx=ctx,
                 ),
             )
             group_by.append(make_column_ref(dim.column_name, dim_table))

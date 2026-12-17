@@ -75,23 +75,28 @@ def _boolean_literal(value: DimensionLinkDefault) -> "Value | None":
 def dimension_link_default_literal(
     default_value: DimensionLinkDefault,
     column_type: str | None = None,
-) -> "Value":
+) -> "Value | None":
     """
     Build the SQL literal for a dimension link's default value.
 
     The target column's type decides how the value renders, so a numeric
     column gets a bare number even when the default was authored as the
     string ``"0"``. Where the column type says nothing, the value's own
-    type decides. A value that can't be rendered in the column's type
-    falls back to a quoted string.
+    type decides.
+
+    Returns None when a numeric or boolean column can't hold the value
+    (for example ``"Unknown"`` on an int column). The caller then leaves
+    the column without a default: ``COALESCE(int_col, 'Unknown')`` would
+    turn the column into a string, which Spark can't write to the int
+    column of a materialized table and Trino rejects.
     """
     base_type = (column_type or "").lower().split("(", maxsplit=1)[0].strip()
-    literal = None
     if base_type in BOOLEAN_COLUMN_TYPES:
-        literal = _boolean_literal(default_value)
-    elif base_type in NUMERIC_COLUMN_TYPES:
-        literal = _number_literal(default_value)
-    elif base_type not in STRING_COLUMN_TYPES:
+        return _boolean_literal(default_value)
+    if base_type in NUMERIC_COLUMN_TYPES:
+        return _number_literal(default_value)
+    literal = None
+    if base_type not in STRING_COLUMN_TYPES:
         literal = (
             _boolean_literal(default_value)
             if isinstance(default_value, bool)
