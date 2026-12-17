@@ -4375,6 +4375,64 @@ async def test_cube_materialization_metadata(
 
 
 @pytest.mark.asyncio
+async def test_cube_materialization_info_reads_stored_materialization(
+    client_with_repairs_cube: AsyncClient,
+    module__query_service_client: QueryServiceClient,
+):
+    """
+    When the cube has a Druid cube materialization, the endpoint returns its
+    strategy, schedule, lookback window and name, not the defaults.
+    """
+    cube_name = "default.repairs_cube_stored_materialization"
+    await make_a_test_cube(
+        client_with_repairs_cube,
+        cube_name,
+        with_materialization=False,
+    )
+    response = await client_with_repairs_cube.post(
+        f"/nodes/{cube_name}/columns/default.hard_hat.hire_date/partition",
+        json={"type_": "temporal", "granularity": "day", "format": "yyyyMMdd"},
+    )
+    assert response.status_code < 400, response.json()
+
+    # No materialization yet: the defaults
+    response = await client_with_repairs_cube.get(f"/cubes/{cube_name}/materialization")
+    results = response.json()
+    assert (
+        results["name"],
+        results["strategy"],
+        results["schedule"],
+        results["lookback_window"],
+    ) == ("", "incremental_time", "0 0 * * *", "1 DAY")
+
+    response = await client_with_repairs_cube.post(
+        f"/nodes/{cube_name}/materialization/",
+        json={
+            "job": "druid_cube",
+            "strategy": "incremental_time",
+            "schedule": "30 5 * * *",
+            "lookback_window": "2 DAY",
+        },
+    )
+    assert response.status_code < 400, response.json()
+
+    response = await client_with_repairs_cube.get(f"/cubes/{cube_name}/materialization")
+    results = response.json()
+    assert (
+        results["name"],
+        results["strategy"],
+        results["schedule"],
+        results["lookback_window"],
+    ) == (
+        "druid_cube__incremental_time__default.hard_hat.hire_date",
+        "incremental_time",
+        "30 5 * * *",
+        "2 DAY",
+    )
+    assert results["cube"]["name"] == cube_name
+
+
+@pytest.mark.asyncio
 async def test_cube_materialization_info_nonexistent_cube(
     client_with_repairs_cube: AsyncClient,
 ):

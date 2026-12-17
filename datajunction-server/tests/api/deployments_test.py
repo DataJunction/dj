@@ -7295,8 +7295,14 @@ class TestDeclaredCubeMaterializations:
             "deactivate_cube_workflow",
             "materialize_cube",
         ]
+        # Only the full row's workflows: the declared incremental one stays.
         assert mock_qs.deactivate_cube_workflow.call_args_list == [
-            mock.call(cube_name, version="v1.0", request_headers=mock.ANY),
+            mock.call(
+                cube_name,
+                version="v1.0",
+                request_headers=mock.ANY,
+                strategy="full",
+            ),
         ]
         assert await self._persisted_materializations(client, cube_name) == [
             (full_name, "@daily", "full", False),
@@ -8095,6 +8101,229 @@ class TestDeclaredCubeMaterializations:
         ]
         assert mock_qs.method_calls == []
 
+    @staticmethod
+    def _per_strategy_names(mock_qs) -> None:
+        """
+        Answer each cube push the way the query service does: each strategy has
+        its own workflow, and only an incremental one has a backfill.
+        """
+
+        def materialize_cube(materialization_input, **kwargs):
+            cube = materialization_input.cube
+            full = materialization_input.strategy == MaterializationStrategy.FULL
+            main = f"dj.{cube.name}.{cube.version}{'.full' if full else ''}.main"
+            return MaterializationInfo(
+                urls=["http://fake.url/job"],
+                output_tables=[],
+                workflow_names=[main] if full else [main, main[:-5] + ".backfill"],
+            )
+
+        mock_qs.materialize_cube.side_effect = materialize_cube
+
+    @staticmethod
+    async def _recorded_names(session, cube_name: str) -> dict[str, list[str]]:
+        """The workflow names DJ recorded on each active row of the cube."""
+        session.expire_all()
+        node = await Node.get_by_name(
+            session,
+            cube_name,
+            options=Node.cube_load_options(),
+        )
+        assert node is not None
+        return {
+            mat.strategy.value: mat.workflow_names
+            for mat in node.current.materializations
+            if not mat.deactivated_at
+        }
+
+    @pytest.mark.asyncio
+    async def test_two_materializations_schedule_two_workflows(
+        self,
+        client,
+        session,
+        upstreams,
+        mock_qs,
+    ):
+        """
+        An incremental build beside a full rebuild schedules two distinct
+        workflows, in declared order. Removing the full block later stops only
+        the full block's workflow, and the incremental one keeps running.
+        """
+        namespace = "cube_mat_two_workflows"
+        cube_name = f"{namespace}.default.repairs_cube"
+        self._per_strategy_names(mock_qs)
+        incremental = MaterializationSpec(
+            schedule="59 23 * * *",
+            lookback_window="1 DAY",
+        )
+        full = MaterializationSpec(
+            schedule="0 6 * * *",
+            strategy=MaterializationStrategy.FULL,
+        )
+        data = await deploy_and_wait(
+            client,
+            DeploymentSpec(
+                namespace=namespace,
+                nodes=[*upstreams, self._cube(materialization=[incremental, full])],
+            ),
+        )
+        assert data["status"] == "success", data
+        assert [
+            call.kwargs["materialization_input"].strategy
+            for call in mock_qs.materialize_cube.call_args_list
+        ] == [MaterializationStrategy.INCREMENTAL_TIME, MaterializationStrategy.FULL]
+        recorded = await self._recorded_names(session, cube_name)
+        assert recorded == {
+            "incremental_time": [
+                f"dj.{cube_name}.v1.0.main",
+                f"dj.{cube_name}.v1.0.backfill",
+            ],
+            "full": [f"dj.{cube_name}.v1.0.full.main"],
+        }
+        assert not set(recorded["incremental_time"]) & set(recorded["full"])
+
+        # Dropping the full block stops its workflow, and only its workflow.
+        mock_qs.reset_mock()
+        data = await deploy_and_wait(
+            client,
+            DeploymentSpec(
+                namespace=namespace,
+                nodes=[*upstreams, self._cube(materialization=[incremental])],
+            ),
+        )
+        assert data["status"] == "success", data
+        assert mock_qs.deactivate_workflows.call_args_list == [
+            mock.call(
+                workflow_names=[f"dj.{cube_name}.v1.0.full.main"],
+                request_headers=mock.ANY,
+            ),
+        ]
+        assert mock_qs.deactivate_cube_workflow.call_args_list == []
+        assert await self._recorded_names(session, cube_name) == {
+            "incremental_time": recorded["incremental_time"],
+        }
+
+    @pytest.mark.asyncio
+    async def test_removing_a_block_spares_a_shared_workflow(
+        self,
+        client,
+        session,
+        upstreams,
+        mock_qs,
+    ):
+        """
+        Before each strategy had its own workflow, both rows of a cube recorded the
+        one shared `.main`. Removing the full block must not stop the workflow the
+        incremental block still runs on.
+        """
+        namespace = "cube_mat_shared_workflow"
+        cube_name = f"{namespace}.default.repairs_cube"
+        shared = f"dj.{cube_name}.v1.0.main"
+        incremental = MaterializationSpec(
+            schedule="59 23 * * *",
+            lookback_window="1 DAY",
+        )
+        full = MaterializationSpec(
+            schedule="0 6 * * *",
+            strategy=MaterializationStrategy.FULL,
+        )
+        await deploy_and_wait(
+            client,
+            DeploymentSpec(
+                namespace=namespace,
+                nodes=[*upstreams, self._cube(materialization=[incremental, full])],
+            ),
+        )
+        node = await Node.get_by_name(
+            session,
+            cube_name,
+            options=Node.cube_load_options(),
+        )
+        assert node is not None
+        for mat in node.current.materializations:
+            mat.workflow_names = (
+                [shared, shared[:-5] + ".backfill"]
+                if mat.strategy == MaterializationStrategy.INCREMENTAL_TIME
+                else [shared]
+            )
+        await session.commit()
+
+        mock_qs.reset_mock()
+        data = await deploy_and_wait(
+            client,
+            DeploymentSpec(
+                namespace=namespace,
+                nodes=[*upstreams, self._cube(materialization=[incremental])],
+            ),
+        )
+        assert data["status"] == "success", data
+        assert mock_qs.deactivate_workflows.call_args_list == []
+        assert mock_qs.deactivate_cube_workflow.call_args_list == []
+
+    @pytest.mark.asyncio
+    async def test_a_lone_full_cube_retires_the_shared_name(
+        self,
+        client,
+        session,
+        upstreams,
+        mock_qs,
+    ):
+        """
+        A cube whose only materialization is `full` ran on the shared `.main`.
+        When the query service moves it to `.full.main`, the old workflow is
+        stopped rather than left running on its schedule.
+        """
+        namespace = "cube_mat_lone_full"
+        cube_name = f"{namespace}.default.repairs_cube"
+        shared = f"dj.{cube_name}.v1.0.main"
+        mock_qs.materialize_cube.return_value = MaterializationInfo(
+            urls=["http://fake.url/job"],
+            output_tables=[],
+            workflow_names=[shared],
+        )
+        await deploy_and_wait(
+            client,
+            DeploymentSpec(
+                namespace=namespace,
+                nodes=[
+                    *upstreams,
+                    self._cube(
+                        materialization=MaterializationSpec(
+                            schedule="0 6 * * *",
+                            strategy=MaterializationStrategy.FULL,
+                        ),
+                    ),
+                ],
+            ),
+        )
+        assert await self._recorded_names(session, cube_name) == {"full": [shared]}
+
+        mock_qs.reset_mock()
+        mock_qs.materialize_cube.return_value = None
+        self._per_strategy_names(mock_qs)
+        data = await deploy_and_wait(
+            client,
+            DeploymentSpec(
+                namespace=namespace,
+                nodes=[
+                    *upstreams,
+                    self._cube(
+                        materialization=MaterializationSpec(
+                            schedule="0 7 * * *",
+                            strategy=MaterializationStrategy.FULL,
+                        ),
+                    ),
+                ],
+            ),
+        )
+        assert data["status"] == "success", data
+        assert mock_qs.deactivate_workflows.call_args_list == [
+            mock.call(workflow_names=[shared], request_headers=mock.ANY),
+        ]
+        assert await self._recorded_names(session, cube_name) == {
+            "full": [f"dj.{cube_name}.v1.0.full.main"],
+        }
+
     @pytest.mark.asyncio
     async def test_platform_settings_follow_each_declared_block(
         self,
@@ -8798,8 +9027,14 @@ class TestDeclaredCubeMaterializations:
             "deactivate_cube_workflow",
             "materialize_cube",
         ]
+        # Only the dropped full block's workflows: the incremental one stays.
         assert mock_qs.deactivate_cube_workflow.call_args_list == [
-            mock.call(cube_name, version="v1.0", request_headers=mock.ANY),
+            mock.call(
+                cube_name,
+                version="v1.0",
+                request_headers=mock.ANY,
+                strategy="full",
+            ),
         ]
         rescheduled = mock_qs.materialize_cube.call_args.kwargs["materialization_input"]
         assert rescheduled.strategy == MaterializationStrategy.INCREMENTAL_TIME

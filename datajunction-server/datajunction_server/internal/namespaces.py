@@ -276,6 +276,14 @@ async def namespaces_to_authorize(
     return [parent for parent in parents if parent not in existing] + [namespace]
 
 
+# The branch taken as the default when no row in the git chain has
+# ``default_branch``. Git roots made before that column existed, a
+# ``PATCH /namespaces/{ns}/git`` without it, and a namespace that a first CI
+# push stamps all have none. Without this, the namespace that tracks ``main``
+# deploys as a feature branch: a one-day backfill and no coverage backfill.
+ASSUMED_DEFAULT_BRANCH = "main"
+
+
 def resolve_git_info_from_map(
     namespace: str,
     ns_map: dict,
@@ -334,7 +342,7 @@ def resolve_git_info_from_map(
         "path": config_ns.git_path,
         "is_default_branch": (
             branch is None  # root namespace — no branch means it IS the default
-            or (default_branch is not None and branch == default_branch)
+            or branch == (default_branch or ASSUMED_DEFAULT_BRANCH)
         ),
         "parent_namespace": branch_ns.parent_namespace if branch_ns else None,
         "git_only": effective_git_only,

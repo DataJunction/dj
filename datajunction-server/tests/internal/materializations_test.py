@@ -31,6 +31,7 @@ from datajunction_server.internal.materializations import (
     coverage_partition,
     record_backfill,
     record_workflow_names,
+    retire_dropped_workflows,
     stop_cube_materialization_workflows,
     stop_materialization_workflows,
 )
@@ -1075,3 +1076,211 @@ def test_a_rebuild_of_a_config_predating_retention_uses_the_default():
         _cube_materialization({"lookback_window": "1 DAY"}),
     )
     assert upsert.retention == DEFAULT_CUBE_RETENTION
+
+
+INCREMENTAL_NAMES = ["dj.a_cube.v1_0.main", "dj.a_cube.v1_0.backfill"]
+FULL_NAMES = ["dj.a_cube.v1_0.full.main"]
+
+
+def _strategy_row(
+    strategy: MaterializationStrategy,
+    workflow_names: list[str] | None,
+) -> Materialization:
+    """A cube materialization row of one strategy, with its recorded names."""
+    return Materialization(
+        name=f"druid_cube__{strategy.value}__a_cube.date",
+        job="DruidCubeMaterializationJob",
+        strategy=strategy,
+        schedule="@daily",
+        config={},
+        workflow_names=workflow_names,
+    )
+
+
+def test_stop_one_strategy_leaves_the_other_running():
+    """
+    Stopping a cube's full materialization stops only the workflow it recorded,
+    and the incremental one beside it keeps running.
+    """
+    query_service_client = mock.MagicMock()
+
+    stop_cube_materialization_workflows(
+        query_service_client=query_service_client,
+        cube_name="default.a_cube",
+        cube_version="v1.0",
+        materializations=[
+            _strategy_row(MaterializationStrategy.FULL, FULL_NAMES),
+            # A name two stopped rows both recorded is stopped once.
+            _strategy_row(MaterializationStrategy.FULL, FULL_NAMES),
+        ],
+        survivors=[
+            _strategy_row(MaterializationStrategy.INCREMENTAL_TIME, INCREMENTAL_NAMES),
+        ],
+    )
+
+    assert query_service_client.deactivate_workflows.call_args_list == [
+        mock.call(workflow_names=FULL_NAMES, request_headers=None),
+    ]
+    assert query_service_client.deactivate_cube_workflow.call_args_list == []
+
+
+def test_stop_spares_a_name_a_survivor_shares():
+    """
+    Before each strategy had its own workflow, both rows recorded the shared
+    `.main`. Stopping the full row must not stop the workflow the incremental row
+    still runs on.
+    """
+    query_service_client = mock.MagicMock()
+
+    stop_cube_materialization_workflows(
+        query_service_client=query_service_client,
+        cube_name="default.a_cube",
+        cube_version="v1.0",
+        materializations=[
+            _strategy_row(MaterializationStrategy.FULL, ["dj.a_cube.v1_0.main"]),
+        ],
+        survivors=[
+            _strategy_row(MaterializationStrategy.INCREMENTAL_TIME, INCREMENTAL_NAMES),
+        ],
+    )
+
+    assert query_service_client.method_calls == []
+
+
+def test_stop_legacy_row_names_its_strategy():
+    """
+    A row with no recorded names falls back to the cube name + version endpoint.
+    With another materialization still running, it is told which strategy to
+    stop, once per strategy.
+    """
+    query_service_client = mock.MagicMock()
+
+    stop_cube_materialization_workflows(
+        query_service_client=query_service_client,
+        cube_name="default.a_cube",
+        cube_version="v1.0",
+        materializations=[
+            _strategy_row(MaterializationStrategy.FULL, None),
+            _strategy_row(MaterializationStrategy.FULL, None),
+        ],
+        survivors=[
+            _strategy_row(MaterializationStrategy.INCREMENTAL_TIME, INCREMENTAL_NAMES),
+        ],
+    )
+
+    assert query_service_client.deactivate_cube_workflow.call_args_list == [
+        mock.call(
+            "default.a_cube",
+            version="v1.0",
+            request_headers=None,
+            strategy="full",
+        ),
+    ]
+    assert query_service_client.deactivate_workflows.call_args_list == []
+
+
+async def _rescheduled(session, current_user, *siblings: Materialization):
+    """A stored cube materialization, with optional sibling rows."""
+    materialization = await _stored_materialization(session, current_user)
+    for sibling in siblings:
+        sibling.node_revision = materialization.node_revision
+        session.add(sibling)
+    await session.commit()
+    return materialization
+
+
+@pytest.mark.asyncio
+async def test_retire_the_name_a_reschedule_dropped(session, current_user):
+    """
+    A cube whose only materialization was `full` ran on the shared `.main`. Once it
+    is rescheduled on `.full.main`, the old workflow is stopped, so it does not
+    keep running on its schedule with nothing left that knows of it.
+    """
+    materialization = await _rescheduled(session, current_user)
+    materialization.workflow_names = FULL_NAMES
+    await session.commit()
+    query_service_client = mock.MagicMock()
+
+    retired = await retire_dropped_workflows(
+        session,
+        materialization.node_revision_id,
+        {"druid_cube_v3": ["dj.a_cube.v1_0.main"]},
+        _scheduled(*FULL_NAMES),
+        query_service_client,
+    )
+
+    assert retired == ["dj.a_cube.v1_0.main"]
+    assert query_service_client.deactivate_workflows.call_args_list == [
+        mock.call(workflow_names=["dj.a_cube.v1_0.main"], request_headers=None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_retire_spares_a_name_a_sibling_runs_on(session, current_user):
+    """
+    The full row used to record the shared `.main` too. The incremental row still
+    runs on it, so it is not stopped.
+    """
+    materialization = await _rescheduled(
+        session,
+        current_user,
+        _strategy_row(MaterializationStrategy.INCREMENTAL_TIME, INCREMENTAL_NAMES),
+    )
+    materialization.workflow_names = FULL_NAMES
+    await session.commit()
+    query_service_client = mock.MagicMock()
+
+    retired = await retire_dropped_workflows(
+        session,
+        materialization.node_revision_id,
+        {"druid_cube_v3": ["dj.a_cube.v1_0.main"]},
+        _scheduled(*FULL_NAMES),
+        query_service_client,
+    )
+
+    assert retired == []
+    assert query_service_client.method_calls == []
+
+
+@pytest.mark.asyncio
+async def test_retire_nothing_when_names_hold(session, current_user):
+    """
+    A reschedule onto the names already recorded, or one the query service named
+    nothing for, stops nothing.
+    """
+    materialization = await _rescheduled(session, current_user)
+    query_service_client = mock.MagicMock()
+
+    for scheduled in (_scheduled(*FULL_NAMES), _scheduled(), {}):
+        assert (
+            await retire_dropped_workflows(
+                session,
+                materialization.node_revision_id,
+                {"druid_cube_v3": FULL_NAMES},
+                scheduled,
+                query_service_client,
+            )
+            == []
+        )
+    assert query_service_client.method_calls == []
+
+
+@pytest.mark.asyncio
+async def test_retire_survives_a_failure(session, current_user):
+    """
+    The new workflow is already running, so a query service that cannot stop the
+    old one is logged rather than raised.
+    """
+    materialization = await _rescheduled(session, current_user)
+    query_service_client = mock.MagicMock()
+    query_service_client.deactivate_workflows.side_effect = Exception("unreachable")
+
+    retired = await retire_dropped_workflows(
+        session,
+        materialization.node_revision_id,
+        {"druid_cube_v3": ["dj.a_cube.v1_0.main"]},
+        _scheduled(*FULL_NAMES),
+        query_service_client,
+    )
+
+    assert retired == []

@@ -829,6 +829,34 @@ class TestGetGitInfoForNamespace:
         assert result["is_default_branch"] is False
 
     @pytest.mark.asyncio
+    async def test_main_is_default_branch_when_no_default_branch(
+        self,
+        session: AsyncSession,
+    ):
+        """git_branch main and default_branch None → main is taken as the default."""
+        session.add(
+            NodeNamespace(
+                namespace="proj",
+                github_repo_path="org/repo",
+                default_branch=None,
+            ),
+        )
+        session.add(
+            NodeNamespace(
+                namespace="proj.main",
+                git_branch="main",
+                parent_namespace="proj",
+            ),
+        )
+        await session.commit()
+
+        result = await get_git_info_for_namespace(session, "proj.main")
+
+        assert result is not None
+        assert result["default_branch"] is None
+        assert result["is_default_branch"] is True
+
+    @pytest.mark.asyncio
     async def test_default_branch_from_ancestor_row(self, session: AsyncSession):
         """The branch namespace owns the repo path; its parent owns default_branch."""
         session.add(
