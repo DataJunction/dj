@@ -103,8 +103,27 @@ Metrics select a **single expression** from a **single source, transform, or dim
 - `metric_metadata.direction` — `higher_is_better` / `lower_is_better` / `neutral`
 - `metric_metadata.unit` — `dollar` / `unitless` (**⚠️ NOT `count`** — server rejects)
 - `mode` — `draft` / `published`
-- `required_dimensions` — Dimensions required for this metric to make sense
+- `required_dimensions` — Dimensions the query must group by; does not require filters
+- `required_filters` — Dimension attributes the query must filter; omit an entry's `default` to require caller input
+- `recommended_filters` — Advisory filters; missing entries without defaults produce warnings
 - `owners` — List of email addresses (prefer team emails)
+
+To require a caller-supplied date filter, include this top-level field in the metric
+POST/PATCH body:
+
+```json
+{
+  "required_filters": [
+    {"dimension": "common.dimensions.date.dateint"}
+  ]
+}
+```
+
+There is no `default` in this example, so DJ rejects queries that omit the filter.
+With a `default`, DJ applies that fallback when the caller omits the filter. Adding
+`dateint` to `required_dimensions` only requires grouping by date. Use both fields
+only when both are needed. A required date filter does not enforce single-date
+selection for point-in-time totals.
 
 ### Examples
 
