@@ -2106,18 +2106,25 @@ async def test_graphql_common_dimensions_query_count(
     capture_queries: list[str],
 ) -> None:
     """
-    Metrics that share a parent cost no more statements than one metric.
+    Parent revisions load in one statement, however many parents there are.
     """
     auth_tables = ("FROM users", "FROM group_members", "FROM role_assignments")
+    revision_loads = {}
     counts = {}
     for key, metrics in {
         "one": ("v3.total_revenue",),
         "same_parent": ("v3.total_revenue", "v3.order_count", "v3.avg_unit_price"),
+        "two_parents": ("v3.total_revenue", "v3.page_view_count"),
     }.items():
         session.expunge_all()
         del capture_queries[:]
         await _graphql_common_dimensions(client_with_build_v3, *metrics)
-        counts[key] = len(
-            [q for q in capture_queries if not any(t in q for t in auth_tables)],
+        queries = [q for q in capture_queries if not any(t in q for t in auth_tables)]
+        counts[key] = len(queries)
+        revision_loads[key] = len(
+            [q for q in queries if "noderevision.version = node.current_version" in q],
         )
+    assert revision_loads == {"one": 1, "same_parent": 1, "two_parents": 1}, (
+        revision_loads
+    )
     assert counts["same_parent"] == counts["one"], counts
