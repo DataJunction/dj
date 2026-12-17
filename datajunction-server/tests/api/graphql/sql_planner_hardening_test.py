@@ -18,6 +18,7 @@ from sqlalchemy.orm import InstrumentedAttribute
 from datajunction_server.api.graphql import main as graphql_main
 from datajunction_server.api.graphql import sql_planner as sql_planner_module
 from datajunction_server.api.graphql.sql_planner import (
+    AVAILABILITY,
     CATALOG,
     COLUMN,
     DIMENSION_LINK,
@@ -455,6 +456,7 @@ GRAPHQL_TYPES = {
     "Column": COLUMN,
     "DimensionLink": DIMENSION_LINK,
     "NodeName": DIMENSION_NODE,
+    "AvailabilityState": AVAILABILITY,
 }
 
 # GraphQL fields the SQL planner knowingly does not serve (the ORM path does). A new
@@ -464,11 +466,9 @@ DECLINED = {
     "NodeRevision": {
         "query",
         "parents",
-        "availability",
         "materializations",
         "required_dimensions",
         "required_dimension_refs",
-        "required_filters",
         "recommended_filters",
         "effective_required_filters",
         "effective_recommended_filters",
@@ -486,6 +486,7 @@ DECLINED = {
     "Column": {"attributes", "dimension", "partition"},
     "DimensionLink": {"foreign_keys", "default_value", "default_values"},
     "NodeName": set(),
+    "AvailabilityState": set(),
 }
 
 
@@ -497,6 +498,9 @@ def test_every_declared_column_exists_on_its_model() -> None:
             return
         seen.add(id(ftype))
         for name, expr in ftype.scalars.items():
+            if name == "_matches":  # a row count over the association table
+                assert expr.table.c.matches is expr
+                continue
             assert isinstance(expr, InstrumentedAttribute), name
             column = expr.property.columns[0]
             assert column.table.c[column.key] is column

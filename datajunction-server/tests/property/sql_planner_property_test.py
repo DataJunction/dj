@@ -402,6 +402,38 @@ async def world(module__client_with_roads: AsyncClient, module__session: AsyncSe
         f'delete from "column" where node_revision_id = {current}',
         n="default.cube_empty",
     )
+    # Availability on some current revisions (a cube, a wide cube, a metric, a source),
+    # required filters on a metric and, ignored by the resolver, on a source.
+    for name in (
+        "default.cube_small",
+        "default.cube_wide",
+        "default.num_repair_orders",
+        "default.repair_orders",
+    ):
+        await run(
+            'insert into availabilitystate (catalog, schema_, "table", '
+            "valid_through_ts, url, categorical_partitions, temporal_partitions, "
+            "min_temporal_partition, max_temporal_partition, partitions, updated_at) "
+            "values ('prod', null, :t, 1700000000000, null, '[]', '[\"dateint\"]', "
+            "'[\"20240101\"]', null, '[]', now())",
+            t=name.split(".")[-1],
+        )
+        await run(
+            "insert into nodeavailabilitystate (availability_id, node_id) "
+            f"select (select max(id) from availabilitystate), {current}",
+            n=name,
+        )
+    await run(
+        f'update noderevision set required_filters = \'[{{"dimension": '
+        f'["default", "hard_hat", "state"], "default": "CA"}}]\' '
+        f"where id = {current}",
+        n="default.num_repair_orders",
+    )
+    await run(
+        f'update noderevision set required_filters = \'[{{"dimension": '
+        f'["default", "hard_hat", "state"]}}]\' where id = {current}',
+        n="default.repair_orders",
+    )
     # A current revision linked to a dimension that is then deactivated.
     linked = (
         await session.execute(
