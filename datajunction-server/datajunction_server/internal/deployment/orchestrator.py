@@ -99,6 +99,7 @@ from datajunction_server.internal.deployment.validation import (
     NodeValidationResult,
     bulk_validate_node_data,
     parent_link_inputs,
+    require_valid_published_nodes,
 )
 from datajunction_server.internal.history import EntityType
 from datajunction_server.internal.impact import ReusableQuery, propagate_impact
@@ -4354,6 +4355,29 @@ class DeploymentOrchestrator:
             )
         return errors
 
+    @staticmethod
+    def _invalid_cube_metric_errors(
+        cube_spec: CubeSpec,
+        metric_nodes: list[Node],
+    ) -> list[DJError]:
+        """Check current metric validity for both parsed and copied cubes."""
+        invalid_metrics = sorted(
+            node.name
+            for node in metric_nodes
+            if node.current.status == NodeStatus.INVALID
+        )
+        if not invalid_metrics:
+            return []
+        return [
+            DJError(
+                code=ErrorCode.INVALID_CUBE,
+                message=(
+                    f"One or more metrics are INVALID for cube "
+                    f"{cube_spec.rendered_name}: {', '.join(invalid_metrics)}"
+                ),
+            ),
+        ]
+
     def _validate_single_cube(
         self,
         cube_spec: CubeSpec,
@@ -4372,28 +4396,13 @@ class DeploymentOrchestrator:
 
         # Collect errors but continue building validation data so the cube
         # revision preserves its metrics/dimensions even when INVALID.
-        early_errors: list[DJError] = []
+        early_errors = self._invalid_cube_metric_errors(cube_spec, cube_metric_nodes)
 
         # Check for INVALID metric nodes — filter them out for column
         # extraction but keep track of the error.
-        invalid_metrics = [
-            m for m in cube_metric_nodes if m.current.status == NodeStatus.INVALID
-        ]
         valid_metric_nodes = [
             m for m in cube_metric_nodes if m.current.status != NodeStatus.INVALID
         ]
-        if invalid_metrics:
-            early_errors.append(
-                DJError(
-                    code=ErrorCode.INVALID_CUBE,
-                    message=(
-                        f"One or more metrics are INVALID for cube "
-                        f"{cube_spec.rendered_name}: "
-                        + ", ".join(m.name for m in invalid_metrics)
-                    ),
-                ),
-            )
-
         # Extract metric columns and catalogs from valid metrics only
         metric_columns = [
             node.current.columns[0]
@@ -4592,6 +4601,8 @@ class DeploymentOrchestrator:
         needed by _create_cube_node_revision_from_validation_data (type, display_name,
         attributes, attribute_type_id) are set on the in-session Column objects.
         validate_shared_dimensions is skipped because the source cube was already valid.
+        Metric validity is checked again because earlier copy levels can invalidate
+        metrics that were valid in the source namespace.
         """
         cube_metric_nodes = [
             self.registry.nodes[m]
@@ -4636,11 +4647,14 @@ class DeploymentOrchestrator:
         catalogs = [m.current.catalog for m in cube_metric_nodes if m.current]
         catalog = catalogs[0] if catalogs else None
 
+        errors = self._invalid_cube_metric_errors(cube_spec, cube_metric_nodes)
         return NodeValidationResult(
             spec=cube_spec,
-            status=cube_spec._source_status or NodeStatus.VALID,
+            status=NodeStatus.INVALID
+            if errors
+            else cube_spec._source_status or NodeStatus.VALID,
             inferred_columns=cube_spec.rendered_columns,
-            errors=[],
+            errors=errors,
             dependencies=[],
             _cube_validation_data=CubeValidationData(
                 metric_columns=metric_columns,
@@ -4658,6 +4672,8 @@ class DeploymentOrchestrator:
         validation_results: list[NodeValidationResult],
     ) -> tuple[list[Node], list[NodeRevision], list[DeploymentResult]]:
         """Create cube nodes and revisions from validation results without re-validation"""
+        if not self.dry_run:
+            require_valid_published_nodes(validation_results)
         nodes, revisions = [], []
         deployment_results = []
         await self._lock_versions(
@@ -5677,28 +5693,16 @@ class DeploymentOrchestrator:
                 )
 
         with timer.phase("    nodes: validate") as p:
-            if is_copy:
-                validation_results = [
-                    NodeValidationResult(
-                        spec=spec,
-                        status=spec._source_status or NodeStatus.VALID,
-                        inferred_columns=spec.columns or [],
-                        errors=[],
-                        dependencies=node_graph.get(spec.rendered_name, []),
-                    )
-                    for spec in node_specs
-                ]
-            else:
-                validation_results = await bulk_validate_node_data(
-                    node_specs,
-                    node_graph,
-                    self.session,
-                    dependency_nodes=dependency_nodes,
-                    deployment_namespace=self.deployment_spec.namespace,
-                    deployment_link_targets=self._deployment_link_targets(),
-                    deployment_link_roles=self._deployment_link_roles,
-                    deployment_links=self._deployment_links,
-                )
+            validation_results = await bulk_validate_node_data(
+                node_specs,
+                node_graph,
+                self.session,
+                dependency_nodes=dependency_nodes,
+                deployment_namespace=self.deployment_spec.namespace,
+                deployment_link_targets=self._deployment_link_targets(),
+                deployment_link_roles=self._deployment_link_roles,
+                deployment_links=self._deployment_links,
+            )
             p.append(f"{len(validation_results)} results")
 
         with timer.phase("    nodes: create ORM objects") as p:
@@ -5803,6 +5807,8 @@ class DeploymentOrchestrator:
         dependency_nodes: dict[str, Node],
         node_graph: dict[str, list[str]],
     ) -> tuple[list[Node], list[NodeRevision], list[DeploymentResult]]:
+        if not self.dry_run:
+            require_valid_published_nodes(validation_results)
         nodes, revisions = [], []
         deployment_results = []
         await self._lock_versions(

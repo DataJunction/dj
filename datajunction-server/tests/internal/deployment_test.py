@@ -28,6 +28,7 @@ from datajunction_server.internal.deployment.utils import (
     topological_levels,
 )
 from datajunction_server.models.deployment import (
+    ColumnSpec,
     CubeSpec,
     DeploymentResult,
     DimensionSpec,
@@ -37,6 +38,7 @@ from datajunction_server.models.deployment import (
     TransformSpec,
 )
 from datajunction_server.models.node import (
+    NodeStatus,
     NodeType,
 )
 from datajunction_server.models.node_type import NodeType
@@ -613,6 +615,7 @@ async def test_catalog_not_shadowed_by_virtual_catalog_parent(
         node=shared_dim_node,
         name=shared_dim_node.name,
         type=NodeType.DIMENSION,
+        status=NodeStatus.VALID,
         catalog_id=virtual_catalog.id,
         version="v1.0",
         columns=[Column(name="window_days", type=IntegerType(), order=0)],
@@ -713,6 +716,7 @@ async def test_copy_fast_path_taken_for_empty_namespace(
         name="transforms.revenue",
         query="SELECT amount FROM prod.facts.sales",
         mode="published",
+        columns=[ColumnSpec(name="amount", type="int")],
     )
     transform_spec._skip_validation = True
 
@@ -775,6 +779,7 @@ async def test_copy_fast_path_skipped_when_namespace_not_empty(
         name="new_node",
         query="SELECT 1 AS x",
         mode="published",
+        columns=[ColumnSpec(name="x", type="int")],
     )
     transform_spec._skip_validation = True
 
