@@ -38,7 +38,7 @@ from datajunction_server.internal.deployment.utils import (
     extract_dimension_attribute_nodes,
 )
 from datajunction_server.internal.validation import (
-    relational_metric_parent_error,
+    parent_validation_errors,
     filter_requirement_attributes,
     filter_requirement_errors,
     derived_metric_fixed_grain_error,
@@ -589,34 +589,17 @@ class NodeSpecBulkValidator:
     def _validate_parents(self, results: list[NodeValidationResult]) -> None:
         """Check structural dependencies for parsed and copied definitions alike."""
         for result in results:
-            error = relational_metric_parent_error(
+            errors = parent_validation_errors(
                 result.spec.rendered_name,
                 result.spec.node_type,
                 (
-                    (name, self.context.dependency_nodes[name].type)
+                    self.context.dependency_nodes[name].current
                     for name in result.dependencies
                     if name in self.context.dependency_nodes
                 ),
             )
-            if error:
-                result.errors.append(error)
-                result.status = NodeStatus.INVALID
-
-            invalid_parents = sorted(
-                name
-                for name in result.dependencies
-                if name in self.context.dependency_nodes
-                and self.context.dependency_nodes[name].type != NodeType.SOURCE
-                and self.context.dependency_nodes[name].current.status
-                == NodeStatus.INVALID
-            )
-            if invalid_parents:
-                result.errors.append(
-                    DJError(
-                        code=ErrorCode.INVALID_PARENT,
-                        message=f"References invalid parent node(s) {', '.join(invalid_parents)}",
-                    ),
-                )
+            result.errors.extend(errors)
+            if errors:
                 result.status = NodeStatus.INVALID
 
     def _validate_without_parsing(self, spec: NodeSpec) -> NodeValidationResult:

@@ -1,18 +1,24 @@
 """Metric outputs cannot serve as relational inputs to transforms or dimensions."""
 
 import uuid
+from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import select
 
-from datajunction_server.database.node import Node
-from datajunction_server.errors import DJInvalidDeploymentConfig, ErrorCode
+from datajunction_server.database.node import Node, NodeRevision
+from datajunction_server.errors import DJError, DJInvalidDeploymentConfig, ErrorCode
 from datajunction_server.internal.deployment.orchestrator import DeploymentOrchestrator
 from datajunction_server.internal.deployment.utils import DeploymentContext
 from datajunction_server.internal.deployment.validation import (
+    NodeSpecBulkValidator,
+    NodeValidationResult,
+    ValidationContext,
     bulk_validate_node_data,
 )
 from datajunction_server.internal.validation import (
+    NodeValidator,
+    parent_validation_errors,
     relational_metric_parent_error,
     validate_node_data,
     validate_node_data_v2,
@@ -29,6 +35,126 @@ from datajunction_server.models.node import NodeRevisionBase, NodeStatus, NodeTy
 
 METRIC = "default.num_repair_orders"
 SPECS = [TransformSpec, DimensionSpec]
+
+
+@pytest.mark.parametrize(
+    "node_type,parents,expected",
+    [
+        (NodeType.TRANSFORM, [], []),
+        (
+            NodeType.TRANSFORM,
+            [("test.parent", NodeType.SOURCE, NodeStatus.INVALID)],
+            [],
+        ),
+        (
+            NodeType.TRANSFORM,
+            [("test.parent", NodeType.TRANSFORM, NodeStatus.INVALID)],
+            ["References invalid parent node(s) test.parent"],
+        ),
+        (
+            NodeType.TRANSFORM,
+            [("test.parent", NodeType.DIMENSION, NodeStatus.INVALID)],
+            ["References invalid parent node(s) test.parent"],
+        ),
+        (
+            NodeType.METRIC,
+            [("test.parent", NodeType.METRIC, NodeStatus.VALID)],
+            [],
+        ),
+        (
+            NodeType.METRIC,
+            [("test.parent", NodeType.METRIC, NodeStatus.INVALID)],
+            ["References invalid parent node(s) test.parent"],
+        ),
+        (
+            NodeType.DIMENSION,
+            [("test.parent", NodeType.METRIC, NodeStatus.VALID)],
+            [
+                "Dimension node 'test.child' cannot read metric nodes: test.parent. "
+                "Read from source, transform, or dimension nodes instead.",
+            ],
+        ),
+        (
+            NodeType.TRANSFORM,
+            [
+                ("test.z", NodeType.TRANSFORM, NodeStatus.INVALID),
+                ("test.source", NodeType.SOURCE, NodeStatus.INVALID),
+                ("test.a", NodeType.METRIC, NodeStatus.INVALID),
+                ("test.z", NodeType.TRANSFORM, NodeStatus.INVALID),
+            ],
+            [
+                "Transform node 'test.child' cannot read metric nodes: test.a. "
+                "Read from source, transform, or dimension nodes instead.",
+                "References invalid parent node(s) test.a, test.z",
+            ],
+        ),
+    ],
+    ids=[
+        "empty",
+        "invalid-source",
+        "invalid-transform",
+        "invalid-dimension",
+        "valid-metric",
+        "invalid-metric",
+        "metric-input",
+        "combined-errors",
+    ],
+)
+@pytest.mark.parametrize("initial_status", [NodeStatus.VALID, NodeStatus.INVALID])
+def test_parent_validation_agrees_across_authoring_and_deployments(
+    node_type,
+    parents,
+    expected,
+    initial_status,
+):
+    """Both callers preserve prior failures and report the same parent diagnostics."""
+    revisions = [
+        NodeRevision(name=name, type=kind, status=status)
+        for name, kind, status in parents
+    ]
+    errors = parent_validation_errors("test.child", node_type, iter(revisions))
+    assert [error.message for error in errors] == expected
+    assert all(error.code == ErrorCode.INVALID_PARENT for error in errors)
+
+    prior_errors = (
+        [DJError(code=ErrorCode.TYPE_INFERENCE, message="Existing error")]
+        if initial_status == NodeStatus.INVALID
+        else []
+    )
+    authoring = NodeValidator(
+        status=initial_status,
+        errors=list(prior_errors),
+        dependencies_map={revision: [] for revision in revisions},
+    )
+    authoring.validate_parents(NodeRevisionBase(name="test.child", type=node_type))
+
+    nodes = {}
+    for revision in revisions:
+        node = Node(name=revision.name, type=revision.type)
+        node.current = revision
+        nodes[node.name] = node
+    context = ValidationContext(session=Mock(), node_graph={}, dependency_nodes=nodes)
+    spec_type = {
+        NodeType.TRANSFORM: TransformSpec,
+        NodeType.DIMENSION: DimensionSpec,
+        NodeType.METRIC: MetricSpec,
+    }[node_type]
+    result = NodeValidationResult(
+        spec=spec_type(name="test.child", query="SELECT 1"),
+        status=initial_status,
+        inferred_columns=[],
+        errors=list(prior_errors),
+        dependencies=[revision.name for revision in revisions],
+    )
+    NodeSpecBulkValidator(context)._validate_parents([result])
+
+    assert authoring.errors == result.errors == prior_errors + errors
+    assert (
+        authoring.status
+        == result.status
+        == (NodeStatus.INVALID if expected else initial_status)
+    )
+    context.session.execute.assert_not_called()
 
 
 def test_metric_parent_error_is_deterministic():
