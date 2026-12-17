@@ -259,19 +259,13 @@ def test_configured_graph_preserves_known_reaggregate_and_marks_missing_metric()
     assert graph.nodes["ns.total"].full.digest
 
 
-def test_discovery_follows_derived_metrics_and_failed_formula_is_unknown(monkeypatch):
+def test_failed_derived_formula_is_unknown(monkeypatch):
     nodes = specs()
     nodes["ns.base"] = MetricSpec(
         name="ns.base",
         query="SELECT SUM(amount) FROM ns.fact",
     )
     nodes["ns.derived"] = MetricSpec(name="ns.derived", query="SELECT ns.base / 2")
-    nodes["ns.reader"] = TransformSpec(
-        name="ns.reader",
-        query="SELECT ns.derived FROM ns.derived",
-    )
-    assert evaluate(nodes).nodes["ns.reader"].full.digest
-
     nodes["ns.derived_cube"] = CubeSpec(name="ns.derived_cube", metrics=["ns.derived"])
     monkeypatch.setattr(configured, "_opaque_query_tokens", _parse_error)
     assert evaluate(nodes).nodes["ns.derived_cube"].full.digest is None
@@ -286,7 +280,7 @@ def test_formula_graph_missing_rendered_name_stays_unknown():
 
 
 @pytest.mark.parametrize("invalid", ["ns.reader", "ns.total"])
-def test_invalid_sql_does_not_stop_metric_discovery(invalid):
+def test_invalid_sql_in_reader_or_metric_stays_unknown(invalid):
     nodes = specs()
     nodes["ns.reader"] = TransformSpec(
         name="ns.reader",

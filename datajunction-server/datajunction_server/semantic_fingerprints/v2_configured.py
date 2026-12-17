@@ -521,44 +521,8 @@ async def compute_configured_v2_fingerprints(
     """Fingerprint configured metric dependencies and matching join roles."""
     specs = snapshot._specs
     selected = set(targets) if targets is not None else set(specs)
-    metric_relations = set()
-    for spec in specs.values():
-        if not isinstance(spec, (TransformSpec, DimensionSpec)):
-            continue
-        try:
-            query = spec.query_ast
-            for table in query.find_all(ast.Table) if query is not None else ():
-                parent = _resolved_node(table.identifier(quotes=False), specs)
-                if parent and isinstance(specs[parent], MetricSpec):
-                    metric_relations.add(parent)
-        except _PARSE_ERRORS:
-            continue
-    pending = deque(sorted(metric_relations))
-    while pending:
-        metric_name = pending.popleft()
-        provider_metric = cast(MetricSpec, specs[metric_name])
-        try:
-            query = provider_metric.query_ast
-            references = (
-                [
-                    item.identifier(quotes=False)
-                    for kind in (ast.Table, ast.Column)
-                    for item in query.find_all(kind)
-                ]
-                if query is not None
-                else []
-            )
-        except _PARSE_ERRORS:
-            continue
-        for reference in references:
-            parent = _resolved_node(reference, specs)
-            if (
-                parent
-                and isinstance(specs[parent], MetricSpec)
-                and parent not in metric_relations
-            ):
-                metric_relations.add(parent)
-                pending.append(parent)
+    # Intrinsic formulas never depend on readers. Configured contracts are
+    # applied below through each consumer's demand context.
     formula_specs = {}
     unavailable: set[str] = set()
     for name, spec in specs.items():
@@ -573,7 +537,7 @@ async def compute_configured_v2_fingerprints(
                 },
                 deep=False,
             )
-            if isinstance(spec, MetricSpec) and name not in metric_relations
+            if isinstance(spec, MetricSpec)
             else spec
         )
     formula_graph = await compute_v2_fingerprints(

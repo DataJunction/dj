@@ -828,20 +828,6 @@ def test_metric_expression_dimension_uses_planner_any_role_lookup():
     assert compare(before, after, "ns.total") == "changed"
 
 
-def test_transform_reading_metric_retains_its_metric_contract():
-    nodes = _contextual(specs())
-    nodes["ns.metric_rows"] = TransformSpec(
-        name="ns.metric_rows",
-        query="SELECT ns_DOT_total AS amount FROM ns.total",
-        columns=[ColumnSpec(name="amount", type="double")],
-    )
-    before = evaluate(nodes)
-    assert before.nodes["ns.metric_rows"].full.digest
-    nodes["ns.total"].required_dimensions = ["ns.country.id"]
-    after = evaluate(nodes)
-    assert compare(before, after, "ns.metric_rows") == "changed"
-
-
 def test_opaque_node_link_order_does_not_change_fingerprints():
     nodes = specs()
     nodes["ns.project"] = TransformSpec(

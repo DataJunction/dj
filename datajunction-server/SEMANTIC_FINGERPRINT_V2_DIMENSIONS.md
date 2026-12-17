@@ -12,6 +12,10 @@ matching the planner. Context includes join predicates, typed
 defaults, join input values/types, and dimension contracts. Evaluation uses
 no planner adapter, selected-path tracing, or synthetic ORM objects.
 
+Intrinsic metric formulas do not depend on downstream readers. Relational reads
+from metrics are unsupported, and neither invalid drafts nor legacy readers
+change which metric contracts are included in the intrinsic formula graph.
+
 This policy accepts extra invalidation. Adding an alternative link with the same
 role can change a configured consumer. Unrelated scalar outputs can remain
 independent because context does not automatically include the fact provider's
