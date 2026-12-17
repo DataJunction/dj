@@ -1182,6 +1182,7 @@ class Node(Base):
         search: str | None = None,
         order_by: MappedColumn | None = None,
         custom_metadata_filters: list[CustomMetadataFilter] | None = None,
+        default_branch_only: bool = False,
     ):
         """
         Build a select statement for Node rows with all listed filters applied.
@@ -1256,7 +1257,7 @@ class Node(Base):
             )
 
         search_score_expr = None
-        if search:
+        if search or default_branch_only:
             from datajunction_server.database.namespace import NodeNamespace
 
             ns_alias = aliased(NodeNamespace)
@@ -1268,7 +1269,14 @@ class Node(Base):
                 parent_ns_alias,
                 ns_alias.parent_namespace == parent_ns_alias.namespace,
             )
+            if default_branch_only:
+                # Drop copies of nodes that live on non-default git branches.
+                # Namespaces that are not repo-backed still pass.
+                statement = statement.where(
+                    _on_main_branch(ns_alias, parent_ns_alias),
+                )
 
+        if search:
             short_query = len(search) < _SEARCH_MIN_FUZZY_LENGTH
             if short_query:
                 # Single-char queries fall back to prefix match; trigram
@@ -1511,6 +1519,7 @@ class Node(Base):
         search: str | None = None,
         custom_metadata_filters: list[CustomMetadataFilter] | None = None,
         rank_search: bool = True,
+        default_branch_only: bool = False,
     ) -> list[Node]:
         """
         Finds a list of nodes by prefix. A ``search`` ranks the first page by
@@ -1545,6 +1554,7 @@ class Node(Base):
             search=search,
             order_by=order_by,
             custom_metadata_filters=custom_metadata_filters,
+            default_branch_only=default_branch_only,
         )
         if statement is None:
             return []
@@ -1615,6 +1625,7 @@ class Node(Base):
         orphaned_dimension: bool = False,
         search: str | None = None,
         custom_metadata_filters: list[CustomMetadataFilter] | None = None,
+        default_branch_only: bool = False,
     ) -> int:
         """
         Count nodes that match the same filters as ``find_by``, ignoring
@@ -1639,6 +1650,7 @@ class Node(Base):
             orphaned_dimension=orphaned_dimension,
             search=search,
             custom_metadata_filters=custom_metadata_filters,
+            default_branch_only=default_branch_only,
         )
         if statement is None:
             return 0

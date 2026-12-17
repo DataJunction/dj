@@ -3332,6 +3332,108 @@ async def test_find_nodes_with_search_main_branch_boost(
 
 
 @pytest.mark.asyncio
+async def test_find_nodes_paginated_default_branch_only(
+    search_with_branch_namespaces: AsyncClient,
+) -> None:
+    """
+    ``defaultBranchOnly`` drops feature-branch copies of a node and keeps the
+    default-branch one, and ``totalCount`` agrees with the filtered rows.
+    """
+    query = """
+    query Branches($defaultBranchOnly: Boolean!) {
+        findNodesPaginated(
+            namespace: "search_demo",
+            defaultBranchOnly: $defaultBranchOnly,
+            limit: 50,
+        ) {
+            edges { node { name } }
+            totalCount
+        }
+    }
+    """
+    unfiltered = await search_with_branch_namespaces.post(
+        "/graphql",
+        json={"query": query, "variables": {"defaultBranchOnly": False}},
+    )
+    assert unfiltered.status_code == 200
+    unfiltered_data = unfiltered.json()["data"]["findNodesPaginated"]
+    assert {edge["node"]["name"] for edge in unfiltered_data["edges"]} == {
+        "search_demo.main.revenue_boost",
+        "search_demo.feature.revenue_boost",
+    }
+
+    filtered = await search_with_branch_namespaces.post(
+        "/graphql",
+        json={"query": query, "variables": {"defaultBranchOnly": True}},
+    )
+    assert filtered.status_code == 200
+    filtered_data = filtered.json()["data"]["findNodesPaginated"]
+    assert [edge["node"]["name"] for edge in filtered_data["edges"]] == [
+        "search_demo.main.revenue_boost",
+    ]
+    assert filtered_data["totalCount"] == 1
+
+
+@pytest.mark.asyncio
+async def test_find_nodes_paginated_default_branch_only_keeps_non_git_nodes(
+    search_with_branch_namespaces: AsyncClient,
+) -> None:
+    """
+    Nodes in namespaces that are not repo-backed are unaffected by
+    ``defaultBranchOnly``.
+    """
+    query = """
+    query NonGit($defaultBranchOnly: Boolean!) {
+        findNodesPaginated(
+            namespace: "default",
+            defaultBranchOnly: $defaultBranchOnly,
+            limit: 1000,
+        ) {
+            edges { node { name } }
+        }
+    }
+    """
+    names_by_flag: dict[bool, set[str]] = {}
+    for default_branch_only in (False, True):
+        response = await search_with_branch_namespaces.post(
+            "/graphql",
+            json={
+                "query": query,
+                "variables": {"defaultBranchOnly": default_branch_only},
+            },
+        )
+        assert response.status_code == 200
+        edges = response.json()["data"]["findNodesPaginated"]["edges"]
+        names_by_flag[default_branch_only] = {edge["node"]["name"] for edge in edges}
+    assert names_by_flag[True]
+    assert names_by_flag[True] == names_by_flag[False]
+
+
+@pytest.mark.asyncio
+async def test_find_nodes_default_branch_only_with_search(
+    search_with_branch_namespaces: AsyncClient,
+) -> None:
+    """
+    ``defaultBranchOnly`` composes with ``search`` on the unpaginated query.
+    """
+    query = """
+    query Search($q: String!) {
+        findNodes(search: $q, nodeTypes: [METRIC], defaultBranchOnly: true) {
+            name
+        }
+    }
+    """
+    response = await search_with_branch_namespaces.post(
+        "/graphql",
+        json={"query": query, "variables": {"q": "revenue_boost"}},
+    )
+    assert response.status_code == 200
+    names = [node["name"] for node in response.json()["data"]["findNodes"]]
+    assert "search_demo.main.revenue_boost" in names
+    assert "search_demo.feature.revenue_boost" not in names
+
+
+@pytest.mark.asyncio
 async def test_find_nodes_paginated_with_search(
     client_with_roads: AsyncClient,
 ) -> None:
