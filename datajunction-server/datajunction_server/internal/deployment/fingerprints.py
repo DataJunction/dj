@@ -931,9 +931,7 @@ async def build_deployment_fingerprints(
             (proposed_graph_specs, _proposed_closure_names),
         ):
             for name in closure_names:
-                candidate_spec = specs.get(name)
-                if candidate_spec is None:
-                    continue
+                candidate_spec = specs[name]
                 try:
                     unresolved.update(_v2_context_candidates(candidate_spec))
                 except (DJParseException, TypeError, ValueError) as exc:

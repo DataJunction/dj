@@ -849,7 +849,8 @@ def _revalidate_single_node(
     pre_parsed_query: ast.Query | None = None,
     dimension_nodes: dict[str, Node] | None = None,
     reachable_dimensions: dict[str, set[str]] | None = None,
-    proposed_columns: dict[str, list[ColumnSpec]] | None = None,
+    *,
+    proposed_columns: dict[str, list[ColumnSpec]],
 ) -> DownstreamImpact:
     """Revalidate a single downstream node using validate_node_query.
 
@@ -941,13 +942,12 @@ def _revalidate_single_node(
         )
 
     new_columns = validation.output_columns
-    if proposed_columns is not None:
-        from datajunction_server.models.deployment import ColumnSpec
+    from datajunction_server.models.deployment import ColumnSpec
 
-        proposed_columns[impact.name] = [
-            ColumnSpec(name=name, type=str(column_type))
-            for name, column_type in new_columns
-        ]
+    proposed_columns[impact.name] = [
+        ColumnSpec(name=name, type=str(column_type))
+        for name, column_type in new_columns
+    ]
 
     # Compare old columns with new
     old_columns = [(col.name, col.type) for col in (node.current.columns or [])]

@@ -676,9 +676,12 @@ def test_v2_inferred_query_columns_preserve_only_proposed_partition():
     assert inferred_source[0].partition == source_partition
 
 
-def test_resolved_proposed_specs_reuses_existing_object_for_unchanged_names():
+@pytest.mark.parametrize("version", [1, 2])
+def test_resolved_proposed_specs_reuses_existing_object_for_unchanged_names(version):
     """Unchanged names reuse the existing object; changed ones don't."""
-    unchanged = transform_spec("unchanged", "SELECT * FROM ${prefix}orders")
+    unchanged = transform_spec("unchanged", "SELECT * FROM ${prefix}orders").model_copy(
+        update={"columns": [ColumnSpec(name="id", type="int")]},
+    )
     other = transform_spec("other", "SELECT 1")
     resubmitted_unchanged = unchanged.model_copy(deep=True)
     resubmitted_other = other.model_copy(update={"query": "SELECT 2"})
@@ -688,9 +691,14 @@ def test_resolved_proposed_specs_reuses_existing_object_for_unchanged_names():
         [resubmitted_unchanged, resubmitted_other],
         set(),
         {unchanged.rendered_name},
+        proposed_inferred_columns={
+            unchanged.rendered_name: [ColumnSpec(name="id", type="string")],
+        },
+        version=version,
     )
 
     assert resolved[unchanged.rendered_name] is unchanged
+    assert resolved[unchanged.rendered_name].columns[0].type == "int"
     assert resolved[other.rendered_name] is resubmitted_other
 
 
@@ -946,6 +954,139 @@ async def test_v2_failed_downstream_schema_has_no_proposed_fingerprint():
     comparison = result.comparisons[transform.rendered_name]
     assert comparison.status == "indeterminate"
     assert comparison.reasons == ["proposed_schema_unavailable"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state, reasons",
+    [
+        ("created", ["missing_current_fingerprint"]),
+        ("deleted", ["missing_proposed_fingerprint"]),
+        ("absent", ["missing_current_fingerprint", "missing_proposed_fingerprint"]),
+    ],
+)
+async def test_v2_comparison_with_missing_snapshot_is_indeterminate(state, reasons):
+    source = source_spec("source", columns=[ColumnSpec(name="id", type="int")])
+    with patch(
+        "datajunction_server.internal.deployment.fingerprints.Node.get_by_names",
+        AsyncMock(return_value=[]),
+    ):
+        result = await build_deployment_fingerprints(
+            MagicMock(),
+            spec_map(source) if state == "deleted" else {},
+            [source] if state == "created" else [],
+            [source] if state == "deleted" else [],
+            version=2,
+            comparison_target_names=[source.rendered_name],
+        )
+
+    comparison = result.comparisons[source.rendered_name]
+    assert comparison.status == "indeterminate"
+    assert comparison.precision == "unknown"
+    assert comparison.reasons == reasons
+
+
+@pytest.mark.asyncio
+async def test_v2_loaded_targets_use_separate_current_and_validated_schemas():
+    from datajunction_server.semantic_fingerprints.v2 import SemanticGraphSnapshot
+    from datajunction_server.semantic_fingerprints.v2_configured import (
+        compute_configured_v2_fingerprints,
+    )
+
+    old_columns = [ColumnSpec(name="id", type="int")]
+    new_columns = [ColumnSpec(name="id", type="bigint")]
+    source = source_spec("source", columns=old_columns)
+    proposed_source = source.model_copy(update={"columns": new_columns})
+    # Impact propagation has already updated this ORM export's output types.
+    transform = transform_spec(
+        "transform",
+        "SELECT id FROM ${prefix}source",
+    ).model_copy(
+        update={"columns": new_columns},
+    )
+    metric = MetricSpec(
+        namespace="ns",
+        name="total",
+        query="SELECT SUM(id) FROM ${prefix}source",
+    )
+    cube = CubeSpec(namespace="ns", name="cube", metrics=[metric.rendered_name])
+    untouched = source_spec("untouched", columns=old_columns)
+    targets = spec_map(transform, cube, untouched)
+    original = {name: spec.model_dump() for name, spec in targets.items()}
+    target_nodes = []
+    for spec in targets.values():
+        node = MagicMock()
+        node.to_spec = AsyncMock(return_value=spec)
+        target_nodes.append(node)
+
+    with patch(
+        "datajunction_server.internal.deployment.fingerprints.Node.get_by_names",
+        AsyncMock(return_value=target_nodes),
+    ) as load:
+        result = await build_deployment_fingerprints(
+            MagicMock(),
+            spec_map(source, metric),
+            [proposed_source],
+            [],
+            version=2,
+            comparison_target_names=targets,
+            current_target_columns={
+                transform.rendered_name: old_columns,
+                cube.rendered_name: old_columns,
+            },
+            proposed_inferred_columns={
+                transform.rendered_name: new_columns,
+                cube.rendered_name: new_columns,
+            },
+        )
+
+    load.assert_awaited_once()
+    assert load.await_args.args[1] == sorted(targets)
+    current_transform = transform.model_copy(update={"columns": old_columns})
+    current = await compute_configured_v2_fingerprints(
+        SemanticGraphSnapshot(
+            spec_map(source, metric, current_transform, cube, untouched),
+        ),
+    )
+    proposed = await compute_configured_v2_fingerprints(
+        SemanticGraphSnapshot(
+            spec_map(proposed_source, metric, transform, cube, untouched),
+        ),
+    )
+    for name in targets:
+        assert result.current[name] == current.nodes[name].full.fingerprint
+        assert result.proposed[name] == proposed.nodes[name].full.fingerprint
+        assert result.comparisons[name].status == (
+            "unchanged" if name == untouched.rendered_name else "changed"
+        )
+    assert {name: spec.model_dump() for name, spec in targets.items()} == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deleted", [False, True])
+async def test_v2_context_extraction_failure_preserves_result_and_controls_logging(
+    deleted,
+    caplog,
+):
+    source = source_spec("source", columns=[ColumnSpec(name="id", type="int")])
+    with patch(
+        "datajunction_server.internal.deployment.fingerprints._v2_context_candidates",
+        side_effect=ValueError("unavailable context"),
+    ):
+        result = await build_deployment_fingerprints(
+            MagicMock(),
+            spec_map(source),
+            [] if deleted else [source],
+            [source] if deleted else [],
+            version=2,
+        )
+
+    if deleted:
+        assert isinstance(result.current[source.rendered_name], SemanticFingerprint)
+        assert result.proposed == {}
+    else:
+        assert isinstance(result.proposed[source.rendered_name], SemanticFingerprint)
+    assert ("Semantic context extraction failed" in caplog.text) is not deleted
 
 
 @pytest.mark.asyncio

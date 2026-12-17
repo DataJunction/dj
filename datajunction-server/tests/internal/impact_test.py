@@ -1822,6 +1822,51 @@ async def test_impact_owners_are_eager_loaded_no_n_plus_one(
 
 
 @pytest.mark.asyncio
+async def test_derived_metric_in_multisegment_namespace_keeps_validated_schema(
+    session,
+    current_user: User,
+):
+    """A qualified metric reference is not a dimension reached from its parent."""
+    session.add(NodeNamespace(namespace="ns.team"))
+    source, source_rev = _make_node(
+        "ns.team.source",
+        NodeType.SOURCE,
+        NodeStatus.VALID,
+        current_user.id,
+        columns=[("amount", DoubleType())],
+    )
+    base, base_rev = _make_node(
+        "ns.team.total",
+        NodeType.METRIC,
+        NodeStatus.VALID,
+        current_user.id,
+        query="SELECT SUM(amount) FROM ns.team.source",
+        columns=[("total", DoubleType())],
+    )
+    derived, derived_rev = _make_node(
+        "ns.team.doubled",
+        NodeType.METRIC,
+        NodeStatus.VALID,
+        current_user.id,
+        query="SELECT ns.team.total * 2",
+        columns=[("doubled", DoubleType())],
+    )
+    await _persist(session, source, source_rev, base, base_rev, derived, derived_rev)
+    await _persist(session, _link(source, base_rev), _link(base, derived_rev))
+
+    propagation = await propagate_impact(session, "ns.team", {source.name})
+
+    assert {impact.name: impact.predicted_status for impact in propagation.impacts} == {
+        base.name: NodeStatus.VALID,
+        derived.name: NodeStatus.VALID,
+    }
+    assert [column.type for column in propagation.proposed_columns[derived.name]] == [
+        "double",
+    ]
+    assert propagation.unknown_proposed_columns == set()
+
+
+@pytest.mark.asyncio
 async def test_reusable_metric_query_is_unchanged_by_revalidation(
     session,
     current_user: User,
