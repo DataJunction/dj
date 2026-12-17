@@ -1085,15 +1085,24 @@ def query_service_client(
     yield qs_client
 
 
-@pytest.fixture
-def session_factory(func__postgres_container) -> Awaitable[AsyncSession]:
+@pytest_asyncio.fixture
+async def session_factory(
+    func__postgres_container,
+) -> AsyncGenerator[Awaitable[AsyncSession], None]:
     """
     Function-scoped session factory using the shared function-scoped database.
 
-    Its pooled engine belongs to the test's event loop, so the clients that
-    take this fixture dispose it on teardown.
+    Its pooled engine belongs to the test's event loop, so this fixture disposes
+    it on teardown, before the database is dropped.
     """
-    return create_session_factory(func__postgres_container, POOL)
+    # create_session_factory runs its own event loop, so keep it off this one.
+    factory = await asyncio.to_thread(
+        create_session_factory,
+        func__postgres_container,
+        POOL,
+    )
+    yield factory
+    await factory.engine.dispose()  # type: ignore[attr-defined]
 
 
 @pytest.fixture(scope="module")
@@ -1194,7 +1203,6 @@ async def client(
             yield test_client
 
     app.dependency_overrides.clear()
-    await session_factory.engine.dispose()
 
 
 async def post_and_raise_if_error(client: AsyncClient, endpoint: str, json: dict):
@@ -1486,7 +1494,6 @@ async def client_qs(
                 yield test_client
 
         app.dependency_overrides.clear()
-        await session_factory.engine.dispose()
 
 
 @pytest_asyncio.fixture
