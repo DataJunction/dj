@@ -55,6 +55,8 @@ async def common_dimensions(
             .all()
         )
         dimensions = await get_common_dimensions(dims_session, dims_nodes)  # type: ignore
+        # Drop the partly loaded nodes so nested fields load them in full
+        dims_session.expunge_all()
 
         result = [
             DimensionAttribute(  # type: ignore

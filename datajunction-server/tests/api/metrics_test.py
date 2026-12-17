@@ -2159,3 +2159,36 @@ async def test_graphql_common_dimensions_counts_every_node(
         *new_metrics,
     ) == [name for name, _ in V3_PARTIAL_OVERLAP]
     assert await _graphql_common_dimensions(client) == []
+
+
+@pytest.mark.asyncio
+async def test_graphql_common_dimensions_nested_node_fields(
+    module__client_with_build_v3: AsyncClient,
+) -> None:
+    """
+    A requested dimension node keeps its creator and tags when it is also the
+    node behind a returned dimension.
+    """
+    response = await module__client_with_build_v3.post(
+        "/graphql",
+        json={
+            "query": """
+            query {
+              commonDimensions(nodes: ["v3.date"]) {
+                name
+                dimensionNode { name createdBy { username } tags { name } }
+              }
+            }
+            """,
+        },
+    )
+    body = response.json()
+    assert "errors" not in body, body
+    assert body["data"]["commonDimensions"][0] == {
+        "name": "v3.date.date_id",
+        "dimensionNode": {
+            "name": "v3.date",
+            "createdBy": {"username": "dj"},
+            "tags": [],
+        },
+    }
