@@ -183,6 +183,66 @@ def test_extra_validation() -> None:
     )
     node_revision.extra_validation()
 
+    # A double-quoted name is a string literal in Spark SQL, not a column (DJ-31).
+    node = Node(name="A", type=NodeType.METRIC, current_version="1")
+    node_revision = NodeRevision(
+        name=node.name,
+        type=node.type,
+        node=node,
+        version="1",
+        query='SELECT SUM("amount") / COUNT(*) FROM repair_orders',
+    )
+    with pytest.raises(Exception) as excinfo:
+        node_revision.extra_validation()
+    assert str(excinfo.value) == (
+        "Metric A has an invalid query: `SUM` aggregates the string literal "
+        '"amount", not a column. DJ parses double quotes as a string literal. '
+        "To use a column, remove the quotes or use backticks."
+    )
+
+    node = Node(name="A", type=NodeType.METRIC, current_version="1")
+    node_revision = NodeRevision(
+        name=node.name,
+        type=node.type,
+        node=node,
+        version="1",
+        query="SELECT MAX('label') FROM repair_orders",
+    )
+    with pytest.raises(Exception) as excinfo:
+        node_revision.extra_validation()
+    assert str(excinfo.value) == (
+        "Metric A has an invalid query: `MAX` aggregates the string literal "
+        "'label', not a column."
+    )
+
+    # A string literal in a later argument (a separator, a key) is allowed.
+    node = Node(name="A", type=NodeType.METRIC, current_version="1")
+    node_revision = NodeRevision(
+        name=node.name,
+        type=node.type,
+        node=node,
+        version="1",
+        query="SELECT MAX_BY(repair_order_id, 'x') FROM repair_orders",
+    )
+    node_revision.extra_validation()
+
+    # DISTINCT over two arguments: DJ would keep only the first one (DJ-30).
+    node = Node(name="A", type=NodeType.METRIC, current_version="1")
+    node_revision = NodeRevision(
+        name=node.name,
+        type=node.type,
+        node=node,
+        version="1",
+        query="SELECT 1 + COUNT(DISTINCT repair_order_id, hard_hat_id) FROM repair_orders",
+    )
+    with pytest.raises(Exception) as excinfo:
+        node_revision.extra_validation()
+    assert str(excinfo.value) == (
+        "Metric A has an invalid query: `COUNT(DISTINCT repair_order_id, "
+        "hard_hat_id)` has DISTINCT over 2 arguments. DJ supports DISTINCT over "
+        "one expression only."
+    )
+
     node = Node(name="A", type=NodeType.TRANSFORM, current_version="1")
     node_revision = NodeRevision(
         name=node.name,

@@ -38,8 +38,7 @@ class KnownIssue:
 
 PRINTER_DROPS_PARENTHESES = KnownIssue(
     "SQL assembled from AST nodes built in code prints without the parentheses "
-    "its nesting needs: sample variance/stddev/correlation combiners and "
-    "`-(-x)` as `--x`",
+    "its nesting needs: `-(-x)` as `--x`",
 )
 PRINTER_NUMERIC_UNARY_INSTABILITY = KnownIssue(
     "reparsing a printed numeric unary operation folds it into a Number, "
@@ -48,10 +47,6 @@ PRINTER_NUMERIC_UNARY_INSTABILITY = KnownIssue(
 COVARIANCE_COUNTS_HALF_NULL_ROWS = KnownIssue(
     "COVAR_POP/COVAR_SAMP/CORR decompositions count rows where only one of the "
     "two arguments is NULL",
-)
-COUNT_COMPONENT_NAME_COLLISION = KnownIssue(
-    "COUNT(x) from AVG/COUNT/VAR and from COVAR/CORR share a component name but "
-    "record the aggregation as `COUNT` vs `COUNT(x)`, so frozen measures conflict",
 )
 EMPTY_PREAGG_COUNT_IS_NULL = KnownIssue(
     "a COUNT served from a pre-aggregation with no matching rows is NULL rather than 0",

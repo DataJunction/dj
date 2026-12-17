@@ -1507,7 +1507,8 @@ async def test_var_samp(session: AsyncSession, create_metric):
         str(derived_sql),
         """
       SELECT
-        SUM(price_count_726db899) * SUM(price_sum_sq_726db899) - POWER(SUM(price_sum_726db899), 2) / NULLIF(SUM(price_count_726db899) * SUM(price_count_726db899) - 1, 0)
+        (SUM(price_count_726db899) * SUM(price_sum_sq_726db899) - POWER(SUM(price_sum_726db899), 2)) /
+        NULLIF(SUM(price_count_726db899) * (SUM(price_count_726db899) - 1), 0)
       FROM parent_node""",
     )
 
@@ -1564,9 +1565,9 @@ async def test_stddev_samp(session: AsyncSession, create_metric):
         """
       SELECT
         SQRT(
-          SUM(price_count_726db899) * SUM(price_sum_sq_726db899) -
-          POWER(SUM(price_sum_726db899), 2) /
-          NULLIF(SUM(price_count_726db899) * SUM(price_count_726db899) - 1, 0)
+          (SUM(price_count_726db899) * SUM(price_sum_sq_726db899) -
+          POWER(SUM(price_sum_726db899), 2)) /
+          NULLIF(SUM(price_count_726db899) * (SUM(price_count_726db899) - 1), 0)
         )
       FROM parent_node""",
     )
@@ -1588,7 +1589,7 @@ async def test_covar_pop(session: AsyncSession, create_metric):
         "SUM(price)",
         "SUM(quantity)",
         "SUM(price * quantity)",
-        "COUNT(price)",
+        "COUNT",
     }
 
     # All components should merge via SUM
@@ -1600,7 +1601,8 @@ async def test_covar_pop(session: AsyncSession, create_metric):
     assert "_sum_x_" in by_agg["SUM(price)"].name
     assert "_sum_y_" in by_agg["SUM(quantity)"].name
     assert "_sum_xy_" in by_agg["SUM(price * quantity)"].name
-    assert "_count_" in by_agg["COUNT(price)"].name
+    assert "_count_" in by_agg["COUNT"].name
+    assert by_agg["COUNT"].expression == "price"
 
 
 @pytest.mark.asyncio
@@ -1617,7 +1619,7 @@ async def test_covar_samp(session: AsyncSession, create_metric):
         "SUM(revenue)",
         "SUM(cost)",
         "SUM(revenue * cost)",
-        "COUNT(revenue)",
+        "COUNT",
     }
 
 
@@ -1637,7 +1639,7 @@ async def test_corr(session: AsyncSession, create_metric):
         "SUM(POWER(x, 2))",
         "SUM(POWER(y, 2))",
         "SUM(x * y)",
-        "COUNT(x)",
+        "COUNT",
     }
 
     # All components should merge via SUM
@@ -1651,7 +1653,99 @@ async def test_corr(session: AsyncSession, create_metric):
     assert "_sum_x_sq_" in by_agg["SUM(POWER(x, 2))"].name
     assert "_sum_y_sq_" in by_agg["SUM(POWER(y, 2))"].name
     assert "_sum_xy_" in by_agg["SUM(x * y)"].name
-    assert "_count_" in by_agg["COUNT(x)"].name
+    assert "_count_" in by_agg["COUNT"].name
+    assert by_agg["COUNT"].expression == "x"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "other",
+    ["COUNT(price)", "AVG(price)", "VAR_SAMP(price)", "STDDEV_POP(price)"],
+)
+@pytest.mark.parametrize(
+    "two_arg",
+    ["COVAR_POP(price, quantity)", "COVAR_SAMP(price, quantity)", "CORR(price, quantity)"],
+)
+async def test_covariance_count_matches_plain_count(
+    session: AsyncSession,
+    create_metric,
+    two_arg: str,
+    other: str,
+):
+    """
+    COVAR/CORR and COUNT/AVG/VAR on the same column make the same count
+    component: same name, expression, aggregation and merge. Frozen measures
+    are keyed by name, so a different aggregation text rejects the second
+    metric.
+    """
+    first, _ = await MetricComponentExtractor(
+        (await create_metric(f"SELECT {two_arg} FROM parent_node")).id,
+    ).extract(session)
+    second, _ = await MetricComponentExtractor(
+        (await create_metric(f"SELECT {other} FROM parent_node")).id,
+    ).extract(session)
+    [count] = [c for c in first if "_count_" in c.name]
+    [plain] = [c for c in second if "_count_" in c.name]
+    assert (count.name, count.expression, count.aggregation, count.merge) == (
+        plain.name,
+        plain.expression,
+        plain.aggregation,
+        plain.merge,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "aggregation",
+    [
+        "VAR_POP(price)",
+        "VAR_SAMP(price)",
+        "STDDEV_POP(price)",
+        "STDDEV_SAMP(price)",
+        "COVAR_POP(price, quantity)",
+        "COVAR_SAMP(price, quantity)",
+        "CORR(price, quantity)",
+    ],
+)
+async def test_statistical_combiner_text_computes_the_function(
+    session: AsyncSession,
+    create_metric,
+    aggregation: str,
+):
+    """
+    The printed combiner SQL gives the same number as the original function.
+
+    The combiner text is stored and parsed again, so a missing bracket in the
+    text silently changes the formula. Run the printed text in DuckDB over
+    the merged components, and compare it with the function on the raw rows.
+    """
+    import duckdb
+
+    metric_rev = await create_metric(f"SELECT {aggregation} FROM parent_node")
+    measures, derived_sql = await MetricComponentExtractor(metric_rev.id).extract(
+        session,
+    )
+
+    con = duckdb.connect()
+    con.execute(
+        "CREATE TABLE parent_node AS SELECT * FROM (VALUES "
+        "(1.0, 2.0), (2.0, 4.0), (3.0, 7.0), (5.0, 6.0)) AS t(price, quantity)",
+    )
+    accumulate = ", ".join(
+        f"{m.aggregation if '(' in m.aggregation else f'{m.aggregation}({m.expression})'}"
+        f" AS {m.name}"
+        for m in measures
+    )
+    # Two partial rows, so the combiner merges pre-aggregated values.
+    con.execute(
+        f"CREATE TABLE components AS "
+        f"SELECT {accumulate} FROM parent_node WHERE price < 3 "
+        f"UNION ALL SELECT {accumulate} FROM parent_node WHERE price >= 3",
+    )
+    combiner = str(derived_sql.select.projection[0])
+    from_combiner = con.execute(f"SELECT {combiner} FROM components").fetchone()[0]
+    expected = con.execute(f"SELECT {aggregation} FROM parent_node").fetchone()[0]
+    assert from_combiner == pytest.approx(expected)
 
 
 # =============================================================================

@@ -459,6 +459,38 @@ def test_frozen_measure_conflict_rejects_different_measure_identity():
         _raise_if_frozen_measure_conflicts(frozen_measure, measure)
 
 
+def test_frozen_measure_reuse_allows_legacy_count_spelling():
+    """
+    A count frozen as `COUNT(amount)` (COVAR/CORR before they used `COUNT`)
+    matches `COUNT` over `amount`, so those metrics can be saved again.
+    """
+    legacy = FrozenMeasure(
+        name="amount_count",
+        upstream_revision_id=1,
+        expression="amount",
+        aggregation="COUNT(amount)",
+        rule=AggregationRule(type=Aggregability.FULL),
+    )
+    measure = MetricComponent(
+        name="amount_count",
+        expression="amount",
+        aggregation="COUNT",
+        rule=AggregationRule(type=Aggregability.FULL),
+    )
+    _raise_if_frozen_measure_conflicts(legacy, measure)
+
+    # Another expression inside the brackets is still a different measure.
+    other = FrozenMeasure(
+        name="amount_count",
+        upstream_revision_id=1,
+        expression="amount",
+        aggregation="COUNT(qty)",
+        rule=AggregationRule(type=Aggregability.FULL),
+    )
+    with pytest.raises(DJInvalidInputException, match="already exists"):
+        _raise_if_frozen_measure_conflicts(other, measure)
+
+
 def test_frozen_measure_conflict_rejects_different_tuning_params():
     """
     A name collision fails when only the sketch tuning parameters differ.

@@ -47,6 +47,7 @@ from datajunction_server.models.reaggregate import (
     unsupported_dimension_reaggregate_functions,
 )
 from datajunction_server.sql.decompose import validate_fixed_grain_shape
+from datajunction_server.sql.functions import function_registry
 from datajunction_server.sql.parsing import ast
 from datajunction_server.sql.parsing.backends.antlr4 import (
     SqlParsingError,
@@ -1424,6 +1425,37 @@ def validate_metric_query(query_ast: ast.Query, name: str) -> None:
     if not projection_0.is_aggregation() and query_ast.select.from_ is not None:  # type: ignore
         raise DJInvalidMetricQueryException(
             f"Metric {name} has an invalid query, should have an aggregate expression",
+        )
+
+    for func in projection_0.find_all(ast.Function):
+        if func.quantifier == ast.SetQuantifier.Distinct and len(func.args) > 1:
+            # DJ decomposes a DISTINCT aggregation over its first argument only.
+            raise DJInvalidMetricQueryException(
+                f"Metric {name} has an invalid query: `{func.name}(DISTINCT "
+                f"{', '.join(str(arg) for arg in func.args)})` has DISTINCT over "
+                f"{len(func.args)} arguments. DJ supports DISTINCT over one "
+                "expression only.",
+            )
+
+    for func in projection_0.find_all(ast.Function):
+        if not (
+            func.name.name.upper() in function_registry
+            and func.function().is_aggregation
+            and func.args
+            and isinstance(func.args[0], ast.String)
+        ):
+            continue
+        # Spark SQL reads "amount" as a string, so SUM("amount") sums a constant.
+        literal = func.args[0].value
+        hint = (
+            " DJ parses double quotes as a string literal. To use a column, "
+            "remove the quotes or use backticks."
+            if literal.startswith('"')
+            else ""
+        )
+        raise DJInvalidMetricQueryException(
+            f"Metric {name} has an invalid query: `{func.name}` aggregates the "
+            f"string literal {literal}, not a column.{hint}",
         )
 
     if query_ast.select.where:

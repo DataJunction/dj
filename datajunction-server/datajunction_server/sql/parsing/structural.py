@@ -81,7 +81,31 @@ def _serialize_number_v1(value: float | Decimal) -> int | float | dict[str, str]
     return value
 
 
-def _serialize_ast_v1(query_ast: Node) -> Any:
+def _serialize_number_v2(value: float | Decimal) -> int | dict[str, str]:
+    """
+    Keep the kind of a number literal: `1` differs from `1.0` and `1e0`.
+
+    Integer and decimal arithmetic can give different results (`SUM(x) * 1 /
+    COUNT(*)` divides integers on some engines), so a change of kind is a
+    change of the query. Equal values of one kind (`1.5`, `1.50`) stay equal.
+    """
+    if isinstance(value, bool):
+        raise TypeError("Boolean values are not SQL numbers")
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("Structural SQL numbers must be finite")
+        return {"float": repr(value + 0.0)}
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError("Structural SQL numbers must be finite")
+        return {"decimal": format(value.normalize(), "f")}
+    return value
+
+
+def _serialize_ast_v1(
+    query_ast: Node,
+    serialize_number: Callable[[float | Decimal], Any] = _serialize_number_v1,
+) -> Any:
     """Serialize an AST without SQL rendering or Python module-qualified names."""
 
     def serialize(value: Any) -> Any:
@@ -110,10 +134,8 @@ def _serialize_ast_v1(query_ast: Node) -> Any:
             return {"type": "column_type", "value": str(value)}
         if isinstance(value, Enum):
             return serialize(value.value)
-        if isinstance(value, Decimal):
-            return _serialize_number_v1(value)
-        if isinstance(value, float):
-            return _serialize_number_v1(value)
+        if isinstance(value, (Decimal, float)):
+            return serialize_number(value)
         if isinstance(value, (list, tuple)):
             return [serialize(item) for item in value]
         if value is None or isinstance(value, (str, int, bool)):
@@ -123,9 +145,17 @@ def _serialize_ast_v1(query_ast: Node) -> Any:
     return serialize(query_ast)
 
 
-_LATEST_VERSION = 1
+def _serialize_ast_v2(query_ast: Node) -> Any:
+    """Version 1, but a number literal keeps its kind (`_serialize_number_v2`)."""
+    return _serialize_ast_v1(query_ast, _serialize_number_v2)
+
+
+# Frozen fingerprints pin version 1. The latest version is for live comparisons
+# only (the deployment semantic diff), so it can see more changes.
+_LATEST_VERSION = 2
 _SERIALIZERS: dict[int, Callable[[Node], Any]] = {
     1: _serialize_ast_v1,
+    2: _serialize_ast_v2,
 }
 
 
