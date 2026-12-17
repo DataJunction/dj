@@ -767,6 +767,24 @@ class TestMaterializedTableNameRoundTrip:
         )
         assert version_from_materialized_table(table, node_name) == "v1.0"
 
+    def test_cube_planner_datasource(self):
+        # `POST /cubes/{name}/materialize` names its datasource
+        # `dj_<cube>_<version>`: one underscore after `dj` and no hash. An old
+        # planner workflow that posts to it must land on its own revision.
+        assert (
+            version_from_materialized_table(
+                "dj_local_s10_cube_v2_v1_0",
+                "local_s10.cube_v2",
+            )
+            == "v1.0"
+        )
+        assert version_from_materialized_table("dj_a_b_v10_2", "a.b") == "v10.2"
+        # A custom `druid_datasource`, or a tail that is not a version, is not
+        # guessed at.
+        assert version_from_materialized_table("my_datasource", "a.b") is None
+        assert version_from_materialized_table("dj_a_b_latest", "a.b") is None
+        assert version_from_materialized_table("dj_a_b_", "a.b") is None
+
     def test_boundary_inputs_return_none(self):
         prefix = get_settings().druid_datasource_prefix
         # Just the prefix, nothing else.

@@ -12,8 +12,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from datajunction_server.config import Settings
 from datajunction_server.construction.build_v3.builder import build_metrics_sql
 from datajunction_server.construction.build_v3.cube_matcher import (
+    stale_cube_warning,
     _build_mat_col_lookup,
     _materialized_dimension_column,
     build_sql_from_cube,
@@ -31,7 +33,7 @@ from datajunction_server.construction.build_v3.utils import (
     extract_filter_dimension_refs,
 )
 from datajunction_server.database.node import Node
-from datajunction_server.errors import DJInvalidInputException
+from datajunction_server.errors import DJInvalidInputException, ErrorCode
 from datajunction_server.models.decompose import Aggregability
 from datajunction_server.models.dialect import Dialect
 from tests.construction.build_v3 import assert_sql_equal
@@ -3892,3 +3894,597 @@ class TestResolveDialectPinAware:
         assert pinned.dialect == Dialect.TRINO
         # Fell through to the metric-catalog fallback, so no cube is returned.
         assert pinned.cube is None
+
+
+class TestCubeRangeGating:
+    """
+    With ``cube_range_gating`` on, find_matching_cube skips a cube whose
+    availability range does not cover the date bounds that the query states on
+    the cube's temporal partition, so the query falls back.
+    """
+
+    CUBE = "v3.range_gated_cube"
+    DATE = "v3.date.date_id[order]"
+
+    @staticmethod
+    def _configure(mocker, *, gating: bool) -> None:
+        # A real Settings instance, so renaming the setting fails here loudly.
+        mocker.patch(
+            "datajunction_server.construction.build_v3.cube_matcher.get_settings",
+            return_value=Settings(cube_range_gating=gating),
+        )
+
+    async def _create_cube(
+        self,
+        client,
+        min_: str,
+        max_: str,
+        *,
+        name: str = CUBE,
+        dimensions: tuple[str, ...] = (DATE, "v3.product.category"),
+    ) -> None:
+        """A cube partitioned on the order date, available for [min_, max_]."""
+        response = await client.post(
+            "/nodes/cube/",
+            json={
+                "name": name,
+                "metrics": ["v3.total_revenue"],
+                "dimensions": list(dimensions),
+                "mode": "published",
+                "description": "Cube with a temporal partition",
+            },
+        )
+        assert response.status_code == 201, response.json()
+        response = await client.post(
+            f"/nodes/{name}/columns/{self.DATE}/partition",
+            json={"type_": "temporal", "format": "yyyyMMdd", "granularity": "day"},
+        )
+        assert response.status_code == 201, response.json()
+        response = await client.post(
+            f"/data/{name}/availability/",
+            json={
+                "catalog": "default",
+                "schema_": "analytics",
+                "table": name.split(".")[-1],
+                "valid_through_ts": int(time.time() * 1000),
+                "temporal_partitions": ["date_id"],
+                "min_temporal_partition": [min_],
+                "max_temporal_partition": [max_],
+            },
+        )
+        assert response.status_code == 200, response.json()
+
+    async def _match(
+        self,
+        session,
+        filters: list[str] | None,
+        *,
+        require_availability: bool = True,
+    ):
+        cube = await find_matching_cube(
+            session,
+            metrics=["v3.total_revenue"],
+            dimensions=[self.DATE],
+            filters=filters,
+            require_availability=require_availability,
+        )
+        return cube.name if cube else None
+
+    @pytest.mark.asyncio
+    async def test_range_before_availability_does_not_route_to_cube(
+        self,
+        mocker,
+        client_with_build_v3,
+        session,
+    ):
+        """A cube available for one day does not answer a query for earlier days."""
+        self._configure(mocker, gating=True)
+        await self._create_cube(client_with_build_v3, "20261104", "20261104")
+        filters = [f"{self.DATE} BETWEEN 20261101 AND 20261103"]
+        assert await self._match(session, filters) is None
+
+    @pytest.mark.asyncio
+    async def test_covered_range_routes_to_cube(
+        self,
+        mocker,
+        client_with_build_v3,
+        session,
+    ):
+        """A query inside the availability range uses the cube."""
+        self._configure(mocker, gating=True)
+        await self._create_cube(client_with_build_v3, "20261101", "20261110")
+        filters = [f"{self.DATE} >= 20261102", f"{self.DATE} <= 20261110"]
+        assert await self._match(session, filters) == self.CUBE
+
+    @pytest.mark.asyncio
+    async def test_only_stated_bounds_are_checked(
+        self,
+        mocker,
+        client_with_build_v3,
+        session,
+    ):
+        """
+        An open side is not checked; a stated side outside the range is.
+        """
+        self._configure(mocker, gating=True)
+        await self._create_cube(client_with_build_v3, "20261101", "20261110")
+        # No upper bound: the cube stops at 20261110, but the query does not say.
+        assert await self._match(session, [f"{self.DATE} >= 20261105"]) == self.CUBE
+        # No lower bound: the same for history before 20261101.
+        assert await self._match(session, [f"{self.DATE} < 20261106"]) == self.CUBE
+        # A stated side outside the range rejects the cube.
+        assert await self._match(session, [f"{self.DATE} >= 20261020"]) is None
+        assert await self._match(session, [f"{self.DATE} <= 20261115"]) is None
+
+    @pytest.mark.asyncio
+    async def test_gating_off_routes_to_cube(
+        self,
+        mocker,
+        client_with_build_v3,
+        session,
+    ):
+        """With the setting off, the range is not checked."""
+        self._configure(mocker, gating=False)
+        await self._create_cube(client_with_build_v3, "20261104", "20261104")
+        filters = [f"{self.DATE} BETWEEN 20261101 AND 20261103"]
+        assert await self._match(session, filters) == self.CUBE
+
+    @pytest.mark.asyncio
+    async def test_no_temporal_filter_routes_to_cube(
+        self,
+        mocker,
+        client_with_build_v3,
+        session,
+    ):
+        """A query with no bound on the temporal partition is not gated."""
+        self._configure(mocker, gating=True)
+        await self._create_cube(client_with_build_v3, "20261104", "20261104")
+        assert await self._match(session, None) == self.CUBE
+        assert (
+            await self._match(session, ["v3.product.category = 'Electronics'"])
+            == self.CUBE
+        )
+
+    @pytest.mark.asyncio
+    async def test_bound_past_the_far_end_does_not_route_to_cube(
+        self,
+        mocker,
+        client_with_build_v3,
+        session,
+    ):
+        """
+        A floor after the covered end, or a ceiling before the covered start,
+        asks for nothing the cube holds.
+        """
+        self._configure(mocker, gating=True)
+        await self._create_cube(client_with_build_v3, "20261101", "20261110")
+        assert await self._match(session, [f"{self.DATE} >= 20261120"]) is None
+        assert await self._match(session, [f"{self.DATE} <= 20261020"]) is None
+
+    @pytest.mark.asyncio
+    async def test_in_or_and_quoted_bounds_are_gated(
+        self,
+        mocker,
+        client_with_build_v3,
+        session,
+    ):
+        """IN lists, ORs on the date and quoted digit literals state bounds."""
+        self._configure(mocker, gating=True)
+        await self._create_cube(client_with_build_v3, "20261104", "20261104")
+        for rejected in (
+            f"{self.DATE} IN (20261101, 20261102)",
+            f"{self.DATE} = 20261101 OR {self.DATE} = 20261104",
+            f"{self.DATE} = '20261101'",
+        ):
+            assert await self._match(session, [rejected]) is None, rejected
+        for routed in (
+            f"{self.DATE} IN (20261104)",
+            f"{self.DATE} = '20261104'",
+            # NOT IN states no bound.
+            f"{self.DATE} NOT IN (20261101, 20261102)",
+            # One branch has no bound on the date, so the OR has none.
+            f"{self.DATE} = 20261101 OR v3.product.category = 'Electronics'",
+        ):
+            assert await self._match(session, [routed]) == self.CUBE, routed
+
+    @pytest.mark.asyncio
+    async def test_strict_bounds_step_one_calendar_day(
+        self,
+        mocker,
+        client_with_build_v3,
+        session,
+    ):
+        """
+        ``< 20261201`` asks through 20261130, and ``> 20261031`` from
+        20261101, so a cube that holds November answers a November query.
+        """
+        self._configure(mocker, gating=True)
+        await self._create_cube(client_with_build_v3, "20261101", "20261130")
+        filters = [f"{self.DATE} > 20261031", f"{self.DATE} < 20261201"]
+        assert await self._match(session, filters) == self.CUBE
+        # One day more on either side is not covered.
+        assert await self._match(session, [f"{self.DATE} < 20261202"]) is None
+        assert await self._match(session, [f"{self.DATE} > 20261030"]) is None
+
+    @pytest.mark.asyncio
+    async def test_strict_bounds_across_a_year_boundary(
+        self,
+        mocker,
+        client_with_build_v3,
+        session,
+    ):
+        """A December cube answers ``> 20261130 AND < 20270101``."""
+        self._configure(mocker, gating=True)
+        await self._create_cube(client_with_build_v3, "20261201", "20261231")
+        filters = [f"{self.DATE} > 20261130 AND {self.DATE} < 20270101"]
+        assert await self._match(session, filters) == self.CUBE
+
+    @pytest.mark.asyncio
+    async def test_availability_not_required_skips_the_gate(
+        self,
+        mocker,
+        client_with_build_v3,
+        session,
+    ):
+        """With ``require_availability=False`` the range is not checked."""
+        self._configure(mocker, gating=True)
+        await self._create_cube(client_with_build_v3, "20261104", "20261104")
+        filters = [f"{self.DATE} BETWEEN 20261101 AND 20261103"]
+        assert (
+            await self._match(session, filters, require_availability=False) == self.CUBE
+        )
+
+    @pytest.mark.asyncio
+    async def test_gated_cube_is_skipped_for_another_that_covers(
+        self,
+        mocker,
+        client_with_build_v3,
+        session,
+    ):
+        """
+        The smaller cube is preferred, but it does not cover the range, so the
+        larger cube that does is picked.
+        """
+        small = "v3.range_gated_small_cube"
+        self._configure(mocker, gating=True)
+        await self._create_cube(
+            client_with_build_v3,
+            "20261104",
+            "20261104",
+            name=small,
+            dimensions=(self.DATE,),
+        )
+        await self._create_cube(client_with_build_v3, "20261101", "20261110")
+        assert await self._match(session, [f"{self.DATE} = 20261104"]) == small
+        filters = [f"{self.DATE} BETWEEN 20261101 AND 20261103"]
+        assert await self._match(session, filters) == self.CUBE
+
+    @pytest.mark.asyncio
+    async def test_metrics_sql_falls_back_from_a_gated_cube(
+        self,
+        mocker,
+        client_with_build_v3,
+        session,
+    ):
+        """
+        End to end: the metrics SQL for a range the cube does not cover is
+        built from the sources, not from the cube table.
+        """
+        self._configure(mocker, gating=True)
+        await self._create_cube(client_with_build_v3, "20261104", "20261104")
+
+        covered = await build_metrics_sql(
+            session=session,
+            metrics=["v3.total_revenue"],
+            dimensions=[self.DATE],
+            filters=[f"{self.DATE} = 20261104"],
+        )
+        assert covered.cube_name == self.CUBE
+        assert "range_gated_cube" in covered.sql
+
+        fallback = await build_metrics_sql(
+            session=session,
+            metrics=["v3.total_revenue"],
+            dimensions=[self.DATE],
+            filters=[f"{self.DATE} BETWEEN 20261101 AND 20261103"],
+        )
+        assert fallback.cube_name is None
+        assert fallback.dialect != Dialect.DRUID
+        assert "range_gated_cube" not in fallback.sql
+
+    @pytest.mark.asyncio
+    async def test_unjudged_cube_warns_only_when_it_otherwise_matches(
+        self,
+        mocker,
+        caplog,
+        client_with_build_v3,
+        session,
+    ):
+        """
+        A cube whose range is not an integer is passed with one warning, but
+        only when the gate is reached: a cube skipped because it lacks a
+        dimension logs no range warning.
+        """
+        self._configure(mocker, gating=True)
+        await self._create_cube(client_with_build_v3, "2026-11-01", "2026-11-10")
+        filters = [f"{self.DATE} >= 20261101"]
+        logger_name = "datajunction_server.construction.build_v3.preagg_freshness"
+
+        with caplog.at_level("WARNING", logger=logger_name):
+            skipped = await find_matching_cube(
+                session,
+                metrics=["v3.total_revenue"],
+                dimensions=[self.DATE, "v3.product.subcategory"],
+                filters=filters,
+                require_availability=True,
+            )
+        assert skipped is None
+        assert not [r for r in caplog.records if r.name == logger_name]
+
+        with caplog.at_level("WARNING", logger=logger_name):
+            assert await self._match(session, filters) == self.CUBE
+        warnings = [r.getMessage() for r in caplog.records if r.name == logger_name]
+        assert len(warnings) == 1
+        assert self.CUBE in warnings[0]
+        assert "is not an integer" in warnings[0]
+
+
+class TestServePreviousCubeVersion:
+    """
+    With ``cube_serve_previous_version`` on, when no current cube revision can
+    serve a query, the newest previous revision of a candidate cube serves it
+    if its range covers the query and the metrics did not change (IMP-1).
+    """
+
+    CUBE = "v3.serve_previous_cube"
+    DATE = "v3.date.date_id[order]"
+    FILTERS = [f"{DATE} BETWEEN 20261102 AND 20261105"]
+
+    @staticmethod
+    def _configure(mocker, *, serve_previous: bool, gating: bool = True) -> None:
+        mocker.patch(
+            "datajunction_server.construction.build_v3.cube_matcher.get_settings",
+            return_value=Settings(
+                cube_range_gating=gating,
+                cube_serve_previous_version=serve_previous,
+            ),
+        )
+
+    async def _post_availability(self, client, min_: str, max_: str) -> None:
+        response = await client.post(
+            f"/data/{self.CUBE}/availability/",
+            json={
+                "catalog": "default",
+                "schema_": "analytics",
+                "table": "serve_previous_cube",
+                "valid_through_ts": int(time.time() * 1000),
+                "temporal_partitions": ["date_id"],
+                "min_temporal_partition": [min_],
+                "max_temporal_partition": [max_],
+            },
+        )
+        assert response.status_code == 200, response.json()
+
+    async def _bumped_cube(self, client) -> None:
+        """
+        A cube with data for 20261101..20261110 on v1.0, then a version bump
+        to v2.0 (one dimension less) that has no data yet.
+        """
+        response = await client.post(
+            "/nodes/cube/",
+            json={
+                "name": self.CUBE,
+                "metrics": ["v3.total_revenue"],
+                "dimensions": [self.DATE, "v3.product.category"],
+                "mode": "published",
+                "description": "Cube with a temporal partition",
+            },
+        )
+        assert response.status_code == 201, response.json()
+        response = await client.post(
+            f"/nodes/{self.CUBE}/columns/{self.DATE}/partition",
+            json={"type_": "temporal", "format": "yyyyMMdd", "granularity": "day"},
+        )
+        assert response.status_code == 201, response.json()
+        await self._post_availability(client, "20261101", "20261110")
+        response = await client.patch(
+            f"/nodes/{self.CUBE}",
+            json={"dimensions": [self.DATE]},
+        )
+        assert response.status_code == 200, response.json()
+        assert response.json()["version"] == "v2.0"
+
+    async def _match(self, session, filters: list[str] | None = FILTERS):
+        cube = await find_matching_cube(
+            session,
+            metrics=["v3.total_revenue"],
+            dimensions=[self.DATE],
+            filters=filters,
+        )
+        return (cube.name, cube.version) if cube else None
+
+    @pytest.mark.asyncio
+    async def test_off_does_not_serve_previous(
+        self,
+        mocker,
+        client_with_build_v3,
+        session,
+    ):
+        """With the setting off, a bumped cube with no data does not serve."""
+        self._configure(mocker, serve_previous=False)
+        await self._bumped_cube(client_with_build_v3)
+        assert await self._match(session) is None
+
+    @pytest.mark.asyncio
+    async def test_serves_previous_while_current_has_no_data(
+        self,
+        mocker,
+        client_with_build_v3,
+        session,
+    ):
+        """The previous revision serves a query that its range covers."""
+        self._configure(mocker, serve_previous=True)
+        await self._bumped_cube(client_with_build_v3)
+        assert await self._match(session) == (self.CUBE, "v1.0")
+        # Also with the range gate off: the range is always checked here.
+        self._configure(mocker, serve_previous=True, gating=False)
+        assert await self._match(session) == (self.CUBE, "v1.0")
+
+    @pytest.mark.asyncio
+    async def test_range_outside_previous_does_not_serve(
+        self,
+        mocker,
+        client_with_build_v3,
+        session,
+    ):
+        """A query past the previous revision's range falls back."""
+        self._configure(mocker, serve_previous=True)
+        await self._bumped_cube(client_with_build_v3)
+        filters = [f"{self.DATE} BETWEEN 20261105 AND 20261112"]
+        assert await self._match(session, filters) is None
+
+    @pytest.mark.asyncio
+    async def test_current_serves_when_it_covers(
+        self,
+        mocker,
+        client_with_build_v3,
+        session,
+    ):
+        """
+        While the current revision covers only part of the range, the previous
+        one serves. Once the current one covers it, the current one serves.
+        """
+        self._configure(mocker, serve_previous=True)
+        await self._bumped_cube(client_with_build_v3)
+        await self._post_availability(client_with_build_v3, "20261105", "20261110")
+        assert await self._match(session) == (self.CUBE, "v1.0")
+        await self._post_availability(client_with_build_v3, "20261101", "20261110")
+        session.expire_all()
+        assert await self._match(session) == (self.CUBE, "v2.0")
+
+    @pytest.mark.asyncio
+    async def test_changed_metric_does_not_serve_previous(
+        self,
+        mocker,
+        client_with_build_v3,
+        session,
+    ):
+        """
+        A metric whose query changed has other components, so the previous
+        table does not hold them.
+        """
+        self._configure(mocker, serve_previous=True)
+        await self._bumped_cube(client_with_build_v3)
+        response = await client_with_build_v3.patch(
+            "/nodes/v3.total_revenue",
+            json={"query": "SELECT SUM(line_total * 2) FROM v3.order_details"},
+        )
+        assert response.status_code == 200, response.json()
+        session.expire_all()
+        assert await self._match(session) is None
+
+    @pytest.mark.asyncio
+    async def test_previous_revision_result_is_flagged_stale(
+        self,
+        mocker,
+        client_with_build_v3,
+        session,
+    ):
+        """
+        SQL built from a previous revision carries a STALE_CUBE_VERSION warning.
+        SQL built from the current revision does not.
+        """
+        self._configure(mocker, serve_previous=True)
+        await self._bumped_cube(client_with_build_v3)
+        result = await build_metrics_sql(
+            session=session,
+            metrics=["v3.total_revenue"],
+            dimensions=[self.DATE],
+            filters=self.FILTERS,
+            dialect=Dialect.DRUID,
+            use_materialized=True,
+        )
+        assert result.cube_name == self.CUBE
+        stale = [w for w in result.warnings if w.code == ErrorCode.STALE_CUBE_VERSION]
+        assert len(stale) == 1
+        assert stale[0].debug == {
+            "cube": self.CUBE,
+            "served_from_version": "v1.0",
+            "current_version": "v2.0",
+        }
+
+        await self._post_availability(client_with_build_v3, "20261101", "20261110")
+        session.expire_all()
+        cube = await find_matching_cube(
+            session,
+            metrics=["v3.total_revenue"],
+            dimensions=[self.DATE],
+            filters=self.FILTERS,
+        )
+        assert cube.version == "v2.0"
+        assert stale_cube_warning(cube) is None
+
+    @pytest.mark.asyncio
+    async def test_newest_previous_revision_and_smallest_grain_win(
+        self,
+        mocker,
+        client_with_build_v3,
+        session,
+    ):
+        """
+        Of the previous revisions of one cube, the newest one that serves wins.
+        Across cubes, the smallest grain wins, and a tie keeps the first found.
+        """
+        self._configure(mocker, serve_previous=True)
+        # Cube A: v1.0 and v2.0 have data, v2.1 (current) has none.
+        await self._bumped_cube(client_with_build_v3)
+        await self._post_availability(client_with_build_v3, "20261101", "20261110")
+        response = await client_with_build_v3.patch(
+            f"/nodes/{self.CUBE}",
+            json={"description": "Another description"},
+        )
+        assert response.status_code == 200, response.json()
+        assert response.json()["version"] == "v2.1"
+        session.expire_all()
+        assert await self._match(session) == (self.CUBE, "v2.0")
+
+        # Cube B, with the same grain: v1.0 has data, v1.1 (current) has none.
+        cube_b = f"{self.CUBE}_b"
+        response = await client_with_build_v3.post(
+            "/nodes/cube/",
+            json={
+                "name": cube_b,
+                "metrics": ["v3.total_revenue"],
+                "dimensions": [self.DATE],
+                "mode": "published",
+                "description": "Cube with a temporal partition",
+            },
+        )
+        assert response.status_code == 201, response.json()
+        response = await client_with_build_v3.post(
+            f"/nodes/{cube_b}/columns/{self.DATE}/partition",
+            json={"type_": "temporal", "format": "yyyyMMdd", "granularity": "day"},
+        )
+        assert response.status_code == 201, response.json()
+        response = await client_with_build_v3.post(
+            f"/data/{cube_b}/availability/",
+            json={
+                "catalog": "default",
+                "schema_": "analytics",
+                "table": "serve_previous_cube_b",
+                "valid_through_ts": int(time.time() * 1000),
+                "temporal_partitions": ["date_id"],
+                "min_temporal_partition": ["20261101"],
+                "max_temporal_partition": ["20261110"],
+            },
+        )
+        assert response.status_code == 200, response.json()
+        response = await client_with_build_v3.patch(
+            f"/nodes/{cube_b}",
+            json={"description": "Another description"},
+        )
+        assert response.status_code == 200, response.json()
+        assert response.json()["version"] == "v1.1"
+        session.expire_all()
+        # B's revisions are newer, so B is found first; A ties on grain.
+        assert await self._match(session) == (cube_b, "v1.0")

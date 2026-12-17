@@ -5,6 +5,7 @@ Utilities to parse and resolve filter expressions
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime, timedelta
 from functools import reduce
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
@@ -414,24 +415,8 @@ _FLOOR_OPS = {
     ast.BinaryOpKind.GtEq,
     ast.BinaryOpKind.Eq,
 }
-# Only these join predicates the query definitely asserts. Anything else -- a
-# disjunction, a negation, a comparison buried in a CASE -- is not asserted by
-# being present, so no bound may be read from inside it.
+# Only these join predicates the query definitely asserts.
 _CONJUNCTION_OPS = {ast.BinaryOpKind.And, ast.BinaryOpKind.LogicalAnd}
-
-
-def _conjuncts(expression: ast.Expression) -> list[ast.Expression]:
-    """
-    The predicates a filter asserts unconditionally: its top-level AND spine.
-
-    A comparison is only a bound if the query actually asserts it. Walking every
-    ``BinaryOp`` in the tree would read one out of ``NOT (x <= 1)`` or
-    ``CASE WHEN x < 1 ...`` and invert its meaning, so descent stops at anything
-    that is not an AND.
-    """
-    if isinstance(expression, ast.BinaryOp) and expression.op in _CONJUNCTION_OPS:
-        return _conjuncts(expression.left) + _conjuncts(expression.right)
-    return [expression]
 
 
 def dimension_ref_of_expression(expression: ast.Expression) -> str | None:
@@ -458,10 +443,161 @@ def dimension_ref_of_expression(expression: ast.Expression) -> str | None:
 
 
 def _int_literal(expression: ast.Expression) -> int | None:
-    """The integer a literal expression holds, or None if it isn't one."""
+    """
+    The integer a literal expression holds, or None if it isn't one.
+
+    An integer number, or a quoted string of ASCII digits (``'20261101'``).
+    ``CAST(...)``, date strings such as ``'2026-11-01'`` and anything else give
+    None: no bound is read from them.
+    """
     if isinstance(expression, ast.Number) and isinstance(expression.value, int):
         return expression.value
+    if isinstance(expression, ast.String):
+        # The parsed value keeps its surrounding quotes.
+        digits = expression.value[1:-1]
+        # The length cap keeps int() far below Python's digit limit for str -> int.
+        if digits.isascii() and digits.isdigit() and len(digits) <= 18:
+            return int(digits)
     return None
+
+
+def _step_inward(value: int, step: int) -> int:
+    """
+    The bound a strict comparison against ``value`` states, ``step`` is +1 or -1.
+
+    A value that is a valid ``yyyyMMdd`` date moves one calendar day, so
+    ``< 20261201`` reads as ``<= 20261130``. Any other value moves one integer
+    step: exact for a contiguous partition ordinal, merely conservative
+    otherwise.
+
+    The partition format is not known here, so any 8-digit value that parses
+    as a valid ``yyyyMMdd`` date steps by calendar day, even when the partition
+    is not a date. For such a partition the calendar step can make the bound
+    tighter than the real one: ``< 20260301`` on a plain integer ordinal reads
+    as ``<= 20260228``, not ``<= 20260300``. That is the unsafe direction: the
+    query seems to ask for less data than it does, so the gate can pass a cube
+    that is missing data (here, one that ends at ``20260250``). This is rare:
+    it needs an 8-digit partition that is not a date, and a strict bound whose
+    value is also a valid date.
+    """
+    text = str(value)
+    if len(text) == 8:
+        try:
+            moved = datetime.strptime(text, "%Y%m%d") + timedelta(days=step)
+        except (ValueError, OverflowError):
+            pass
+        else:
+            return int(moved.strftime("%Y%m%d"))
+    return value + step
+
+
+def _expression_bounds(expression: ast.Expression, *, upper: bool) -> dict[str, int]:
+    """
+    Tightest bound on one side that each dimension reference carries in one
+    predicate, keyed by canonical reference.
+
+    An AND keeps the tighter bound of its two sides. An OR keeps the looser
+    bound, and only for a reference that every branch bounds: a branch with no
+    bound on a reference leaves that reference unbounded. Anything else that is
+    not a comparison, ``BETWEEN`` or ``IN`` against integer literals -- a
+    negation, ``NOT IN``, ``NOT BETWEEN``, a comparison inside ``CASE`` -- gives
+    no bound, since reading one out of it could invert its meaning.
+    """
+    tighter = min if upper else max
+    if isinstance(expression, ast.BinaryOp) and expression.op in _CONJUNCTION_OPS:
+        left = _expression_bounds(expression.left, upper=upper)
+        right = _expression_bounds(expression.right, upper=upper)
+        return {
+            ref: tighter(v for v in (left.get(ref), right.get(ref)) if v is not None)
+            for ref in left.keys() | right.keys()
+        }
+    if isinstance(expression, ast.BinaryOp) and expression.op == ast.BinaryOpKind.Or:
+        looser = max if upper else min
+        left = _expression_bounds(expression.left, upper=upper)
+        right = _expression_bounds(expression.right, upper=upper)
+        return {
+            ref: looser(left[ref], right[ref]) for ref in left.keys() & right.keys()
+        }
+
+    candidates: list[tuple[str | None, int | None]] = []
+    if isinstance(expression, ast.BinaryOp):
+        # The ref sits on the left of a ceiling comparison, or on the right of a
+        # floor one, to be bounded above; the two sets swap for a lower bound.
+        step = -1 if upper else 1
+        sides = (
+            (
+                _CEILING_OPS if upper else _FLOOR_OPS,
+                ast.BinaryOpKind.Lt if upper else ast.BinaryOpKind.Gt,
+                expression.left,
+                expression.right,
+            ),
+            (
+                _FLOOR_OPS if upper else _CEILING_OPS,
+                ast.BinaryOpKind.Gt if upper else ast.BinaryOpKind.Lt,
+                expression.right,
+                expression.left,
+            ),
+        )
+        for ops, strict, ref_side, literal_side in sides:
+            if expression.op in ops:
+                value = _int_literal(literal_side)
+                if value is not None and expression.op == strict:
+                    value = _step_inward(value, step)
+                candidates.append((dimension_ref_of_expression(ref_side), value))
+    elif isinstance(expression, ast.Between) and not expression.negated:
+        candidates.append(
+            (
+                dimension_ref_of_expression(expression.expr),
+                _int_literal(expression.high if upper else expression.low),
+            ),
+        )
+    elif (
+        isinstance(expression, ast.In)
+        and not expression.negated
+        and isinstance(expression.source, list)
+        and expression.source
+    ):
+        literals = [_int_literal(value) for value in expression.source]
+        values = [value for value in literals if value is not None]
+        if len(values) == len(literals):
+            candidates.append(
+                (
+                    dimension_ref_of_expression(expression.expr),
+                    (max if upper else min)(values),
+                ),
+            )
+
+    bounds: dict[str, int] = {}
+    for ref, value in candidates:
+        if ref is not None and value is not None:
+            bounds[ref] = tighter(bounds.get(ref, value), value)
+    return bounds
+
+
+def bounds_from_filters(filters: list[str], *, upper: bool) -> dict[str, int]:
+    """
+    Tightest bound on one side that each dimension reference carries, over all
+    the given filters, keyed by canonical reference.
+
+    Reads ``<``, ``<=``, ``>``, ``>=``, ``=``, ``BETWEEN`` and ``IN`` against
+    integer literals (or quoted digit strings), in either operand order, which
+    is the shape a partition-format temporal filter takes, and ORs of these on
+    one reference. A strict inequality moves the bound one step inward (one
+    calendar day for a ``yyyyMMdd`` value). Filters are ANDed, so the tightest
+    bound wins. A reference absent from the result carries no readable bound on
+    this side, which callers must treat as an open-ended request rather than as
+    permission. A filter on a coarser attribute (a month or a year) bounds that
+    attribute's own reference, not the partition's.
+    """
+    tighter = min if upper else max
+    bounds: dict[str, int] = {}
+    for filter_str in filters:
+        for ref, value in _expression_bounds(
+            parse_filter(filter_str),
+            upper=upper,
+        ).items():
+            bounds[ref] = tighter(bounds.get(ref, value), value)
+    return bounds
 
 
 def _bounds_by_ref(
@@ -472,15 +608,7 @@ def _bounds_by_ref(
 ) -> dict[str, int]:
     """
     Tightest bound on one side that each dimension reference carries, over all
-    the query's filters, keyed by canonical reference.
-
-    Reads ``<``, ``<=``, ``>``, ``>=``, ``=`` and ``BETWEEN`` against an integer
-    literal, in either operand order, which is the shape a partition-format
-    temporal filter takes. A strict inequality moves the bound one step inward:
-    exact for a contiguous partition ordinal, merely conservative otherwise.
-    Filters are ANDed, so the tightest bound wins. A reference absent from the
-    result carries no readable bound on this side, which callers must treat as
-    an open-ended request rather than as permission.
+    the query's filters. See :func:`bounds_from_filters`.
 
     Computed once per build per node revision per side -- parsing every filter
     for every candidate pre-aggregation would re-parse the same strings N times.
@@ -488,51 +616,7 @@ def _bounds_by_ref(
     cached = ctx._filter_bound_cache.get((node_rev_id, upper))
     if cached is not None:
         return cached
-
-    # The ref sits on the left of a ceiling comparison, or on the right of a
-    # floor one, to be bounded above; the two sets swap for a lower bound.
-    left_ops = _CEILING_OPS if upper else _FLOOR_OPS
-    right_ops = _FLOOR_OPS if upper else _CEILING_OPS
-    strict_left = ast.BinaryOpKind.Lt if upper else ast.BinaryOpKind.Gt
-    strict_right = ast.BinaryOpKind.Gt if upper else ast.BinaryOpKind.Lt
-    step = -1 if upper else 1
-    tighter = min if upper else max
-
-    bounds: dict[str, int] = {}
-
-    def offer(ref: str | None, value: int | None) -> None:
-        if ref is None or value is None:
-            return
-        bounds[ref] = tighter(bounds.get(ref, value), value)
-
-    for filter_str in ctx.dimension_filters:
-        conjuncts = _conjuncts(parse_filter(filter_str))
-        comparisons = [c for c in conjuncts if isinstance(c, ast.BinaryOp)]
-        betweens = [c for c in conjuncts if isinstance(c, ast.Between)]
-        for comparison in comparisons:
-            if comparison.op in left_ops:
-                value = _int_literal(comparison.right)
-                offer(
-                    dimension_ref_of_expression(comparison.left),
-                    None
-                    if value is None
-                    else value + step * (comparison.op == strict_left),
-                )
-            if comparison.op in right_ops:
-                value = _int_literal(comparison.left)
-                offer(
-                    dimension_ref_of_expression(comparison.right),
-                    None
-                    if value is None
-                    else value + step * (comparison.op == strict_right),
-                )
-        for between in betweens:
-            if not between.negated:
-                offer(
-                    dimension_ref_of_expression(between.expr),
-                    _int_literal(between.high if upper else between.low),
-                )
-
+    bounds = bounds_from_filters(ctx.dimension_filters, upper=upper)
     ctx._filter_bound_cache[(node_rev_id, upper)] = bounds
     return bounds
 

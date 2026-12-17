@@ -609,20 +609,20 @@ async def swap_cube_materializations(
     a query service that is slow or unreachable can neither hold the transaction open
     nor leave DJ's record of what is active disagreeing with what was requested.
     """
-    # A cube planner row is not swapped. It is written by `POST
+    # A cube planner row is stopped but not rebuilt. It is written by `POST
     # /cubes/{name}/materialize` in a dialect this rebuild cannot produce -- and,
     # since both dialects are stored under the same job class, feeding one through
-    # here recovers it as a fused materialization: the planner's workflow stopped, a
-    # fused one scheduled in its place, and a name that collides with the fused row
-    # of a cube that has both. Left where it is until the planner is asked to rebuild
-    # it, which is the only thing that can.
+    # here recovers it as a fused materialization, with a name that collides with
+    # the fused row of a cube that has both. Its workflow is stopped all the same:
+    # left running, it keeps building the old definition, and its availability
+    # posts can land on the new revision. The planner builds the new revision when
+    # it is asked to materialize it.
     superseded = [
-        mat
-        for mat in old_revision.materializations
-        if not mat.deactivated_at and not mat.is_cube_planner
+        mat for mat in old_revision.materializations if not mat.deactivated_at
     ]
     if not superseded:
         return None
+    rebuildable = [mat for mat in superseded if not mat.is_cube_planner]
 
     # The rebuild reads the new revision's columns, partitions and cube elements.
     # Neither caller is guaranteed to have those loaded -- the API path has just
@@ -644,7 +644,7 @@ async def swap_cube_materializations(
     new_revision = loaded or new_revision
 
     rebuilt: list[Materialization] = []
-    for materialization in superseded:
+    for materialization in rebuildable:
         try:
             upsert = _upsert_from_materialization(materialization)
             if declared and isinstance(upsert, UpsertCubeMaterialization):
