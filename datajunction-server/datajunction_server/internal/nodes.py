@@ -1632,6 +1632,10 @@ async def update_node_with_query(
                             strategy=old.strategy,
                             schedule=old.schedule,
                             lookback_window=old.lookback_window,
+                            allow_fanout=bool(
+                                isinstance(old.config, dict)
+                                and old.config.get("allow_fanout"),
+                            ),
                         )
                     ),
                     access_checker,

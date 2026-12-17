@@ -401,6 +401,13 @@ class MaterializationSpec(BaseModel):
     # Carried to the query service verbatim. DJ reads no key out of it.
     platform: dict[str, Any] | None = None
 
+    # Materialize even when a cube dimension is joined through a fan-out link (see
+    # construction/build_v3/fanout.py). Queries still use the cube only when they
+    # include a dimension at or past each such link. False reads as unset, so an
+    # export omits it and a block that spells it out compares equal to one that
+    # does not.
+    allow_fanout: bool | None = None
+
     def rendered(self, namespace: str | None) -> "MaterializationSpec":
         """A copy with `${prefix}` resolved in the `spark.measures` keys."""
         if not self.spark or not self.spark.measures:
@@ -417,6 +424,13 @@ class MaterializationSpec(BaseModel):
                 ),
             },
         )
+
+    @model_validator(mode="after")
+    def clear_unset_allow_fanout(self) -> "MaterializationSpec":
+        """Treat `allow_fanout: false` as absent."""
+        if not self.allow_fanout:
+            self.allow_fanout = None
+        return self
 
     @model_validator(mode="after")
     def clear_empty_coverage(self) -> "MaterializationSpec":

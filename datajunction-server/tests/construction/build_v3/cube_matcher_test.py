@@ -215,6 +215,14 @@ async def test_pinned_cube_validation_uses_loaded_metric_revisions(monkeypatch):
         "_reaggregate_requirements_for_metrics_if_needed",
         no_reaggregate_requirements,
     )
+
+    async def no_fanout_risks(*_args, **_kwargs):
+        return ()
+
+    monkeypatch.setattr(
+        "datajunction_server.construction.build_v3.cube_matcher.cube_fanout_risks",
+        no_fanout_risks,
+    )
     cube = SimpleNamespace(
         name="v3.test_cube",
         cube_dimensions=lambda: [],

@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from datajunction_server.construction.build_v3.builder import build_measures_sql
+from datajunction_server.construction.build_v3.fanout import raise_for_fanout
 from datajunction_server.construction.build_v3.types import (
     BuildContext,
     DecomposedMetricInfo,
@@ -403,6 +404,11 @@ async def build_cube_materialization(
         # the one caller that knows it.
         materialization_target=MaterializationTarget.DRUID,
     )
+    raise_for_fanout(
+        current_revision.name,
+        result.ctx.warnings,
+        allow_fanout=upsert_input.allow_fanout,
+    )
     measures_queries = sorted(
         [
             await _v3_grain_group_to_measures_query(
@@ -561,5 +567,6 @@ async def build_cube_materialization(
         druid=upsert_input.druid,
         spark=upsert_input.spark,
         platform=upsert_input.platform,
+        allow_fanout=upsert_input.allow_fanout,
     )
     return config

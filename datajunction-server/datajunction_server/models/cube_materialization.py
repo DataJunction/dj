@@ -5,7 +5,14 @@ import re
 from collections.abc import Iterable
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, computed_field, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    SerializerFunctionWrapHandler,
+    computed_field,
+    field_validator,
+    model_serializer,
+)
 
 from datajunction_server.errors import DJInvalidInputException, DJWarning
 from datajunction_server.models.column import SemanticType
@@ -309,6 +316,11 @@ class UpsertCubeMaterialization(BaseModel):
     # Carried to the query service; druid_cluster also routes generated SQL.
     platform: dict[str, Any] | None = None
 
+    # Materialize even when a cube dimension is joined through a fan-out link (see
+    # construction/build_v3/fanout.py). Queries still use the cube only when they
+    # include a dimension at or past each such link.
+    allow_fanout: bool = False
+
     @field_validator("job")
     def validate_job(
         cls,
@@ -543,6 +555,21 @@ class DruidCubeConfig(BaseModel):
     # Carried to the query service; druid_cluster also routes generated SQL.
     platform: dict[str, Any] | None = None
 
+    # The author accepted fan-out links on the cube's dimensions.
+    allow_fanout: bool = False
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_allow_fanout(self, handler: SerializerFunctionWrapHandler):
+        """
+        Dump `allow_fanout` only when it is set. A stored config is compared with a
+        rebuilt one to decide whether a deploy changed anything, and configs stored
+        before this field existed do not have the key.
+        """
+        data = handler(self)
+        if not self.allow_fanout:
+            data.pop("allow_fanout", None)
+        return data
+
 
 class PrincipalRef(BaseModel):
     """
@@ -648,6 +675,14 @@ class CubeMaterializeRequest(BaseModel):
     platform: dict[str, Any] | None = Field(
         default=None,
         description="Platform settings passed through verbatim, e.g. druid_cluster.",
+    )
+    allow_fanout: bool = Field(
+        default=False,
+        description=(
+            "Materialize even when a cube dimension is joined through a fan-out "
+            "link. Queries still use the cube only when they include a dimension "
+            "at or past each such link."
+        ),
     )
 
 

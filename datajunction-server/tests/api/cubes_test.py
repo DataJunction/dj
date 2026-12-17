@@ -5362,8 +5362,8 @@ class TestCubeMaterializeV2SuccessPaths:
     ):
         """
         A fan-out risk detected while building the combined SQL from pre-agg
-        tables must be surfaced on the materialize response — this is when the
-        inflation gets baked into the cube, so it is the right moment to flag it.
+        tables rejects the materialization — this is when the inflation gets baked
+        into the cube. With `allow_fanout` it is surfaced on the response instead.
         """
         cube_name = "default.test_materialize_fanout_cube"
         await make_a_test_cube(
@@ -5439,9 +5439,18 @@ class TestCubeMaterializeV2SuccessPaths:
             return_value=mocker.MagicMock(urls=["http://workflow/cube-workflow"]),
         )
 
+        # The risk is baked into the cube, so the materialization is rejected...
         response = await client_with_repairs_cube.post(
             f"/cubes/{cube_name}/materialize",
             json={"strategy": "full", "schedule": "0 0 * * *"},
+        )
+        assert response.status_code == 422, response.json()
+        assert response.json()["errors"][0]["code"] == "FANOUT_RISK"
+
+        # ...unless the author accepts it; the warning is still surfaced.
+        response = await client_with_repairs_cube.post(
+            f"/cubes/{cube_name}/materialize",
+            json={"strategy": "full", "schedule": "0 0 * * *", "allow_fanout": True},
         )
 
         assert response.status_code == 200, response.json()

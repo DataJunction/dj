@@ -4156,6 +4156,133 @@ class TestDeployments:
         assert mock_qs.run_cube_backfill.call_args_list == []
 
     @pytest.mark.asyncio
+    async def test_deploy_cube_materialization_rejects_fanout(
+        self,
+        client,
+        mock_qs,
+    ):
+        """
+        A declared materialization fails when a cube dimension is joined through a
+        fan-out link and a metric adds up the duplicated rows: here a bridge joined
+        on one column of its two-column key. The failure names the cube, the link
+        and the metric. `allow_fanout: true` lets the same deploy succeed.
+        """
+        namespace = "cube_fanout"
+
+        def source(name: str, table: str, columns: list[tuple[str, str]]):
+            return SourceSpec(
+                name=name,
+                catalog="default",
+                schema="s02",
+                table=table,
+                columns=[ColumnSpec(name=col, type=type_) for col, type_ in columns],
+                owners=["dj"],
+            )
+
+        cube = CubeSpec(
+            name="cube_title",
+            metrics=["${prefix}total_impressions"],
+            dimensions=["${prefix}ads_f.dateint", "${prefix}title.genre"],
+            columns=[
+                ColumnSpec(
+                    name="${prefix}ads_f.dateint",
+                    partition=PartitionSpec(
+                        type=PartitionType.TEMPORAL,
+                        granularity=Granularity.DAY,
+                        format="yyyyMMdd",
+                    ),
+                ),
+            ],
+            materialization=MaterializationSpec(
+                schedule="0 6 * * *",
+                strategy=MaterializationStrategy.FULL,
+            ),
+            owners=["dj"],
+        )
+        nodes_list = [
+            source(
+                "ads_src",
+                "ads_f",
+                [("dateint", "int"), ("ad_id", "int"), ("impressions", "bigint")],
+            ),
+            source(
+                "ad_title_src",
+                "ad_title_r",
+                [("ad_id", "int"), ("title_id", "int")],
+            ),
+            source("title_src", "title_d", [("title_id", "int"), ("genre", "string")]),
+            TransformSpec(
+                name="ads_f",
+                query="SELECT dateint, ad_id, impressions FROM ${prefix}ads_src",
+                columns=[ColumnSpec(name="dateint", attributes=["dimension"])],
+                dimension_links=[
+                    DimensionJoinLinkSpec(
+                        dimension_node="${prefix}ad_title",
+                        join_on="${prefix}ads_f.ad_id = ${prefix}ad_title.ad_id",
+                    ),
+                ],
+                owners=["dj"],
+            ),
+            DimensionSpec(
+                name="ad_title",
+                query="SELECT ad_id, title_id FROM ${prefix}ad_title_src",
+                primary_key=["ad_id", "title_id"],
+                dimension_links=[
+                    DimensionJoinLinkSpec(
+                        dimension_node="${prefix}title",
+                        join_on="${prefix}ad_title.title_id = ${prefix}title.title_id",
+                    ),
+                ],
+                owners=["dj"],
+            ),
+            DimensionSpec(
+                name="title",
+                query="SELECT title_id, genre FROM ${prefix}title_src",
+                primary_key=["title_id"],
+                owners=["dj"],
+            ),
+            MetricSpec(
+                name="total_impressions",
+                query="SELECT SUM(impressions) FROM ${prefix}ads_f",
+                owners=["dj"],
+            ),
+            cube,
+        ]
+        cube_name = f"{namespace}.cube_title"
+        data = await deploy_and_wait(
+            client,
+            DeploymentSpec(namespace=namespace, nodes=nodes_list),
+        )
+        assert data["status"] == "failed", data
+        failed = [
+            result
+            for result in data["results"]
+            if result["name"] == cube_name
+            and result["deploy_type"] == "materialization"
+        ]
+        assert [result["status"] for result in failed] == ["failed"]
+        assert failed[0]["message"].startswith(
+            f"Cube `{cube_name}`: Cube `{cube_name}` cannot be materialized: its "
+            f"dimensions are joined through fan-out link(s) [{namespace}.ads_f -> "
+            f"{namespace}.ad_title (join does not cover primary key column(s) "
+            f"title_id)], and duplicated rows inflate metric(s) "
+            f"{namespace}.total_impressions.",
+        )
+        assert mock_qs.materialize_cube.call_count == 0
+
+        cube.materialization = MaterializationSpec(
+            schedule="0 6 * * *",
+            strategy=MaterializationStrategy.FULL,
+            allow_fanout=True,
+        )
+        data = await deploy_and_wait(
+            client,
+            DeploymentSpec(namespace=namespace, nodes=nodes_list),
+        )
+        assert data["status"] == "success", data
+        assert mock_qs.materialize_cube.call_count == 1
+
+    @pytest.mark.asyncio
     async def test_declared_retention_reaches_the_stored_config(
         self,
         session,

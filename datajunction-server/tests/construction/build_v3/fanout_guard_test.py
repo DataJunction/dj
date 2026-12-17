@@ -261,6 +261,7 @@ class TestFanoutGuardWarns:
                     "dimension": "v3.order_promotion",
                     "role": None,
                     "join_cardinality": "one_to_many",
+                    "uncovered_primary_key": ["promo_code"],
                 },
             ],
             "parent": "v3.order_details",

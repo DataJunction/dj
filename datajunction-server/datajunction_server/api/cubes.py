@@ -15,6 +15,7 @@ from datajunction_server.construction.build_v3.combiners import (
     build_combiner_sql_from_preaggs,
 )
 from datajunction_server.construction.build_v3.cte import strip_role_suffix
+from datajunction_server.construction.build_v3.fanout import raise_for_fanout
 from datajunction_server.construction.build_v3.cube_matcher import (
     _metric_graph_has_reaggregate,
     validate_cube_reaggregate_materialization,
@@ -610,6 +611,12 @@ async def materialize_cube(
             message=f"Failed to generate combined SQL: {e!s}",
             http_status_code=HTTPStatus.BAD_REQUEST,
         ) from e
+
+    raise_for_fanout(
+        name,
+        combined_result.warnings,
+        allow_fanout=data.allow_fanout,
+    )
 
     # For incremental strategy, we need a temporal partition — either the cube
     # has one declared on its own column, or the upstream pre-aggs surface one.
