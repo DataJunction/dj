@@ -1731,8 +1731,9 @@ async def test_statistical_combiner_text_computes_the_function(
         "CREATE TABLE parent_node AS SELECT * FROM (VALUES "
         "(1.0, 2.0), (2.0, 4.0), (3.0, 7.0), (5.0, 6.0)) AS t(price, quantity)",
     )
+    assert all(m.aggregation for m in measures)
     accumulate = ", ".join(
-        f"{m.aggregation if '(' in m.aggregation else f'{m.aggregation}({m.expression})'}"
+        f"{m.aggregation if '(' in (m.aggregation or '') else f'{m.aggregation}({m.expression})'}"
         f" AS {m.name}"
         for m in measures
     )
