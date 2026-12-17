@@ -100,15 +100,21 @@ async def test_capture_and_schedule_pass_the_same_planned_manifest():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "planned_versions,current_versions",
+    "planned_versions,current_versions,known_semantic,known_storage",
     [
-        ({}, []),
-        ({"ns.cube": "v1.0"}, [("ns.cube", "v2.0")]),
+        ({}, [], True, True),
+        ({"": "v1.0"}, [], True, True),
+        ({"ns.cube": ""}, [], True, True),
+        ({"ns.cube": "v1.0"}, [("ns.cube", "v2.0")], True, True),
+        ({"ns.cube": "v1.0"}, [], False, True),
+        ({"ns.cube": "v1.0"}, [], True, False),
     ],
 )
-async def test_capture_returns_unknown_without_a_matching_version_snapshot(
+async def test_capture_requires_known_fingerprints_and_a_matching_version_snapshot(
     planned_versions,
     current_versions,
+    known_semantic,
+    known_storage,
 ):
     revision = SimpleNamespace(
         name="ns.cube",
@@ -137,13 +143,13 @@ async def test_capture_returns_unknown_without_a_matching_version_snapshot(
             new_callable=AsyncMock,
             return_value=SimpleNamespace(
                 current={},
-                proposed={revision.name: semantic},
+                proposed={revision.name: semantic if known_semantic else "unknown"},
                 comparisons={},
             ),
         ),
         patch(
             "datajunction_server.internal.materializations.materialization_contract",
-            return_value=contract,
+            return_value=contract if known_storage else None,
         ),
     ):
         manifest = await capture_materialization_fingerprint(
@@ -195,6 +201,16 @@ async def test_availability_receipt_is_bound_to_plan_and_does_not_inherit_other_
         )
         assert revision.availability.valid_through_ts == 1
         assert revision.availability.min_temporal_partition == ["new"]
+        data.links = {"fingerprint_v2": {}}
+        with pytest.raises(DJInvalidInputException, match="planned materialization"):
+            await add_availability_state(
+                revision.name,
+                data,
+                session=session,
+                current_user=SimpleNamespace(username="dj"),
+                access_checker=access,
+                save_history=AsyncMock(),
+            )
         data.links = {"fingerprint_v2": _manifest("c")}
         with pytest.raises(DJInvalidInputException, match="planned materialization"):
             await add_availability_state(
