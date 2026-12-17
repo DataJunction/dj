@@ -264,7 +264,8 @@ async def test_yaml_changes_reach_preview_deployment_and_sql(
     deployed = await submit(client, project)
     after = await revisions(client, project)
     expected_updates = {edited_node} if tier != "none" else set()
-    if expected_updates and edited_node != "unrelated":
+    # Only a major upstream change rebuilds the cube; metadata (minor) leaves it alone.
+    if expected_updates and edited_node != "unrelated" and tier == "major":
         expected_updates.add("revenue_cube")
     for name, result in deployed.items():
         # Preview and execution must describe the same proposed graph, including

@@ -7121,8 +7121,10 @@ class TestStopStaleCubeMaterializationWorkflows:
         leaving v1.0's workflow running would mean the current revision has no
         materialization at all while a superseded one keeps posting availability.
 
-        `previous_table_usable` records that this rebuild can adopt the existing
-        data rather than needing a fresh build.
+        `previous_table_usable` records that the existing data is still valid. A
+        fused cube materialization that records its workflow names is adopted
+        instead (see `test_trivial_cube_edit_adopts_the_materialization`), but this
+        legacy job has no recorded workflow names, so it is rebuilt.
         """
         cube_name = "default.swap_workflows_trivial_change"
         await self._make_materialized_cube(client_with_repairs_cube, cube_name)

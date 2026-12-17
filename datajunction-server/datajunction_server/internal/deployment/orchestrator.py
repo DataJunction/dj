@@ -3218,9 +3218,12 @@ class DeploymentOrchestrator:
         cubes_to_deploy = [
             node for node in plan.to_deploy if isinstance(node, CubeSpec)
         ]
+        cubes_to_deploy, skipped_results = self._drop_cubes_below_metadata_changes(
+            cubes_to_deploy,
+        )
 
         if not cubes_to_deploy:
-            return []
+            return skipped_results
 
         logger.info("Starting bulk deployment of %d cubes", len(cubes_to_deploy))
         start = time.perf_counter()
@@ -3279,7 +3282,46 @@ class DeploymentOrchestrator:
             "dj.deployment.deploy_cubes_count",
             len(nodes),
         )
-        return deployment_results
+        return skipped_results + deployment_results
+
+    def _drop_cubes_below_metadata_changes(
+        self,
+        cubes: list[CubeSpec],
+    ) -> tuple[list[CubeSpec], list[DeploymentResult]]:
+        """Take out the cubes that only a metadata change upstream pulled in.
+
+        The plan pulls an unchanged cube into the deploy when any node above it
+        changes (`_cubes_below_changed_nodes`), because the tiers are not known
+        until those nodes are deployed. Cubes deploy after every non-cube node, so
+        the tiers are known here. A MINOR change on a non-cube node is metadata
+        only, so it changes no row the cube serves. A new cube revision for it
+        would rebuild the materialization, start a new workflow and leave a gap
+        until its first run. `propagate_update_downstream` applies the same rule
+        on the PATCH path.
+
+        Returns the cubes to deploy, and a skipped result for each cube taken out.
+        """
+        kept: list[CubeSpec] = []
+        skipped: list[DeploymentResult] = []
+        for spec in cubes:
+            name = spec.rendered_name
+            if (
+                name in self._cubes_bumped_by_upstream
+                and self._inherited_change_tier(name) < ChangeTier.MAJOR
+            ):
+                skipped.append(
+                    DeploymentResult(
+                        name=name,
+                        deploy_type=DeploymentResult.Type.NODE,
+                        status=DeploymentResult.Status.SKIPPED,
+                        operation=DeploymentResult.Operation.NOOP,
+                        message="Unchanged (upstream changes are metadata only)",
+                        change_tier=change_tier_name(ChangeTier.NONE),
+                    ),
+                )
+                continue
+            kept.append(spec)
+        return kept, skipped
 
     async def _swap_cube_materializations(
         self,
