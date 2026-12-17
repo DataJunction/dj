@@ -444,7 +444,7 @@ async def get_node_checks(
         session,
         name,
         options=[
-            joinedload(Node.current).options(*NodeRevision.default_load_options()),
+            joinedload(Node.current).options(*NodeRevision.cube_load_options()),
             selectinload(Node.tags),
             selectinload(Node.owners),
         ],

@@ -12957,6 +12957,52 @@ async def test_node_checks_endpoint_evaluates_the_current_node(
 
 
 @pytest.mark.asyncio
+async def test_node_checks_endpoint_evaluates_a_cube(module__client_with_roads):
+    """
+    A cube reads its metrics and dimensions off its cube elements, which the
+    checks endpoint has to load up front rather than lazily.
+    """
+    namespace = f"cubechecks{uuid.uuid4().hex[:8]}"
+    await deploy_and_poll(
+        module__client_with_roads,
+        DeploymentSpec(
+            namespace=namespace,
+            nodes=[
+                CubeSpec(
+                    name="repairs_cube",
+                    description="Cube for analyzing repair orders.",
+                    metrics=["default.num_repair_orders"],
+                    dimensions=["default.hard_hat.state"],
+                ),
+            ],
+            checks=[
+                DeploymentCheckSpec(
+                    name="demo.described",
+                    condition="node.description != ''",
+                    gate="warn",
+                ),
+            ],
+        ),
+    )
+
+    response = await module__client_with_roads.get(
+        f"/nodes/{namespace}.repairs_cube/checks/",
+    )
+    assert response.json() == {
+        "node": f"{namespace}.repairs_cube",
+        "checks": [
+            {
+                "check": "demo.described",
+                "verdict": "passed",
+                "gate": "warn",
+                "description": "",
+            },
+        ],
+        "rulesets": [],
+    }
+
+
+@pytest.mark.asyncio
 async def test_node_checks_endpoint_is_null_without_a_governing_manifest(
     module__client_with_roads,
 ):
