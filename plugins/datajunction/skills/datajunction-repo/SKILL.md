@@ -298,8 +298,9 @@ query: |
     ) AS total_revenue
   FROM finance.transactions
 
-required_dimensions:
-  - common.dimensions.date.dateint
+required_filters:
+  - dimension: common.dimensions.date.dateint
+    # No default: the caller must supply a date filter.
 
 metric_metadata:
   direction: higher_is_better
@@ -315,9 +316,14 @@ mode: published
 **Important metric rules** (see `datajunction-semantic-model` for full discussion):
 - ✅ **ALWAYS specify owners** — critical for governance
 - ❌ **No WHERE clauses** in metric queries (use CASE WHEN instead)
-- ✅ **Include required_dimensions** for time-based metrics
+- ✅ **Use `required_dimensions` for required grouping grain**, such as a window function's ORDER BY dimension. It does not require a filter; do not add a date dimension merely to force date filtering
 - ✅ **Add metric_metadata** for direction and unit
-- ✅ **Use `required_filters` and `recommended_filters`** to say which dimension attributes a query must or should filter. Give an entry a `default` filter if callers should not have to send one; without it, a query that omits the filter is rejected
+- ✅ **Use top-level `required_filters` to require filtering** on dimension attributes. Omit `default` to require a caller-supplied filter; set it only when DJ should apply a fallback filter
+- ✅ **Use `recommended_filters` for advisory filters**. Missing recommended filters without defaults produce warnings rather than rejecting the query
+
+Required grouping and filtering are independent: use both only when both are needed.
+A required date filter does not enforce single-date selection; consumers must still
+select one snapshot for a point-in-time total.
 
 ### Transform Node YAML
 

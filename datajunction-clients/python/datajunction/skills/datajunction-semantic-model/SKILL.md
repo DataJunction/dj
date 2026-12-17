@@ -287,6 +287,22 @@ SELECT
 
 Same shape for MoM (`month_code`), QoQ (`quarter_code`), YoY (`year`).
 
+### Required grouping vs required filtering
+
+- **`required_dimensions`** requires grouping by the listed dimensions. Use it when
+  the metric's meaning depends on that grain, such as a window function's ORDER BY
+  dimension. Adding `dateint` here does **not** require a date filter.
+- **`required_filters`** requires filters on the listed dimension attributes. To
+  require the caller to supply a date filter, declare the date attribute and omit
+  `default`. If a `default` is present, DJ applies it when the caller omits the filter.
+- **`recommended_filters`** is advisory: a missing filter without a default produces
+  a warning instead of rejecting the query.
+
+These are independent requirements. Use both required fields only when the metric
+needs both grouping and filtering. A required date filter does not enforce a single
+date; document single-snapshot semantics separately for point-in-time totals.
+See `datajunction-repo` for YAML and `datajunction-api` for JSON examples.
+
 ### Metric metadata quick reference
 
 | Field | Required | Valid Values | Notes |
@@ -298,7 +314,9 @@ Same shape for MoM (`month_code`), QoQ (`quarter_code`), YoY (`year`).
 | `unit` | ❌ Optional | `dollar` / `unitless` / **⚠️ NOT `count`** | Server rejects `count` — use `unitless` |
 | `mode` | ❌ Optional | `draft` / `published` | Default: `published` |
 | `fixed_grain` | ❌ Optional | List of dimension names | Grain the aggregate is computed at; omit for query grain, `[]` for global |
-| `required_dimensions` | ❌ Optional | List of dimension names | For time-based / windowed metrics |
+| `required_dimensions` | ❌ Optional | List of dimension names | Required grouping grain; does not require filters |
+| `required_filters` | ❌ Optional | List of `{dimension, default?}` entries | Required filters; omit `default` to require caller input |
+| `recommended_filters` | ❌ Optional | List of `{dimension, default?}` entries | Advisory filters; missing ones without defaults produce warnings |
 | `owners` | ❌ Optional but strongly recommended | List of email addresses | Prefer team emails |
 
 ### Key patterns summary
@@ -307,6 +325,7 @@ Same shape for MoM (`month_code`), QoQ (`quarter_code`), YoY (`year`).
 - **Use CASE WHEN** instead of WHERE clauses for filtering
 - **Window functions** enable rolling windows and period-over-period comparisons
 - **required_dimensions** should include the dimension used in window ORDER BY clauses
+- **required_filters** without a `default` requires a caller-supplied filter; `required_dimensions` does not
 - **Derived metrics** can reference other metrics for ratios and calculations
 - **Always specify owners** — use team emails for sustainability
 
@@ -335,7 +354,9 @@ When a user arrives with an existing SQL query and wants to express it as DJ nod
 **4. Apply the reusability rule.** Even if the user's query has aggregates *only* inside a ratio expression, decompose them: one named base metric per aggregate, then a derived metric for the ratio.
 
 **5. Handle WHERE clauses correctly.** A `WHERE` in the user's query is one of two things:
-- A **dimensional filter** the consumer should apply at query time → keep it out of the metric definition entirely.
+- A **dimensional filter** the consumer should apply at query time → keep it out of
+  the metric's SQL query. If callers must supply it, declare it in `required_filters`
+  without a `default`; use `recommended_filters` for advisory guidance.
 - **Part of the metric's identity** → bake it into the aggregate as `CASE WHEN`, not as a `WHERE` on the metric's query.
 
 **6. Name things meaningfully.** Propose readable, business-meaningful names that match what a stakeholder would call the metric or entity.
