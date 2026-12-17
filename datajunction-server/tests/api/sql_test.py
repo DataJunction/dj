@@ -3249,6 +3249,7 @@ async def test_get_sql_for_metrics_orderby_not_in_dimensions_no_access(
     )
 
 
+@pytest.mark.run_background_tasks
 @pytest.mark.asyncio
 async def test_sql_structs(module__client_with_examples: AsyncClient):
     """

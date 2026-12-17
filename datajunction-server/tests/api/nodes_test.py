@@ -3343,6 +3343,7 @@ class TestNodeCRUD:
         assert response.status_code == 404
         assert data["message"] == "A node with name `something` does not exist."
 
+    @pytest.mark.run_background_tasks
     @pytest.mark.asyncio
     async def test_update_node_with_deactivated_children(
         self,
@@ -6012,6 +6013,7 @@ class TestValidateNodes:
             "default.long_events_distinct_countries",
         }
 
+    @pytest.mark.run_background_tasks
     @pytest.mark.asyncio
     async def test_node_upstreams(self, client_with_event: AsyncClient):
         """
@@ -7410,6 +7412,7 @@ async def test_node_similarity(
     }
 
 
+@pytest.mark.run_background_tasks
 @pytest.mark.asyncio
 async def test_resolving_downstream_status(
     client_with_service_setup: AsyncClient,

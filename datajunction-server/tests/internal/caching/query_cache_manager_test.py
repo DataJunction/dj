@@ -738,3 +738,14 @@ async def test_hit_ends_transaction_before_queueing_refresh(hot_manager):
     qcm._pending_refresh_keys.clear()
     await hit()
     assert (order, session.commit.await_count) == (["commit", "queued"], 1)
+
+
+def test_refresh_semaphore_is_created_once():
+    """
+    Every refresh in a process shares one semaphore, created on first use.
+    """
+    from datajunction_server.internal.caching import query_cache_manager as qcm
+
+    with patch.object(qcm, "_refresh_semaphore", None):
+        first = qcm._get_refresh_semaphore()
+        assert qcm._get_refresh_semaphore() is first
