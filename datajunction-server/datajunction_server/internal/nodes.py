@@ -10,6 +10,7 @@ from typing import Any, cast
 
 from fastapi import BackgroundTasks, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy import inspect as sqla_inspect
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -2631,6 +2632,35 @@ async def _propagate_update_downstream(
         await session.commit()
 
 
+def can_copy_without_loading(revision: NodeRevision) -> bool:
+    """
+    Whether ``copy_existing_node_revision`` can read this revision as it is.
+
+    True only when everything the copy reads is already loaded, so it never
+    triggers a lazy load. Anything missing or expired makes it False, and the
+    caller loads the revision instead.
+    """
+    needed = {
+        "columns",
+        "catalog",
+        "parents",
+        "materializations",
+        "required_dimensions",
+        "metric_metadata",
+        "dimension_links",
+    }
+    if sqla_inspect(revision).unloaded & needed:
+        return False
+    return all(
+        not (sqla_inspect(column).unloaded & {"attributes", "partition"})
+        and all(
+            "attribute_type" not in sqla_inspect(attribute).unloaded
+            for attribute in column.attributes
+        )
+        for column in revision.columns
+    )
+
+
 def copy_existing_node_revision(old_revision: NodeRevision, current_user: User):
     """
     Create an exact copy of the node revision
@@ -3936,20 +3966,30 @@ async def create_new_revision_for_dimension_link_update(
     # Load the NodeRevision at the locked version with all sub-relationships needed by
     # copy_existing_node_revision. This handles the case where another concurrent request
     # already bumped current_version between when we originally loaded `node` and now.
-    current_revision = (
-        (
-            await session.execute(
-                select(NodeRevision)
-                .where(
-                    NodeRevision.node_id == node.id,
-                    NodeRevision.version == fresh_version,
+    loaded_revision = None if "current" in sqla_inspect(node).unloaded else node.current
+    if (
+        loaded_revision is not None
+        and loaded_revision.version == fresh_version
+        and can_copy_without_loading(loaded_revision)
+    ):
+        # The caller already loaded this very revision; querying it again would
+        # return the same instance.
+        current_revision = loaded_revision
+    else:
+        current_revision = (
+            (
+                await session.execute(
+                    select(NodeRevision)
+                    .where(
+                        NodeRevision.node_id == node.id,
+                        NodeRevision.version == fresh_version,
+                    )
+                    .options(*NodeRevision.default_load_options()),
                 )
-                .options(*NodeRevision.default_load_options()),
             )
+            .unique()
+            .scalar_one()
         )
-        .unique()
-        .scalar_one()
-    )
 
     node.current_version = fresh_version
 
