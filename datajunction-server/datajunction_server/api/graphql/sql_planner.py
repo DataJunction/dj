@@ -222,15 +222,16 @@ DIMENSION_LINK = FieldType(
 # One association row per revision is the norm. The ORM relationship is a
 # scalar (``uselist=False``) but nothing prevents several rows, and then it picks
 # one in no defined order; so the join also counts the rows and the planner
-# declines for a revision that has more than one.
+# declines for a revision that has more than one. It is lateral, so it looks up
+# only the rows of each requested revision by ``node_id`` instead of grouping the
+# whole table.
 _AVAILABILITY_PICK = (
     sa.select(
-        NodeAvailabilityState.node_id.label("node_id"),
         sa.func.min(NodeAvailabilityState.availability_id).label("availability_id"),
         sa.func.count().label("matches"),
     )
-    .group_by(NodeAvailabilityState.node_id)
-    .subquery("availability_pick")
+    .where(NodeAvailabilityState.node_id == NodeRevision.id)
+    .lateral("availability_pick")
 )
 
 # The ``AvailabilityState`` fields the existing resolver reads.
@@ -379,7 +380,7 @@ REVISION = FieldType(
                 AvailabilityState,
                 AvailabilityState.id == _AVAILABILITY_PICK.c.availability_id,
             ),
-            _AVAILABILITY_PICK.c.node_id == NodeRevision.id,
+            sa.true(),
             AVAILABILITY,
         ),
     },
