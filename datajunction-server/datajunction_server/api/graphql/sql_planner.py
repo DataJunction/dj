@@ -32,6 +32,10 @@ from datajunction_server.api.graphql.utils import (
     resolver_session,
 )
 from datajunction_server.database.attributetype import AttributeType
+from datajunction_server.database.availabilitystate import (
+    AvailabilityState,
+    NodeAvailabilityState,
+)
 from datajunction_server.database.catalog import Catalog
 from datajunction_server.database.dimensionlink import DimensionLink
 from datajunction_server.database.node import (
@@ -120,7 +124,15 @@ class FieldType:
     loaded: dict[str, Loaded] = field(default_factory=dict)
     # Attributes the existing resolvers read that the SQL planner never fetches.
     defaults: dict[str, Any] = field(default_factory=dict)
-    finish: Callable[[PlannedRow], None] | None = None
+    # Per derived field, run on each row once its sub-selection is loaded.
+    finish: dict[str, Callable[[PlannedRow], None]] = field(default_factory=dict)
+    # Scalars selected whenever the type is, for ``check``.
+    always: tuple[str, ...] = ()
+    # Scalars that may carry a sub-selection: one column the existing resolver
+    # turns into objects, so the sub-selection needs no fetching of its own.
+    structured: frozenset[str] = frozenset()
+    # Run on each row's values as it is hydrated; may raise ``Decline``.
+    check: Callable[[dict[str, Any]], None] | None = None
 
 
 USER = FieldType(
@@ -204,6 +216,59 @@ DIMENSION_LINK = FieldType(
             required=True,
         ),
     },
+)
+
+
+# One association row per revision is the norm. The ORM relationship is a
+# scalar (``uselist=False``) but nothing prevents several rows, and then it picks
+# one in no defined order; so the join also counts the rows and the planner
+# declines for a revision that has more than one. It is lateral, so it looks up
+# only the rows of each requested revision by ``node_id`` instead of grouping the
+# whole table.
+_AVAILABILITY_PICK = (
+    sa.select(
+        sa.func.min(NodeAvailabilityState.availability_id).label("availability_id"),
+        sa.func.count().label("matches"),
+    )
+    .where(NodeAvailabilityState.node_id == NodeRevision.id)
+    .lateral("availability_pick")
+)
+
+# The ``AvailabilityState`` fields the existing resolver reads.
+AVAILABILITY_FIELDS = (
+    "catalog",
+    "schema_",
+    "table",
+    "valid_through_ts",
+    "url",
+    "categorical_partitions",
+    "temporal_partitions",
+    "min_temporal_partition",
+    "max_temporal_partition",
+    "partitions",
+)
+
+
+def _check_one_availability(values: dict[str, Any]) -> None:
+    if values["_matches"] != 1:
+        raise Decline("ambiguous_availability")
+    # The resolver reads ``partitions`` whatever is selected, and the stored JSON
+    # dicts are not what it expects, so it fails on any partition. Leave that to
+    # the ORM path rather than answer differently.
+    if values["partitions"]:
+        raise Decline("availability_partitions")
+
+
+AVAILABILITY = FieldType(
+    key=AvailabilityState.id,
+    scalars={
+        **{name: getattr(AvailabilityState, name) for name in AVAILABILITY_FIELDS},
+        "_matches": _AVAILABILITY_PICK.c.matches,
+    },
+    # Fields the resolver reads that were not selected.
+    defaults={name: None for name in AVAILABILITY_FIELDS},
+    always=("_matches", "partitions"),
+    check=_check_one_availability,
 )
 
 
@@ -316,9 +381,21 @@ REVISION = FieldType(
         "custom_metadata": NodeRevision.custom_metadata,
         "schema_": NodeRevision.schema_,
         "table": NodeRevision.table,
+        "required_filters": NodeRevision.required_filters,
     },
+    structured=frozenset({"required_filters"}),
     to_one={
         "catalog": ToOne(Catalog, Catalog.id == NodeRevision.catalog_id, CATALOG),
+        # Through the association table, as the ORM relationship does.
+        "availability": ToOne(
+            sa.join(
+                _AVAILABILITY_PICK,
+                AvailabilityState,
+                AvailabilityState.id == _AVAILABILITY_PICK.c.availability_id,
+            ),
+            sa.true(),
+            AVAILABILITY,
+        ),
     },
     to_many={
         "columns": ToMany(
@@ -342,11 +419,13 @@ REVISION = FieldType(
         # Cube elements are only listed for cube revisions, so ``type`` is needed.
         "cube_metrics": Derived(needs={"type": None}),
         "cube_dimensions": Derived(needs={"type": None}),
+        # Only metrics have required filters, so ``type`` is needed.
+        "required_filters": Derived(needs={"type": None}),
         "primary_key": Derived(
             needs={"columns": {"name": None, "_primary_key_attribute": {"id": None}}},
         ),
     },
-    finish=_set_primary_key,
+    finish={"primary_key": _set_primary_key},
 )
 
 # The same join the ORM's ``Node.current`` relationship uses.
@@ -453,9 +532,12 @@ def _compile(ftype: FieldType, selection: dict[str, Any]) -> Level:
         if to_one.required and name not in selection:
             selection[name] = {next(iter(to_one.type.scalars)): None}
 
+    for name in ftype.always:
+        selection.setdefault(name, None)
+
     level = Level(ftype)
     for name, sub in selection.items():
-        if name in ftype.scalars and sub is None:
+        if name in ftype.scalars and (sub is None or name in ftype.structured):
             level.scalars.append((name, ftype.scalars[name]))
         elif name in ftype.to_one and sub:
             level.ones.append(
@@ -514,6 +596,8 @@ def _hydrate(level: Level, row) -> PlannedRow:
     values = dict(level.type.defaults)
     for name, pos in level.scalar_pos:
         values[name] = row[pos]
+    if level.type.check:
+        level.type.check(values)
     for name, presence, sub in level.one_pos:
         values[name] = None if row[presence] is None else _hydrate(sub, row)
     if level.key_pos is not None:
@@ -555,9 +639,10 @@ async def _load_level(session, level: Level, rows: list[PlannedRow]) -> None:
     for load in {loaded.load for loaded in level.loaded}:
         await load(session, rows)
 
-    if level.type.finish and level.derived:
-        for row in rows:
-            level.type.finish(row)
+    for name in level.derived:
+        if name in level.type.finish:
+            for row in rows:
+                level.type.finish[name](row)
 
 
 @dataclass
@@ -712,6 +797,10 @@ async def find_nodes_planned(
                 )
 
                 await _attach_git_info(info, nodes)  # type: ignore[arg-type]
+    except Decline as reason:  # only known once the rows are read
+        logger.debug("graphql SQL planner declined: %s", reason)
+        count("dj.graphql.sql_planner", result="declined", reason=reason.reason)
+        return None
     except Exception:
         count("dj.graphql.sql_planner", result="errored")
         raise
