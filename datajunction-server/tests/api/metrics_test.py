@@ -2052,3 +2052,72 @@ async def test_common_dimensions_query_count(
     assert counts["same_parent"] == counts["one"], counts
     assert counts["one"] <= 11, counts
     assert counts["two_parents"] <= 16, counts
+
+
+COMMON_DIMENSIONS_GRAPHQL = """
+query CommonDimensions($nodes: [String!]) {
+  commonDimensions(nodes: $nodes) {
+    name
+  }
+}
+"""
+
+
+async def _graphql_common_dimensions(client: AsyncClient, *nodes: str) -> list[str]:
+    response = await client.post(
+        "/graphql",
+        json={"query": COMMON_DIMENSIONS_GRAPHQL, "variables": {"nodes": nodes}},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert "errors" not in body, body
+    return [dim["name"] for dim in body["data"]["commonDimensions"]]
+
+
+@pytest.mark.asyncio
+async def test_graphql_common_dimensions_match_rest(
+    module__client_with_build_v3: AsyncClient,
+) -> None:
+    """
+    The GraphQL query returns the same dimensions as the REST endpoint.
+    """
+    client = module__client_with_build_v3
+    assert await _graphql_common_dimensions(
+        client,
+        "v3.total_revenue",
+        "v3.page_view_count",
+    ) == [name for name, _ in V3_PARTIAL_OVERLAP]
+
+    single = await _common_dimensions(client, "v3.total_revenue")
+    assert await _graphql_common_dimensions(client, "v3.total_revenue") == [
+        dim["name"] for dim in single.json()
+    ]
+    # A node with nothing in common with the others leaves nothing in common
+    assert (
+        await _graphql_common_dimensions(client, "v3.total_revenue", "v3.customer")
+        == []
+    )
+
+
+@pytest.mark.asyncio
+async def test_graphql_common_dimensions_query_count(
+    client_with_build_v3: AsyncClient,
+    session: AsyncSession,
+    capture_queries: list[str],
+) -> None:
+    """
+    Metrics that share a parent cost no more statements than one metric.
+    """
+    auth_tables = ("FROM users", "FROM group_members", "FROM role_assignments")
+    counts = {}
+    for key, metrics in {
+        "one": ("v3.total_revenue",),
+        "same_parent": ("v3.total_revenue", "v3.order_count", "v3.avg_unit_price"),
+    }.items():
+        session.expunge_all()
+        del capture_queries[:]
+        await _graphql_common_dimensions(client_with_build_v3, *metrics)
+        counts[key] = len(
+            [q for q in capture_queries if not any(t in q for t in auth_tables)],
+        )
+    assert counts["same_parent"] == counts["one"], counts

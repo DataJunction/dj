@@ -1118,22 +1118,6 @@ async def get_filter_only_dimensions(
     return filter_only_dimensions
 
 
-async def group_dimensions_by_name(
-    session: AsyncSession,
-    node: Node,
-) -> dict[str, list[DimensionAttributeOutput]]:
-    """
-    Group the dimensions for the node by the dimension attribute name
-    """
-    return {
-        k: list(v)
-        for k, v in itertools.groupby(
-            await get_dimensions(session, node),
-            key=lambda dim: dim.name,
-        )
-    }
-
-
 @dataclass
 class SharedDimensionsResult:
     """Result of get_shared_dimensions, carrying both the shared list and per-metric detail."""
@@ -1404,17 +1388,25 @@ async def get_common_dimensions(session: AsyncSession, nodes: list[Node]):
     if not nodes:
         return []
 
-    common = await group_dimensions_by_name(session, nodes[0])
-    for node in nodes[1:]:
-        node_dimensions = await group_dimensions_by_name(session, node)
-
-        # Merge each set of dimensions based on the name and path
-        to_delete = set(common.keys() - node_dimensions.keys())
-        common_dim_keys = common.keys() & list(node_dimensions.keys())
-        if not common_dim_keys:
+    revisions = await _get_current_revisions(session, nodes)
+    common: dict[str, list[DimensionAttributeOutput]] = {}
+    for index, node in enumerate(nodes):
+        node_dimensions = {
+            name: list(group)
+            for name, group in itertools.groupby(
+                await get_dimensions_dag(session, revisions[node.id]),
+                key=lambda dim: dim.name,
+            )
+        }
+        common = (
+            node_dimensions
+            if index == 0
+            else {
+                name: dims for name, dims in common.items() if name in node_dimensions
+            }
+        )
+        if not common:
             return []
-        for dim_key in to_delete:  # pragma: no cover
-            del common[dim_key]  # pragma: no cover
     return sorted(
         [y for x in common.values() for y in x],
         key=lambda x: (x.name, x.path),
