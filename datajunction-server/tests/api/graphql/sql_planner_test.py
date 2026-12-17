@@ -375,9 +375,15 @@ async def test_planner_main_sql_snapshot() -> None:
             None,
         ),
         (
-            '{ findNodesPaginated(limit: 5, tags: ["alpha"]) { edges { node { name tags { name } } } } }',
+            '{ findNodesPaginated(limit: 5, tags: ["alpha"], fragment: "repair") '
+            "{ edges { node { name tags { name } } } } }",
             None,
         ),
+        # The same declines for the plain list.
+        ("{ findNodes(limit: 5, ascending: true) { name } }", None),
+        ("{ findNodes(limit: 5, orderBy: NAME) { name } }", None),
+        ('{ findNodes(limit: 5, tags: ["alpha"], search: "repair") { name } }', None),
+        ("{ findNodes(limit: 5) { name current { query } } }", None),
     ],
 )
 async def test_planner_falls_back(
@@ -477,3 +483,217 @@ async def test_planner_cursors_work_across_paths(seeded: AsyncClient) -> None:
     assert mixed == reference
     mixed, _ = await crawl(seeded, [not flag for flag in alternating])
     assert mixed == reference
+
+
+FIND_NODES_QUERY = """
+query Q($limit: Int, $tags: [String!], $types: [NodeType!]) {
+  findNodes(limit: $limit, tags: $tags, nodeTypes: $types) {
+    name tags { name }
+    gitInfo { repo branch defaultBranch isDefaultBranch path parentNamespace gitOnly }
+    createdBy { username } owners { username }
+    current { description displayName }
+  }
+}
+"""
+
+
+async def planned_and_orm(client, query, variables):
+    """Both paths' responses, and whether the planner served the planned one."""
+    with sql_planner(False):
+        orm = await graphql(client, query, variables)
+    with (
+        sql_planner(True),
+        mock.patch.object(
+            nodes_queries,
+            "find_nodes_by",
+            wraps=nodes_queries.find_nodes_by,
+        ) as orm_path,
+    ):
+        planned = await graphql(client, query, variables)
+    assert "errors" not in planned, planned
+    return orm, planned, orm_path.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [None, 3, 1000])
+async def test_find_nodes_planned_matches_orm_path(
+    seeded: AsyncClient,
+    limit: int | None,
+) -> None:
+    """The plain list is served by the planner with the ORM path's result and limit."""
+    orm, planned, served = await planned_and_orm(
+        seeded,
+        FIND_NODES_QUERY,
+        {"limit": limit},
+    )
+    assert served
+    assert planned == orm
+    nodes = planned["data"]["findNodes"]
+    if limit == 3:
+        assert len(nodes) == 3
+    else:
+        assert len(nodes) > 3  # the default and a large limit are not clipped
+    assert "default.municipality_dim" not in {n["name"] for n in nodes}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tags,expected",
+    [
+        (["alpha"], {"default.repair_orders"}),
+        (["beta"], {"default.repair_orders", "default.hard_hat"}),
+        (["alpha", "beta"], {"default.repair_orders", "default.hard_hat"}),
+        (["ALPHA"], set()),
+        (["nope"], set()),
+        (["nope", "alpha"], {"default.repair_orders"}),
+    ],
+)
+async def test_tags_filter_matches_orm_path(
+    seeded: AsyncClient,
+    tags: list[str],
+    expected: set[str],
+) -> None:
+    """Tags filter is any-of, by exact name, for findNodes and findNodesPaginated."""
+    orm, planned, served = await planned_and_orm(
+        seeded,
+        FIND_NODES_QUERY,
+        {"tags": tags},
+    )
+    assert served
+    assert planned == orm
+    assert {n["name"] for n in planned["data"]["findNodes"]} == expected
+    # A node with several matching tags is returned once.
+    assert len(planned["data"]["findNodes"]) == len(expected)
+
+    paginated = (
+        "query Q($tags: [String!]) { findNodesPaginated(limit: 50, tags: $tags) "
+        "{ edges { node { name tags { name } } } } }"
+    )
+    orm, planned, served = await planned_and_orm(seeded, paginated, {"tags": tags})
+    assert served
+    assert planned == orm
+    assert {
+        e["node"]["name"] for e in planned["data"]["findNodesPaginated"]["edges"]
+    } == (expected)
+
+
+@pytest.mark.asyncio
+async def test_tags_filter_applies_before_the_limit(seeded: AsyncClient) -> None:
+    """Untagged nodes would fill a small page if tags were ignored."""
+    untagged = await graphql(seeded, "{ findNodes(limit: 2) { name } }")
+    assert {n["name"] for n in untagged["data"]["findNodes"]} != {
+        "default.repair_orders",
+        "default.hard_hat",
+    }
+    orm, planned, served = await planned_and_orm(
+        seeded,
+        FIND_NODES_QUERY,
+        {"tags": ["beta"], "limit": 2},
+    )
+    assert served
+    assert planned == orm
+    assert {n["name"] for n in planned["data"]["findNodes"]} == {
+        "default.repair_orders",
+        "default.hard_hat",
+    }
+
+
+@pytest.mark.asyncio
+async def test_find_nodes_tagged_cubes(
+    seeded: AsyncClient,
+    session: AsyncSession,
+) -> None:
+    """The gateway shape: tagged cubes only, though a newer untagged cube exists."""
+    from .sql_planner_cubes_test import create_cube
+
+    # Git-managed namespaces reject edits; lift that while building the data.
+    namespace = (
+        await session.execute(
+            sa.select(NodeNamespace).where(NodeNamespace.namespace == "default"),
+        )
+    ).scalar_one()
+    repo = namespace.github_repo_path
+    namespace.github_repo_path = None
+    await session.commit()
+    await create_cube(seeded, "default.cube_tagged_a", 1, 1)
+    await create_cube(seeded, "default.cube_tagged_b", 2, 2)
+    await create_cube(seeded, "default.cube_untagged", 1, 1)
+    response = await seeded.post(
+        "/tags/",
+        json={
+            "name": "x",
+            "display_name": "X",
+            "description": "x tag",
+            "tag_type": "report",
+            "tag_metadata": {},
+        },
+    )
+    assert response.status_code < 300, response.text
+    for name in ("default.cube_tagged_a", "default.cube_tagged_b"):
+        assert (await seeded.post(f"/nodes/{name}/tags/?tag_names=x")).status_code < 300
+    # A tagged non-cube, excluded by the node type filter.
+    await seeded.post("/nodes/default.hard_hat/tags/?tag_names=x")
+    namespace = (
+        await session.execute(
+            sa.select(NodeNamespace).where(NodeNamespace.namespace == "default"),
+        )
+    ).scalar_one()
+    namespace.github_repo_path = repo
+    await session.commit()
+    session.expunge_all()
+
+    orm, planned, served = await planned_and_orm(
+        seeded,
+        FIND_NODES_QUERY,
+        {"tags": ["x"], "types": ["CUBE"], "limit": 5},
+    )
+    assert served
+    assert planned == orm
+    nodes = planned["data"]["findNodes"]
+    assert [n["name"] for n in nodes] == [
+        "default.cube_tagged_b",
+        "default.cube_tagged_a",
+    ]
+    assert nodes[0]["tags"] == [{"name": "x"}]
+    assert nodes[0]["gitInfo"]["repo"] == "org/repo"
+
+    # With the filter ignored the newest cube would be the untagged one.
+    unfiltered = await graphql(
+        seeded,
+        FIND_NODES_QUERY,
+        {"types": ["CUBE"], "limit": 1},
+    )
+    assert unfiltered["data"]["findNodes"][0]["name"] == "default.cube_untagged"
+
+
+@pytest.mark.asyncio
+async def test_planner_tags_statement() -> None:
+    """The tag filter is one EXISTS over the tag join; ``findNodes`` plans from node fields."""
+    from strawberry.types.nodes import SelectedField
+
+    root = SelectedField(
+        name="findNodes",
+        directives={},
+        arguments={},
+        selections=[
+            SelectedField(name="name", directives={}, arguments={}, selections=[]),
+        ],
+    )
+    plan = plan_page(mock.Mock(selected_fields=[root]), connection=False)
+    sql = str(
+        plan.main_statement(limit=5, tags=["x"]).compile(dialect=postgresql.dialect()),
+    )
+    assert "EXISTS (SELECT tagnoderelationship.node_id" in sql
+    assert "tag.name IN (" in sql
+    assert " IN (" not in str(plan.main_statement(limit=5).compile())
+
+
+def test_find_nodes_without_node_fields_declines() -> None:
+    """A ``findNodes`` selection with no node fields is declined, not planned."""
+    from strawberry.types.nodes import SelectedField
+
+    from datajunction_server.api.graphql.sql_planner import Decline
+
+    root = SelectedField(name="findNodes", directives={}, arguments={}, selections=[])
+    with pytest.raises(Decline):
+        plan_page(mock.Mock(selected_fields=[root]), connection=False)

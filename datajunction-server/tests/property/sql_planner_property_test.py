@@ -240,14 +240,24 @@ class Case:
     node_types: list[str] | None
     namespace: str | None
     cursor_page: int | None
+    tags: list[str] | None = None
+    plain_list: bool = False  # ``findNodes`` instead of ``findNodesPaginated``
 
     def query(self) -> str:
-        page = f"pageInfo {{ {' '.join(self.page_info)} }}" if self.page_info else ""
         node = " ".join(s.render() for s in self.node)
+        if self.plain_list:
+            return (
+                "query Q($limit: Int, $names: [String!], $types: [NodeType!], "
+                "$ns: String, $tags: [String!]) { findNodes(limit: $limit, "
+                "names: $names, nodeTypes: $types, namespace: $ns, tags: $tags) "
+                f"{{ {node} }} }}"
+            )
+        page = f"pageInfo {{ {' '.join(self.page_info)} }}" if self.page_info else ""
         return (
             "query Q($limit: Int, $after: String, $names: [String!], "
-            "$types: [NodeType!], $ns: String) { findNodesPaginated(limit: $limit, "
-            "after: $after, names: $names, nodeTypes: $types, namespace: $ns) { "
+            "$types: [NodeType!], $ns: String, $tags: [String!]) "
+            "{ findNodesPaginated(limit: $limit, after: $after, names: $names, "
+            "nodeTypes: $types, namespace: $ns, tags: $tags) { "
             f"{page} edges {{ node {{ {node} }} }} }} }}"
         )
 
@@ -260,6 +270,7 @@ class Case:
             else [names[i % len(names)] for i in self.name_picks] + ["no.such.node"],
             "types": self.node_types,
             "ns": self.namespace,
+            "tags": self.tags,
         }
 
 
@@ -277,6 +288,9 @@ cases = st.builds(
     | st.lists(st.sampled_from(NODE_TYPES), min_size=1, max_size=3, unique=True),
     namespace=st.none() | st.sampled_from(["default", "other"]),
     cursor_page=st.none() | st.integers(1, 3),
+    tags=st.none()
+    | st.lists(st.sampled_from(["alpha", "beta", "none"]), min_size=1, max_size=3),
+    plain_list=st.booleans(),
 )
 
 
@@ -431,7 +445,7 @@ async def world(module__client_with_roads: AsyncClient, module__session: AsyncSe
 async def cursor_for(world: World, case: Case) -> str | None:
     """An ``after`` cursor taken from an earlier page of the same filters."""
     after = None
-    for _ in range(case.cursor_page or 0):
+    for _ in range(0 if case.plain_list else case.cursor_page or 0):
         probe = Case(
             [Sel("name")],
             ["hasNextPage", "endCursor"],
@@ -440,6 +454,7 @@ async def cursor_for(world: World, case: Case) -> str | None:
             case.node_types,
             case.namespace,
             None,
+            case.tags,
         )
         with sql_planner(False):
             page = await post(
@@ -547,8 +562,12 @@ async def test_planner_statement_count(world: World, case: Case) -> None:
         )
     if world.recorder.planner_results() != ["served"]:
         return
-    edges = response.json()["data"]["findNodesPaginated"]["edges"]
-    rows = [edge["node"] for edge in edges]
+    data = response.json()["data"]
+    rows = (
+        data["findNodes"]
+        if case.plain_list
+        else [edge["node"] for edge in data["findNodesPaginated"]["edges"]]
+    )
     low, high = expected_statements(case.node, rows)
     assert 1 + low <= len(data_statements(statements)) <= 1 + high, case.query()
 
