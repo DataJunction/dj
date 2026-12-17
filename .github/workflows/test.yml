@@ -58,10 +58,8 @@ jobs:
     needs: changes
     runs-on: ubuntu-latest
 
-    # One Postgres for the whole job. Without it each xdist worker starts its
-    # own container and rebuilds the same template, N times over, all at
-    # startup. Services cannot be conditional, so the non-server legs get one
-    # too; it costs a couple of seconds to start and nothing to ignore.
+    # One Postgres per leg, as before the server legs moved out. Services
+    # cannot be conditional, so every leg gets one; it costs a couple of seconds.
     services:
       postgres:
         image: postgres:latest
@@ -78,11 +76,14 @@ jobs:
           --health-timeout 5s
           --health-retries 5
 
+    # The server is not in this matrix: its tests run in `coverage-shard`, its
+    # lint in `lint-server`, and the required `build (<python>, server)` checks
+    # come from the `build-server` job below.
     strategy:
       fail-fast: false
       matrix:
         python-version: ['3.11', '3.12', '3.13']
-        library: ['client', 'server', 'djqs', 'djrs']
+        library: ['client', 'djqs', 'djrs']
 
     steps:
       - uses: actions/checkout@v4
@@ -109,19 +110,16 @@ jobs:
         if: |
           (github.event_name != 'pull_request' || matrix.python-version == '3.13') &&
           ((matrix.library == 'client' && (needs.changes.outputs.client == 'true' || needs.changes.outputs.server == 'true' || needs.changes.outputs.workflow == 'true')) ||
-          (matrix.library == 'server' && (needs.changes.outputs.server == 'true' || needs.changes.outputs.workflow == 'true')) ||
           (matrix.library == 'djqs' && (needs.changes.outputs.djqs == 'true' || needs.changes.outputs.workflow == 'true')) ||
           (matrix.library == 'djrs' && (needs.changes.outputs.djrs == 'true' || needs.changes.outputs.workflow == 'true')))
         run: |
           echo "Testing ${{ matrix.library }} ..."
-          export TEST_DIR=${{ matrix.library == 'server' && './datajunction-server' || matrix.library == 'client' && './datajunction-clients/python' || matrix.library == 'djqs' && './datajunction-query' || matrix.library == 'djrs' && './datajunction-reflection'}}
+          export TEST_DIR=${{ matrix.library == 'client' && './datajunction-clients/python' || matrix.library == 'djqs' && './datajunction-query' || matrix.library == 'djrs' && './datajunction-reflection'}}
 
           cd $TEST_DIR
 
           # Install dependencies (each package has different extras)
-          if [ "${{ matrix.library }}" = "server" ]; then
-            uv sync --group test --python ${{ matrix.python-version }}
-          elif [ "${{ matrix.library }}" = "client" ]; then
+          if [ "${{ matrix.library }}" = "client" ]; then
             uv sync --group test --extra mcp --python ${{ matrix.python-version }}
           else
             uv sync --group test --python ${{ matrix.python-version }}
@@ -130,51 +128,139 @@ jobs:
           # Run linters
           uv run pre-commit run --all-files
 
-          # Build the template databases once for the whole job. Each xdist
-          # worker then clones them (~90ms) instead of building its own.
-          if [ "${{ matrix.library }}" = "server" ]; then
-            PG="postgresql://dj:dj@localhost:5432"
-            PGX="postgresql+psycopg://dj:dj@localhost:5432"
-            export DJ_TEST_POSTGRES_URL="$PGX/dj"
-
-            # The suite creates this role for containers it starts itself; on a
-            # server it does not own, it cannot.
-            # Test data is disposable: skip fsync, which CREATE DATABASE ... TEMPLATE hits hard.
-            psql "$PG/dj" -c "ALTER SYSTEM SET fsync = off" -c "ALTER SYSTEM SET synchronous_commit = off" -c "ALTER SYSTEM SET full_page_writes = off" -c "SELECT pg_reload_conf()"
-
-            psql "$PG/dj" -c "CREATE ROLE readonly_user WITH LOGIN PASSWORD 'readonly'"
-
-            psql "$PG/dj" -c "CREATE DATABASE template_all_examples"
-            uv run python tests/helpers/populate_template.py "$PGX/template_all_examples"
-
-            psql "$PG/dj" -c "CREATE DATABASE template_preaggs TEMPLATE template_all_examples"
-            uv run python tests/helpers/populate_preaggs_template.py "$PGX/template_preaggs"
-
-            psql "$PG/dj" -c "CREATE DATABASE template_dimension_links"
-            uv run python tests/helpers/populate_template.py \
-              "$PGX/template_dimension_links" COMPLEX_DIMENSION_LINK
-          fi
-
           # Run tests
-          export MODULE=${{ matrix.library == 'server' && 'datajunction_server' || matrix.library == 'client' && 'datajunction' || matrix.library == 'djqs' && 'djqs' || matrix.library == 'djrs' && 'datajunction_reflection'}}
+          export MODULE=${{ matrix.library == 'client' && 'datajunction' || matrix.library == 'djqs' && 'djqs' || matrix.library == 'djrs' && 'datajunction_reflection'}}
 
-          # Only the server skips coverage here. It is the expensive one --
-          # 28.8min instrumented against ~15min not -- so the `coverage-shard`
-          # matrix below measures it in parallel pieces and the `coverage` job
-          # enforces its threshold.
-          #
-          # The other three are instrumented in place. Their suites are small
-          # enough that it costs the gate nothing, and they have nowhere else
-          # to be measured, because the shards are server-only. An earlier
-          # version of this workflow moved coverage off every leg at once,
-          # which silently took client, djqs and djrs from a 100% gate to no
-          # gate at all.
-          COV_ARGS=""
-          if [ "${{ matrix.library }}" != "server" ]; then
-            COV_ARGS="--cov-fail-under=100 --cov-report=term-missing --cov=$MODULE"
-          fi
+          # Instrumented in place: these suites are small enough that it costs
+          # nothing, and the server shards below cannot measure them.
+          uv run pytest ${{ matrix.library == 'client' && '-n auto --dist=loadscope' || '' }} --cov-fail-under=100 --cov-report=term-missing --cov=$MODULE -vv tests/ --doctest-modules $MODULE --without-integration --without-slow-integration --ignore=datajunction_server/alembic/env.py
 
-          uv run pytest ${{ (matrix.library == 'server' || matrix.library == 'client') && '-n auto --dist=loadscope' || '' }} $COV_ARGS -vv tests/ --doctest-modules $MODULE --without-integration --without-slow-integration --ignore=datajunction_server/alembic/env.py
+  # Server lint. The server tests run in `coverage-shard`.
+  lint-server:
+    needs: changes
+    if: needs.changes.outputs.server == 'true' || needs.changes.outputs.workflow == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          version: "latest"
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.13
+
+      # A listed path that no longer exists makes pytest error out in that
+      # shard, so catch it here. Shard ids must be 1-5: 6 is the catch-all.
+      - name: Check tests/shards.txt
+        working-directory: ./datajunction-server
+        run: |
+          entries=$(awk '!/^#/ && NF' tests/shards.txt)
+          missing=$(echo "$entries" | awk '{ print $1 }' | while read -r f; do [ -f "$f" ] || echo "$f"; done)
+          bad=$(echo "$entries" | awk '$2 !~ /^[1-5]$/ || NF != 2')
+          dups=$(echo "$entries" | awk '{ print $1 }' | sort | uniq -d)
+          [ -z "$missing" ] || { echo "tests/shards.txt lists files that do not exist:"; echo "$missing"; }
+          [ -z "$bad" ] || { echo "tests/shards.txt has malformed lines or shard ids outside 1-5:"; echo "$bad"; }
+          [ -z "$dups" ] || { echo "tests/shards.txt lists these files twice:"; echo "$dups"; }
+          [ -z "$missing$bad$dups" ]
+
+      - name: Run linters
+        working-directory: ./datajunction-server
+        run: |
+          uv sync --group test --python 3.13
+          uv run pre-commit run --all-files
+
+  # The required `build (<python>, server)` checks. The server tests run once,
+  # in `coverage-shard`, and this job passes only if they and the lint passed
+  # (a skipped needed job counts as passing: nothing in the server changed).
+  # Pushes to main and the nightly run also run the whole suite, unsharded, on
+  # Python 3.11 and 3.12, which the shards do not cover.
+  build-server:
+    name: build (${{ matrix.python-version }}, server)
+    needs: [changes, lint-server, coverage-shard]
+    # Without this the job is skipped when a needed job fails, and a skipped
+    # required check counts as passing.
+    if: always()
+    runs-on: ubuntu-latest
+
+    # One Postgres for the whole job; see `coverage-shard`. Services cannot be
+    # conditional, so pull requests start one they never use.
+    services:
+      postgres:
+        image: postgres:latest
+        env:
+          POSTGRES_USER: dj
+          POSTGRES_PASSWORD: dj
+          POSTGRES_DB: dj
+        ports:
+          - 5432:5432
+        options: >-
+          --tmpfs /var/lib/postgresql
+          --health-cmd "pg_isready -U dj"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.12', '3.13']
+
+    env:
+      FULL_SUITE: ${{ github.event_name != 'pull_request' && matrix.python-version != '3.13' && (needs.changes.outputs.server == 'true' || needs.changes.outputs.workflow == 'true') }}
+
+    steps:
+      - name: Require lint and the test shards to have passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e 'all(.[]; .result != "failure" and .result != "cancelled")' > /dev/null
+
+      - uses: actions/checkout@v4
+        if: env.FULL_SUITE == 'true'
+
+      - name: Install uv
+        if: env.FULL_SUITE == 'true'
+        uses: astral-sh/setup-uv@v4
+        with:
+          version: "latest"
+          enable-cache: true
+
+      - name: Set up Python ${{ matrix.python-version }}
+        if: env.FULL_SUITE == 'true'
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Run server tests
+        if: env.FULL_SUITE == 'true'
+        working-directory: ./datajunction-server
+        run: |
+          uv sync --group test --python ${{ matrix.python-version }}
+
+          PG="postgresql://dj:dj@localhost:5432"
+          PGX="postgresql+psycopg://dj:dj@localhost:5432"
+          export DJ_TEST_POSTGRES_URL="$PGX/dj"
+
+          # The suite creates this role for containers it starts itself; on a
+          # server it does not own, it cannot.
+          # Test data is disposable: skip fsync, which CREATE DATABASE ... TEMPLATE hits hard.
+          psql "$PG/dj" -c "ALTER SYSTEM SET fsync = off" -c "ALTER SYSTEM SET synchronous_commit = off" -c "ALTER SYSTEM SET full_page_writes = off" -c "SELECT pg_reload_conf()"
+
+          psql "$PG/dj" -c "CREATE ROLE readonly_user WITH LOGIN PASSWORD 'readonly'"
+
+          psql "$PG/dj" -c "CREATE DATABASE template_all_examples"
+          uv run python tests/helpers/populate_template.py "$PGX/template_all_examples"
+
+          psql "$PG/dj" -c "CREATE DATABASE template_preaggs TEMPLATE template_all_examples"
+          uv run python tests/helpers/populate_preaggs_template.py "$PGX/template_preaggs"
+
+          psql "$PG/dj" -c "CREATE DATABASE template_dimension_links"
+          uv run python tests/helpers/populate_template.py \
+            "$PGX/template_dimension_links" COMPLEX_DIMENSION_LINK
+
+          uv run pytest -n auto --dist=loadscope -vv tests/ --doctest-modules datajunction_server --without-integration --without-slow-integration --ignore=datajunction_server/alembic/env.py
 
   # Coverage roughly doubles the suite, so measure it across shards in parallel
   # rather than serially inside a build leg. Each shard only produces data; the
@@ -183,9 +269,9 @@ jobs:
     needs: changes
     runs-on: ubuntu-latest
 
-    # Same shared Postgres as the build job. This matters more here: without it
-    # every one of the five shards starts its own containers and rebuilds every
-    # template, so the duplicated startup cost is paid five times over.
+    # Same shared Postgres as the build jobs. This matters more here: without
+    # it every shard starts its own containers and rebuilds every template, so
+    # the duplicated startup cost is paid once per shard.
     services:
       postgres:
         image: postgres:latest
@@ -206,33 +292,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The last shard is a catch-all: `tests/` minus the others. Listing
-        # every directory explicitly means a newly added one belongs to no
-        # shard, and the only symptom is combined coverage quietly dropping
-        # below the threshold.
+        # Shards 1-5 run the test files listed for them in tests/shards.txt
+        # (the slowest modules, packed by measured runtime). Shard 6 is the
+        # catch-all: `tests/` minus every listed file, so a new test file is
+        # never dropped and nothing runs twice. It also carries
+        # --doctest-modules: that is what imports every module in the package,
+        # and without it the import-time lines of modules no test imports
+        # directly (models/table.py, __about__.py, a couple of __init__.py)
+        # are never executed and the combined coverage lands just under the
+        # threshold.
         include:
           - shard: 1
-            paths: "tests/api"
           - shard: 2
-            paths: "tests/construction"
           - shard: 3
-            paths: "tests/sql"
           - shard: 4
-            paths: "tests/internal"
-          # Also carries --doctest-modules. The build legs pass it, and it is
-          # what imports every module in the package -- without it the
-          # import-time lines of modules no test imports directly (models/
-          # table.py, __about__.py, a couple of __init__.py) are never
-          # executed, and the combined total lands just under the threshold.
           - shard: 5
-            paths: >-
-              tests
-              --ignore=tests/api
-              --ignore=tests/construction
-              --ignore=tests/sql
-              --ignore=tests/internal
-              --doctest-modules datajunction_server
-              --ignore=datajunction_server/alembic/env.py
+          - shard: 6
+            catchall: true
 
     steps:
       - uses: actions/checkout@v4
@@ -255,6 +331,8 @@ jobs:
         # one can survive and skew the combined total.
         env:
           COVERAGE_FILE: .cov-shard${{ matrix.shard }}
+          SHARD: ${{ matrix.shard }}
+          CATCHALL: ${{ matrix.catchall && 'true' || '' }}
         run: |
           uv sync --group test --python 3.13
 
@@ -279,9 +357,21 @@ jobs:
           uv run python tests/helpers/populate_template.py \
             "$PGX/template_dimension_links" COMPLEX_DIMENSION_LINK
 
+          # BEGIN targets
+          if [ "$CATCHALL" = "true" ]; then
+            TARGETS="tests --doctest-modules datajunction_server --ignore=datajunction_server/alembic/env.py"
+            for f in $(awk '!/^#/ && NF { print $1 }' tests/shards.txt); do
+              TARGETS="$TARGETS --ignore=$f"
+            done
+          else
+            TARGETS=$(awk -v s="$SHARD" '!/^#/ && $2 == s { print $1 }' tests/shards.txt)
+            [ -n "$TARGETS" ] || { echo "no tests listed for shard $SHARD in tests/shards.txt"; exit 1; }
+          fi
+          # END targets
+
           uv run pytest -n auto --dist=loadscope \
             --cov=datajunction_server --cov-report= \
-            -q ${{ matrix.paths }} \
+            -q $TARGETS \
             --without-integration --without-slow-integration
 
       - uses: actions/upload-artifact@v4
