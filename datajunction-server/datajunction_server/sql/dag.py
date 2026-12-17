@@ -604,7 +604,7 @@ async def get_dimension_nodes(
 @_dag_timed("get_dimensions_dag")
 async def get_dimensions_dag(
     session: AsyncSession,
-    node_revision: NodeRevision,
+    node_revision: "NodeRevision | NodeRevisionRef",
     with_attributes: bool = True,
     depth: int = 30,
 ) -> list[DimensionAttributeOutput | Node]:
@@ -627,7 +627,7 @@ async def get_dimensions_dag(
 
 async def _get_dimensions_dag_bfs(
     session: AsyncSession,
-    node_revision: NodeRevision,
+    node_revision: "NodeRevision | NodeRevisionRef",
     with_attributes: bool = True,
     depth: int = 30,
 ) -> list[DimensionAttributeOutput | Node]:
@@ -941,6 +941,44 @@ async def _get_current_revisions(
     )
     revisions = (await session.execute(statement)).scalars().all()
     return {revision.node_id: revision for revision in revisions}
+
+
+@dataclass(frozen=True)
+class NodeRevisionRef:
+    """The NodeRevision fields the dimension graph walk reads."""
+
+    id: int
+    node_id: int
+    name: str
+    type: NodeType
+
+
+async def _get_current_revision_refs(
+    session: AsyncSession,
+    nodes: list[Node],
+) -> dict[int, NodeRevisionRef]:
+    """
+    Return the walk fields of each node's current revision, keyed by node id,
+    in one query. Nothing enters the session, so callers must not read the
+    revisions from it afterwards.
+    """
+    statement = (
+        select(
+            NodeRevision.id,
+            NodeRevision.node_id,
+            NodeRevision.name,
+            NodeRevision.type,
+        )
+        .join(Node, NodeRevision.node_id == Node.id)
+        .where(
+            Node.id.in_([node.id for node in nodes]),
+            NodeRevision.version == Node.current_version,
+        )
+    )
+    return {
+        row.node_id: NodeRevisionRef(row.id, row.node_id, row.name, row.type)
+        for row in (await session.execute(statement)).all()
+    }
 
 
 async def get_dimensions(
@@ -1388,7 +1426,7 @@ async def get_common_dimensions(session: AsyncSession, nodes: list[Node]):
     if not nodes:
         return []
 
-    revisions = await _get_current_revisions(session, nodes)
+    revisions = await _get_current_revision_refs(session, nodes)
     common: dict[str, list[DimensionAttributeOutput]] = {}
     for index, node in enumerate(nodes):
         node_dimensions = {
