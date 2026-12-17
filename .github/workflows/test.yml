@@ -68,6 +68,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
+          --tmpfs /var/lib/postgresql
           --health-cmd "pg_isready -U dj"
           --health-interval 10s
           --health-timeout 5s
@@ -128,6 +129,9 @@ jobs:
 
             # The suite creates this role for containers it starts itself; on a
             # server it does not own, it cannot.
+            # Test data is disposable: skip fsync, which CREATE DATABASE ... TEMPLATE hits hard.
+            psql "$PG/dj" -c "ALTER SYSTEM SET fsync = off" -c "ALTER SYSTEM SET synchronous_commit = off" -c "ALTER SYSTEM SET full_page_writes = off" -c "SELECT pg_reload_conf()"
+
             psql "$PG/dj" -c "CREATE ROLE readonly_user WITH LOGIN PASSWORD 'readonly'"
 
             psql "$PG/dj" -c "CREATE DATABASE template_all_examples"
@@ -182,6 +186,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
+          --tmpfs /var/lib/postgresql
           --health-cmd "pg_isready -U dj"
           --health-interval 10s
           --health-timeout 5s
@@ -249,6 +254,9 @@ jobs:
 
           # The suite creates this role for containers it starts itself; on a
           # server it does not own, it cannot.
+          # Test data is disposable: skip fsync, which CREATE DATABASE ... TEMPLATE hits hard.
+          psql "$PG/dj" -c "ALTER SYSTEM SET fsync = off" -c "ALTER SYSTEM SET synchronous_commit = off" -c "ALTER SYSTEM SET full_page_writes = off" -c "SELECT pg_reload_conf()"
+
           psql "$PG/dj" -c "CREATE ROLE readonly_user WITH LOGIN PASSWORD 'readonly'"
 
           psql "$PG/dj" -c "CREATE DATABASE template_all_examples"
