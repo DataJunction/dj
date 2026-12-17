@@ -122,6 +122,22 @@ async def get_common_dimensions(
         title="List of metrics to find common dimensions for",
         default=[],
     ),
+    search: str | None = Query(
+        default=None,
+        description=(
+            "Case-insensitive substring to match against each attribute's full "
+            "name (e.g. `default.us_state.state_name`), its dimension node's "
+            "display name and its column display name."
+        ),
+    ),
+    limit: int | None = Query(
+        default=None,
+        ge=1,
+        description=(
+            "Maximum number of attributes to return, applied after `search` "
+            "to the list sorted by name and then path."
+        ),
+    ),
     session: AsyncSession = Depends(get_session),
 ) -> list[DimensionAttributeOutput]:
     """
@@ -153,4 +169,6 @@ async def get_common_dimensions(
 
     if input_errors:
         raise DJInvalidInputException(errors=input_errors)
-    return (await get_shared_dimensions(session, metric_nodes)).shared
+    return (
+        await get_shared_dimensions(session, metric_nodes, search=search, limit=limit)
+    ).shared

@@ -601,12 +601,34 @@ async def get_dimension_nodes(
     ]
 
 
+def dimension_attribute_matches(
+    search: str | None,
+    name: str,
+    node_display_name: str | None,
+    column_display_name: str | None,
+) -> bool:
+    """
+    Whether a dimension attribute matches a case-insensitive substring search on its
+    full name, its dimension node's display name, or its column display name.
+    """
+    if search is None:
+        return True
+    needle = search.lower()
+    return any(
+        needle in field.lower()
+        for field in (name, node_display_name, column_display_name)
+        if field
+    )
+
+
 @_dag_timed("get_dimensions_dag")
 async def get_dimensions_dag(
     session: AsyncSession,
     node_revision: NodeRevision,
     with_attributes: bool = True,
     depth: int = 30,
+    search: str | None = None,
+    limit: int | None = None,
 ) -> list[DimensionAttributeOutput | Node]:
     """
     Gets the dimensions graph of the given node revision using layered BFS raw SQL queries.
@@ -616,12 +638,17 @@ async def get_dimensions_dag(
     Replaces the former recursive CTE approach with an iterative BFS that issues one
     batched query per graph depth, avoiding Postgres recursive-CTE materialization overhead
     on wide/deep graphs.
+
+    ``search`` and ``limit`` only apply to attributes: they are applied before the
+    output objects are built (see ``dimension_attribute_matches``).
     """
     return await _get_dimensions_dag_bfs(
         session,
         node_revision,
         with_attributes,
         depth,
+        search,
+        limit,
     )
 
 
@@ -630,6 +657,8 @@ async def _get_dimensions_dag_bfs(
     node_revision: NodeRevision,
     with_attributes: bool = True,
     depth: int = 30,
+    search: str | None = None,
+    limit: int | None = None,
 ) -> list[DimensionAttributeOutput | Node]:
     """
     BFS implementation of get_dimensions_dag.
@@ -874,49 +903,88 @@ async def _get_dimensions_dag_bfs(
     # -------------------------------------------------------------------------
     # Phase D – build DimensionAttributeOutput objects
     # -------------------------------------------------------------------------
-    results: list[DimensionAttributeOutput] = []
+    def attributes():
+        # Yields each matching attribute's fields; objects are built from these below.
+        for (_, role_path), (node_name, path_edges) in discovered.items():
+            role_suffix = f"[{role_path}]" if role_path else ""
+            node_display_name = dim_display_names.get(node_name, node_name)
+            for (
+                col_name,
+                col_type,
+                attribute_types,
+                col_display_name,
+            ) in dim_columns.get(node_name, []):
+                name = f"{node_name}.{col_name}{role_suffix}"
+                if search is not None and not dimension_attribute_matches(
+                    search,
+                    name,
+                    node_display_name,
+                    col_display_name,
+                ):
+                    continue
+                attr_list = attribute_types.split(",") if attribute_types else []
+                yield (
+                    name,
+                    path_edges,
+                    node_name,
+                    node_display_name,
+                    col_display_name,
+                    attr_list,
+                    col_type,
+                )
 
-    # Columns from discovered dimension nodes
-    for (_, role_path), (node_name, path_edges) in discovered.items():
-        role_suffix = f"[{role_path}]" if role_path else ""
-        node_display_name = dim_display_names.get(node_name, node_name)
-        for col_name, col_type, attribute_types, col_display_name in dim_columns.get(
-            node_name,
-            [],
-        ):
+        # Local columns on starting node: only include if tagged dimension or
+        # primary_key, or if the starting node itself is a dimension
+        for col_name, col_type, attribute_types, col_display_name in local_columns:
             attr_list = attribute_types.split(",") if attribute_types else []
-            results.append(
-                DimensionAttributeOutput(
-                    name=f"{node_name}.{col_name}{role_suffix}",
-                    node_name=node_name,
-                    node_display_name=node_display_name,
-                    column_display_name=col_display_name,
-                    properties=attr_list,
-                    type=col_type,
-                    path=list(path_edges),
-                ),
+            is_dim_attr = (
+                ColumnAttributes.DIMENSION.value in attr_list
+                or ColumnAttributes.PRIMARY_KEY.value in attr_list
             )
+            name = f"{node_revision.name}.{col_name}"
+            if (
+                is_dim_attr or node_revision.type == NodeType.DIMENSION
+            ) and dimension_attribute_matches(
+                search,
+                name,
+                local_node_display_name,
+                col_display_name,
+            ):
+                yield (
+                    name,
+                    [],
+                    node_revision.name,
+                    local_node_display_name,
+                    col_display_name,
+                    attr_list,
+                    col_type,
+                )
 
-    # Local columns on starting node: only include if tagged dimension or primary_key,
-    # or if the starting node itself is a dimension
-    for col_name, col_type, attribute_types, col_display_name in local_columns:
-        attr_list = attribute_types.split(",") if attribute_types else []
-        is_dim_attr = (
-            ColumnAttributes.DIMENSION.value in attr_list
-            or ColumnAttributes.PRIMARY_KEY.value in attr_list
+    rows = attributes()
+    if limit is not None:
+        # Same key as the final sort in get_shared_dimensions, so the cut is its prefix
+        rows = iter(sorted(rows, key=lambda row: (row[0], row[1]))[:limit])
+
+    results = [
+        DimensionAttributeOutput(
+            name=name,
+            node_name=node_name,
+            node_display_name=node_display_name,
+            column_display_name=col_display_name,
+            properties=attr_list,
+            type=col_type,
+            path=list(path_edges),
         )
-        if is_dim_attr or node_revision.type == NodeType.DIMENSION:
-            results.append(
-                DimensionAttributeOutput(
-                    name=f"{node_revision.name}.{col_name}",
-                    node_name=node_revision.name,
-                    node_display_name=local_node_display_name,
-                    column_display_name=col_display_name,
-                    properties=attr_list,
-                    type=col_type,
-                    path=[],
-                ),
-            )
+        for (
+            name,
+            path_edges,
+            node_name,
+            node_display_name,
+            col_display_name,
+            attr_list,
+            col_type,
+        ) in rows
+    ]
 
     return sorted(results, key=lambda x: (x.name, ",".join(x.path)))
 
@@ -1150,9 +1218,16 @@ class SharedDimensionsResult:
 async def get_shared_dimensions(
     session: AsyncSession,
     metric_nodes: list[Node],
+    search: str | None = None,
+    limit: int | None = None,
 ) -> SharedDimensionsResult:
     """
     Return a list of dimensions that are common between the metric nodes.
+
+    ``search`` (see ``dimension_attribute_matches``) and ``limit`` narrow ``shared``
+    only. Search is applied while collecting each parent's attributes, which gives
+    the same result as filtering the intersection. Limit is applied last, to the
+    sorted intersection; for a single metric it is also pushed into the walk's output.
 
     For each individual metric:
     - If it has multiple parents (e.g., derived metric referencing multiple base metrics),
@@ -1181,7 +1256,12 @@ async def get_shared_dimensions(
     revisions = await _get_current_revisions(session, list(unique_parents.values()))
     parent_dims_cache: dict[int, dict[str, list[DimensionAttributeOutput]]] = {}
     for parent_id in unique_parents:
-        dimensions = await get_dimensions_dag(session, revisions[parent_id])
+        dimensions = await get_dimensions_dag(
+            session,
+            revisions[parent_id],
+            search=search,
+            limit=limit if len(metric_nodes) == 1 else None,
+        )
         parent_dims_cache[parent_id] = {
             k: list(v)
             for k, v in itertools.groupby(dimensions, key=lambda dim: dim.name)
@@ -1217,7 +1297,7 @@ async def get_shared_dimensions(
         shared = sorted(
             [dim for dims in per_metric_list[0].values() for dim in dims],
             key=lambda x: (x.name, x.path),
-        )
+        )[:limit]
         return SharedDimensionsResult(
             shared=shared,
             per_metric=per_metric,
@@ -1237,7 +1317,7 @@ async def get_shared_dimensions(
             for dim in dims
         ],
         key=lambda x: (x.name, x.path),
-    )
+    )[:limit]
     return SharedDimensionsResult(
         shared=shared,
         per_metric=per_metric,
