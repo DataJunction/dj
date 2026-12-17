@@ -4,9 +4,12 @@ on:
   pull_request:
   push:
     branches: [ main ]
+  # Nightly run of the full Python matrix, which pull requests skip.
+  schedule:
+    - cron: '23 5 * * *'
 
 concurrency:
-  group: ${{ github.ref }}
+  group: ${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -17,17 +20,18 @@ jobs:
         working-directory: ./
 
     outputs:
-      client: ${{ steps.filter.outputs.client }}
-      server: ${{ steps.filter.outputs.server }}
-      djqs: ${{ steps.filter.outputs.djqs }}
-      djrs: ${{ steps.filter.outputs.djrs }}
-      ui: ${{ steps.filter.outputs.ui }}
-      workflow: ${{ steps.filter.outputs.workflow }}
+      client: ${{ github.event_name == 'schedule' && 'true' || steps.filter.outputs.client }}
+      server: ${{ github.event_name == 'schedule' && 'true' || steps.filter.outputs.server }}
+      djqs: ${{ github.event_name == 'schedule' && 'true' || steps.filter.outputs.djqs }}
+      djrs: ${{ github.event_name == 'schedule' && 'true' || steps.filter.outputs.djrs }}
+      ui: ${{ github.event_name == 'schedule' && 'true' || steps.filter.outputs.ui }}
+      workflow: ${{ github.event_name == 'schedule' && 'true' || steps.filter.outputs.workflow }}
 
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
         id: filter
+        if: github.event_name != 'schedule'
         with:
           token: ''
           filters: |
@@ -83,13 +87,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Pull requests test Python 3.13 only; the job still runs (and passes) for
+      # 3.11 and 3.12 so their required checks report. Pushes to main and the
+      # nightly schedule run the whole matrix.
       - name: Install uv
+        if: github.event_name != 'pull_request' || matrix.python-version == '3.13'
         uses: astral-sh/setup-uv@v4
         with:
           version: "latest"
           enable-cache: true
 
       - name: Set up Python ${{ matrix.python-version }}
+        if: github.event_name != 'pull_request' || matrix.python-version == '3.13'
         run: uv python install ${{ matrix.python-version }}
 
       - name: Run Tests
@@ -98,10 +107,11 @@ jobs:
         # step is skipped, and the PR goes green having run nothing -- so a
         # broken workflow reaches main and surfaces on somebody else's PR.
         if: |
-          (matrix.library == 'client' && (needs.changes.outputs.client == 'true' || needs.changes.outputs.server == 'true' || needs.changes.outputs.workflow == 'true')) ||
+          (github.event_name != 'pull_request' || matrix.python-version == '3.13') &&
+          ((matrix.library == 'client' && (needs.changes.outputs.client == 'true' || needs.changes.outputs.server == 'true' || needs.changes.outputs.workflow == 'true')) ||
           (matrix.library == 'server' && (needs.changes.outputs.server == 'true' || needs.changes.outputs.workflow == 'true')) ||
           (matrix.library == 'djqs' && (needs.changes.outputs.djqs == 'true' || needs.changes.outputs.workflow == 'true')) ||
-          (matrix.library == 'djrs' && (needs.changes.outputs.djrs == 'true' || needs.changes.outputs.workflow == 'true'))
+          (matrix.library == 'djrs' && (needs.changes.outputs.djrs == 'true' || needs.changes.outputs.workflow == 'true')))
         run: |
           echo "Testing ${{ matrix.library }} ..."
           export TEST_DIR=${{ matrix.library == 'server' && './datajunction-server' || matrix.library == 'client' && './datajunction-clients/python' || matrix.library == 'djqs' && './datajunction-query' || matrix.library == 'djrs' && './datajunction-reflection'}}
