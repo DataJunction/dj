@@ -238,22 +238,35 @@ async def _load_cube_elements(session, revisions: list[PlannedRow]) -> None:
     )
     for rev_id, name, role, order in (await session.execute(stmt)).all():
         columns.setdefault(rev_id, []).append((name, role, order))
+    # An element is identified by its node, as the ORM full path does: a metric
+    # element by the metric node's name, a dimension element by
+    # ``<node name>.<element column name>``. Element column names of metrics can
+    # be stale (branch or node copies), so they are not used for metrics.
     metric_names: dict[int, set[str]] = {}
+    dimension_names: dict[int, set[str]] = {}
     stmt = (
-        sa.select(CubeRelationship.cube_id, Column.name)
+        sa.select(
+            CubeRelationship.cube_id,
+            Column.name,
+            NodeRevision.name,
+            NodeRevision.type,
+        )
         .select_from(CubeRelationship)
         .join(Column, Column.id == CubeRelationship.cube_element_id)
         .join(NodeRevision, NodeRevision.id == Column.node_revision_id)
-        .where(
-            CubeRelationship.cube_id == sa.any_(ids),
-            NodeRevision.type == NodeType.METRIC,
-        )
+        .where(CubeRelationship.cube_id == sa.any_(ids))
     )
-    for cube_id, name in (await session.execute(stmt)).all():
-        metric_names.setdefault(cube_id, set()).add(name.replace("_DOT_", "."))
+    for cube_id, column_name, node_name, node_type in (
+        await session.execute(stmt)
+    ).all():
+        if node_type == NodeType.METRIC:
+            metric_names.setdefault(cube_id, set()).add(node_name)
+        else:
+            dimension_names.setdefault(cube_id, set()).add(f"{node_name}.{column_name}")
     for rev_id, cube in cubes.items():
         own = columns.get(rev_id, [])
         metrics = metric_names.get(rev_id, set())
+        dimensions = dimension_names.get(rev_id, set())
         ordering = {
             _cube_element_name(name, role).replace("_DOT_", "."): (
                 order if order is not None else index
@@ -270,7 +283,7 @@ async def _load_cube_elements(session, revisions: list[PlannedRow]) -> None:
         cube.cube_dimensions = [
             PlannedRow(name=name)
             for name in sorted(
-                (_cube_element_name(n, r) for n, r, _ in own if n not in metrics),
+                (_cube_element_name(n, r) for n, r, _ in own if n in dimensions),
                 key=lambda name: ordering.get(
                     name,
                     ordering.get(name.split("[")[0], 0),

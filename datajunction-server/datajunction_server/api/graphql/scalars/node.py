@@ -735,8 +735,6 @@ class NodeRevision:
             ordering = _raw_columns_ordering(root._cube_raw_columns)
             stubs: list = [
                 _ScalarOnlyRevision(**metric_scalars[col.name])
-                if col.name in metric_scalars
-                else _ScalarOnlyRevision(name=col.name)
                 for col in root._cube_raw_columns
                 if col.name in metric_names
             ]
@@ -780,7 +778,7 @@ class NodeRevision:
         # _attach_raw_columns onto separate attributes (the real ``columns``
         # relationship is left untouched).
         if hasattr(root, "_cube_raw_columns") and is_scalar_only(extract_fields(info)):
-            metric_names: set[str] = getattr(root, "_cube_metric_names", set())
+            dimension_names: set[str] = getattr(root, "_cube_dimension_names", set())
             # Ordering derived from the raw columns (ORM ``columns`` not loaded).
             ordering = _raw_columns_ordering(root._cube_raw_columns)
             return sorted(
@@ -794,7 +792,7 @@ class NodeRevision:
                         _dimension_node=None,
                     )
                     for col in root._cube_raw_columns
-                    if col.name not in metric_names
+                    if col.name in dimension_names
                 ],
                 key=lambda x: ordering.get(
                     x.name,
