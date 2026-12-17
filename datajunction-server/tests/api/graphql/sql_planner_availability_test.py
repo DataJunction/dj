@@ -375,7 +375,10 @@ def test_availability_joined_through_the_association_table() -> None:
 
     def field(name, *selections):
         return SelectedField(
-            name=name, directives={}, arguments={}, selections=list(selections)
+            name=name,
+            directives={},
+            arguments={},
+            selections=list(selections),
         )
 
     root = field("findNodes", field("current", field("availability", field("table"))))
@@ -383,7 +386,8 @@ def test_availability_joined_through_the_association_table() -> None:
     sql = str(plan.main_statement(limit=5).compile())
     assert "LEFT OUTER JOIN" in sql
     assert "nodeavailabilitystate.node_id = noderevision.id" in sql.replace(
-        "availability_pick", "nodeavailabilitystate"
+        "availability_pick",
+        "nodeavailabilitystate",
     )
     assert "availabilitystate.id = availability_pick.availability_id" in sql
 
