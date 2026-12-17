@@ -119,6 +119,79 @@ def test_materialized_dimension_lookup_preserves_roles():
     )
 
 
+def test_fused_lookup_does_not_share_short_names():
+    """
+    A fused config keys ``column`` by short name. Two columns with one short
+    name must each resolve by their full reference, and the shared short name
+    must not resolve to either of them.
+    """
+    cube = SimpleNamespace(
+        materializations=[
+            SimpleNamespace(
+                config={
+                    "combiners": [
+                        {
+                            "columns": [
+                                {
+                                    "name": "name",
+                                    "column": "name",
+                                    "semantic_entity": "v3.customer.name",
+                                    "semantic_type": "dimension",
+                                },
+                                {
+                                    "name": "product_name",
+                                    "column": "name",
+                                    "semantic_entity": "v3.product.name",
+                                    "semantic_type": "dimension",
+                                },
+                                # A count-distinct grain column with the same
+                                # short name as the dimension below.
+                                {
+                                    "name": "customer_id",
+                                    "column": "customer_id",
+                                    "semantic_entity": "v3.customer.customer_id",
+                                    "semantic_type": "dimension",
+                                },
+                                {
+                                    "name": "order_details_customer_id",
+                                    "column": "customer_id",
+                                    "semantic_entity": "v3.order_details.customer_id",
+                                    "semantic_type": "dimension",
+                                },
+                                {
+                                    "name": "category",
+                                    "column": "category",
+                                    "semantic_entity": "v3.product.category",
+                                    "semantic_type": "dimension",
+                                },
+                            ],
+                        },
+                    ],
+                },
+            ),
+        ],
+    )
+    lookup = _build_mat_col_lookup(cube)
+
+    assert lookup == {
+        "v3.customer.name": "name",
+        "v3.product.name": "product_name",
+        "v3.customer.customer_id": "customer_id",
+        "v3.order_details.customer_id": "order_details_customer_id",
+        "v3.product.category": "category",
+        "category": "category",
+    }
+    assert _materialized_dimension_column(lookup, "v3.customer.name", "name") == "name"
+    assert (
+        _materialized_dimension_column(lookup, "v3.product.name", "product_name")
+        == "product_name"
+    )
+    assert (
+        _materialized_dimension_column(lookup, "v3.customer.customer_id", "x")
+        == "customer_id"
+    )
+
+
 @pytest.mark.asyncio
 async def test_resolve_dialect_requires_metric_or_dimension():
     with pytest.raises(DJInvalidInputException, match="metric or dimension"):
@@ -3587,6 +3660,231 @@ class TestBuildMetricsSqlCubePath:
                 SUM(cube_old_style_druid_0.line_total_sum_e1f61696) AS total_revenue
             FROM cube_old_style_druid_0
             GROUP BY cube_old_style_druid_0.category
+            """,
+        )
+
+    @pytest.mark.asyncio
+    async def test_fused_cube_with_shared_short_name_reads_each_column(
+        self,
+        client_with_build_v3,
+        session,
+    ):
+        """
+        A fused cube with ``v3.customer.name[customer]`` and ``v3.product.name``.
+        The fused config keys both by the short name ``name``. Each dimension
+        must read its own physical column, alone or together.
+        """
+        from sqlalchemy import select
+        from sqlalchemy.orm import selectinload
+
+        from datajunction_server.database.materialization import Materialization
+        from datajunction_server.database.node import NodeRevision
+
+        response = await client_with_build_v3.post(
+            "/nodes/cube/",
+            json={
+                "name": "v3.cube_fused_short_names",
+                "metrics": ["v3.total_revenue"],
+                "dimensions": ["v3.customer.name[customer]", "v3.product.name"],
+                "mode": "published",
+                "description": "Fused cube with two dimensions named name",
+            },
+        )
+        assert response.status_code == 201, response.json()
+        response = await client_with_build_v3.post(
+            "/data/v3.cube_fused_short_names/availability/",
+            json={
+                "catalog": "default",
+                "schema_": "analytics",
+                "table": "cube_fused_short_names",
+                "valid_through_ts": int(time.time() * 1000),
+            },
+        )
+        assert response.status_code == 200, response.json()
+
+        node_rev = (
+            (
+                await session.execute(
+                    select(NodeRevision).where(
+                        NodeRevision.name == "v3.cube_fused_short_names",
+                    ),
+                )
+            )
+            .scalars()
+            .first()
+        )
+        # The shape that _v3_col_to_model_column stores for a fused cube.
+        session.add(
+            Materialization(
+                node_revision_id=node_rev.id,
+                name="druid_cube",
+                strategy=None,
+                schedule="",
+                config={
+                    "combiners": [
+                        {
+                            "columns": [
+                                {
+                                    "name": "name_customer",
+                                    "column": "name[customer]",
+                                    "semantic_entity": "v3.customer.name[customer]",
+                                    "semantic_type": "dimension",
+                                },
+                                {
+                                    "name": "name",
+                                    "column": "name",
+                                    "semantic_entity": "v3.product.name",
+                                    "semantic_type": "dimension",
+                                },
+                                {
+                                    "name": "line_total_sum_e1f61696",
+                                    "column": "line_total_sum_e1f61696",
+                                    "semantic_entity": (
+                                        "v3.order_details.line_total_sum_e1f61696"
+                                    ),
+                                    "semantic_type": "measure",
+                                },
+                            ],
+                        },
+                    ],
+                },
+                job="DruidCubeMaterializationJob",
+            ),
+        )
+        await session.commit()
+        session.expire(node_rev)
+        await session.execute(
+            select(NodeRevision)
+            .where(NodeRevision.name == "v3.cube_fused_short_names")
+            .options(selectinload(NodeRevision.materializations)),
+        )
+
+        async def cube_sql(dimensions: list[str]) -> str:
+            cube = await find_matching_cube(
+                session,
+                metrics=["v3.total_revenue"],
+                dimensions=dimensions,
+            )
+            assert cube is not None
+            result = await build_sql_from_cube(
+                session=session,
+                cube=cube,
+                metrics=["v3.total_revenue"],
+                dimensions=dimensions,
+                filters=None,
+                dialect=Dialect.DRUID,
+            )
+            return result.sql
+
+        assert_sql_equal(
+            await cube_sql(["v3.customer.name[customer]"]),
+            """
+            WITH
+            cube_fused_short_names_0 AS (
+                SELECT name_customer, line_total_sum_e1f61696
+                FROM cube_fused_short_names
+            )
+            SELECT
+                cube_fused_short_names_0.name_customer AS name_customer,
+                SUM(cube_fused_short_names_0.line_total_sum_e1f61696) AS total_revenue
+            FROM cube_fused_short_names_0
+            GROUP BY cube_fused_short_names_0.name_customer
+            """,
+        )
+        assert_sql_equal(
+            await cube_sql(["v3.product.name"]),
+            """
+            WITH
+            cube_fused_short_names_0 AS (
+                SELECT name, line_total_sum_e1f61696
+                FROM cube_fused_short_names
+            )
+            SELECT
+                cube_fused_short_names_0.name AS name,
+                SUM(cube_fused_short_names_0.line_total_sum_e1f61696) AS total_revenue
+            FROM cube_fused_short_names_0
+            GROUP BY cube_fused_short_names_0.name
+            """,
+        )
+        assert_sql_equal(
+            await cube_sql(["v3.product.name", "v3.customer.name[customer]"]),
+            """
+            WITH
+            cube_fused_short_names_0 AS (
+                SELECT name, name_customer, line_total_sum_e1f61696
+                FROM cube_fused_short_names
+            )
+            SELECT
+                cube_fused_short_names_0.name AS name,
+                cube_fused_short_names_0.name_customer AS name_customer,
+                SUM(cube_fused_short_names_0.line_total_sum_e1f61696) AS total_revenue
+            FROM cube_fused_short_names_0
+            GROUP BY cube_fused_short_names_0.name, cube_fused_short_names_0.name_customer
+            """,
+        )
+
+    @pytest.mark.asyncio
+    async def test_cube_with_multi_hop_role_reads_last_hop_alias(
+        self,
+        client_with_build_v3,
+        session,
+    ):
+        """
+        A cube materializes ``v3.date.month[customer->registration]`` as
+        ``month_registration`` (the alias registry keeps the last hop). The
+        cube query must read that column and never emit ``->`` in a name.
+        """
+        dimension = "v3.date.month[customer->registration]"
+        response = await client_with_build_v3.post(
+            "/nodes/cube/",
+            json={
+                "name": "v3.cube_multi_hop_role",
+                "metrics": ["v3.total_revenue"],
+                "dimensions": [dimension],
+                "mode": "published",
+                "description": "Cube with a multi-hop role dimension",
+            },
+        )
+        assert response.status_code == 201, response.json()
+        response = await client_with_build_v3.post(
+            "/data/v3.cube_multi_hop_role/availability/",
+            json={
+                "catalog": "default",
+                "schema_": "analytics",
+                "table": "cube_multi_hop_role",
+                "valid_through_ts": int(time.time() * 1000),
+            },
+        )
+        assert response.status_code == 200, response.json()
+
+        cube = await find_matching_cube(
+            session,
+            metrics=["v3.total_revenue"],
+            dimensions=[dimension],
+        )
+        assert cube is not None
+        result = await build_sql_from_cube(
+            session=session,
+            cube=cube,
+            metrics=["v3.total_revenue"],
+            dimensions=[dimension],
+            filters=None,
+            dialect=Dialect.DRUID,
+        )
+        assert "->" not in result.sql
+        assert_sql_equal(
+            result.sql,
+            """
+            WITH
+            cube_multi_hop_role_0 AS (
+                SELECT month_registration, line_total_sum_e1f61696
+                FROM cube_multi_hop_role
+            )
+            SELECT
+                cube_multi_hop_role_0.month_registration AS month_registration,
+                SUM(cube_multi_hop_role_0.line_total_sum_e1f61696) AS total_revenue
+            FROM cube_multi_hop_role_0
+            GROUP BY cube_multi_hop_role_0.month_registration
             """,
         )
 

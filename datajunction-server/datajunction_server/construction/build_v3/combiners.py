@@ -669,6 +669,7 @@ async def build_combiner_sql_from_preaggs(
             gg,
             full_table_ref,
             materialization_target,
+            preagg=matching_preagg,
         )
         preagg_grain_groups.append(preagg_gg)
 
@@ -836,6 +837,7 @@ def _build_grain_group_from_preagg_table(
     original_gg: GrainGroupSQL,
     preagg_table_ref: str,
     materialization_target: MaterializationTarget | None = None,
+    preagg: PreAggregation | None = None,
 ) -> GrainGroupSQL:
     """
     Build a GrainGroupSQL that reads from a pre-agg table.
@@ -848,6 +850,7 @@ def _build_grain_group_from_preagg_table(
     Args:
         original_gg: The original grain group (for metadata)
         preagg_table_ref: Full pre-agg table reference (catalog.schema.table)
+        preagg: The pre-agg record that backs the table, when one exists
 
     Returns:
         GrainGroupSQL with query reading from pre-agg table
@@ -859,11 +862,31 @@ def _build_grain_group_from_preagg_table(
     group_by_cols: list[str] = []
     serialized_types: dict[str, str] = {}
 
+    # The pre-agg table names a dimension with the alias it got at plan time.
+    # Aliases depend on the dimension order, and one pre-agg serves every
+    # order of its grain, so read each dimension by its semantic name.
+    grain_semantic_names = {
+        col.name: col.semantic_name
+        for col in original_gg.columns
+        if col.semantic_type == "dimension"
+    }
+    preagg_dimension_columns = {
+        col.semantic_name: col.source_column or col.name
+        for col in (preagg.columns if preagg else None) or []
+        if col.semantic_type == "dimension"
+    }
+
     # Add dimension columns
     for grain_col in original_gg.grain:
-        col_ref = ast.Column(name=ast.Name(grain_col))
+        physical_col = preagg_dimension_columns.get(
+            grain_semantic_names.get(grain_col, ""),
+            grain_col,
+        )
+        col_ref = ast.Column(name=ast.Name(physical_col))
+        if physical_col != grain_col:
+            col_ref = col_ref.set_alias(ast.Name(grain_col))  # type: ignore[assignment]
         select_items.append(col_ref)
-        group_by_cols.append(grain_col)
+        group_by_cols.append(physical_col)
 
     # Add measure columns with re-aggregation
     for col in original_gg.columns:
@@ -914,7 +937,7 @@ def _build_grain_group_from_preagg_table(
     ]
     dimension_group_by_positions = {
         col.semantic_name: position
-        for position, grain_col in enumerate(group_by_cols)
+        for position, grain_col in enumerate(original_gg.grain)
         for col in original_gg.columns
         if col.semantic_type == "dimension" and col.name == grain_col
     }

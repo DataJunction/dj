@@ -159,3 +159,90 @@ def test_output_dimension_names_the_column_when_the_filter_comes_first():
         for col in grain_group.columns
         if col.semantic_type == "dimension"
     ] == [("rollup_code", "test.geo.rollup_code")]
+
+
+DISTINCT_QUERY = "SELECT COUNT(DISTINCT customer_id) FROM test.orders"
+
+
+def test_distinct_grain_column_and_dimension_with_one_short_name():
+    """
+    A fused cube holds the dimension test.owner.customer_id and the grain
+    column of COUNT(DISTINCT customer_id) on test.orders. Both have the short
+    name customer_id. The dimension must read the owner column, and the
+    distinct count must read the grain column.
+    """
+    metric_node = cast(
+        Node,
+        SimpleNamespace(
+            name="buyers",
+            type=NodeType.METRIC,
+            current=SimpleNamespace(
+                query=DISTINCT_QUERY,
+                columns=[SimpleNamespace(type=DoubleType())],
+            ),
+        ),
+    )
+    ctx = BuildContext(
+        session=SimpleNamespace(),
+        metrics=["buyers"],
+        dimensions=["test.owner.customer_id"],
+        dialect=Dialect.DRUID,
+    )
+    ctx.nodes = {"buyers": metric_node}
+    ctx.parent_map = {"buyers": ["test.orders"]}
+    decomposed = DecomposedMetricInfo(
+        metric_node=metric_node,
+        components=[
+            MetricComponent(
+                name="customer_id",
+                expression="customer_id",
+                aggregation=None,
+                rule=AggregationRule(
+                    type=Aggregability.LIMITED,
+                    level=["customer_id"],
+                ),
+            ),
+        ],
+        aggregability=Aggregability.LIMITED,
+        combiner=DISTINCT_QUERY,
+        derived_ast=parse(DISTINCT_QUERY),
+    )
+    cube = SimpleNamespace(
+        name="test.cube",
+        availability=SimpleNamespace(table="cube_table"),
+        materializations=[
+            SimpleNamespace(
+                config={
+                    "combiners": [
+                        {
+                            "columns": [
+                                {
+                                    "name": "customer_id",
+                                    "column": "customer_id",
+                                    "semantic_entity": "test.owner.customer_id",
+                                    "semantic_type": "dimension",
+                                },
+                                {
+                                    "name": "orders_customer_id",
+                                    "column": "customer_id",
+                                    "semantic_entity": "test.orders.customer_id",
+                                    "semantic_type": "dimension",
+                                },
+                            ],
+                        },
+                    ],
+                },
+            ),
+        ],
+    )
+
+    grain_group = build_synthetic_grain_group(ctx, {"buyers": decomposed}, cube)
+
+    assert_sql_equal(
+        str(grain_group.query),
+        """
+        SELECT customer_id, orders_customer_id
+        FROM cube_table
+        """,
+    )
+    assert grain_group.component_aliases == {"customer_id": "orders_customer_id"}
