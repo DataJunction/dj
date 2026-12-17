@@ -18,6 +18,7 @@ from datajunction_server.models.deployment import (
 from datajunction_server.models.reaggregate import ReaggregateSpec
 from datajunction_server.semantic_fingerprints import v2_configured as configured
 from datajunction_server.semantic_fingerprints.v2 import (
+    ComponentDefinition,
     ComponentKey,
     SemanticGraphSnapshot,
 )
@@ -64,18 +65,48 @@ def test_cube_contract_and_partition_references():
         ],
     )
     assert configured._contract(cube)["metrics"] == ["ns.total"]
-    assert configured._semantic_contract(cube, nodes) is None
+    assert (
+        configured._semantic_contract(
+            cube,
+            nodes,
+            lambda reference: configured._ConfiguredBindings(nodes).reference(
+                ("ns.fact",),
+                reference,
+            ),
+        )
+        is None
+    )
 
 
 def test_unresolved_fixed_grain_and_reaggregate_contracts():
     nodes = specs()
     nodes["ns.total"].fixed_grain = ["ns.missing.id"]
-    assert configured._semantic_contract(nodes["ns.total"], nodes) is None
+    assert (
+        configured._semantic_contract(
+            nodes["ns.total"],
+            nodes,
+            lambda reference: configured._ConfiguredBindings(nodes).reference(
+                ("ns.fact",),
+                reference,
+            ),
+        )
+        is None
+    )
     nodes["ns.total"].fixed_grain = None
     nodes["ns.total"].reaggregate = ReaggregateSpec.model_validate(
         {"rules": [{"dimension": "ns.missing.id", "fn": "last_value"}]},
     )
-    assert configured._semantic_contract(nodes["ns.total"], nodes) is None
+    assert (
+        configured._semantic_contract(
+            nodes["ns.total"],
+            nodes,
+            lambda reference: configured._ConfiguredBindings(nodes).reference(
+                ("ns.fact",),
+                reference,
+            ),
+        )
+        is None
+    )
 
 
 @pytest.mark.parametrize(
@@ -88,6 +119,7 @@ def test_derived_formula_rejects_unsupported_shapes_and_inputs(query):
         specs(),
         {},
         (),
+        inputs={},
     )
     assert "raw_query" in formula
     assert not dependencies
@@ -105,9 +137,19 @@ def test_derived_formula_canonicalizes_lists_and_preserves_parse_fallback(monkey
         },
     )
     metric = MetricSpec(name="ns.derived", query="SELECT COALESCE(ns.base, ns.count)")
-    formula, dependencies = configured._derived_formula_contract(metric, nodes, {}, ())
+    inputs = {
+        name: ComponentKey(name, "demand_value", "context")
+        for name in ("ns.base", "ns.count")
+    }
+    formula, dependencies = configured._derived_formula_contract(
+        metric,
+        nodes,
+        {},
+        (),
+        inputs=inputs,
+    )
     assert "ast" in formula
-    expected = {ComponentKey(name, "full") for name in ("ns.base", "ns.count")}
+    expected = set(inputs.values())
     assert set(dependencies) == expected
 
     monkeypatch.setattr(MetricSpec, "query_ast", property(_parse_error))
@@ -116,12 +158,16 @@ def test_derived_formula_canonicalizes_lists_and_preserves_parse_fallback(monkey
         nodes,
         {},
         (ComponentKey("ns.base", "full"),),
+        inputs={},
     )
     assert "raw_query" in fallback
     assert dependencies == (ComponentKey("ns.base", "full"),)
 
 
-@pytest.mark.parametrize("fallback", ["unbound", "cached", "lossy", "missing_where"])
+@pytest.mark.parametrize(
+    "fallback",
+    ["unbound", "unbound_route", "cached", "lossy", "missing_where"],
+)
 def test_semantic_filter_fallbacks_keep_the_original_text(monkeypatch, fallback):
     nodes = specs()
     text = "ns.country.name > 1"
@@ -134,7 +180,7 @@ def test_semantic_filter_fallbacks_keep_the_original_text(monkeypatch, fallback)
         cache = {text: (frozenset(), False, None)}
     elif fallback == "lossy":
         monkeypatch.setattr(configured, "_has_lossy_sql_tokens", lambda _: True)
-    else:
+    elif fallback == "missing_where":
         query = nodes["ns.total"].query_ast
         monkeypatch.setattr(configured, "parse", lambda _: query)
 
@@ -143,6 +189,13 @@ def test_semantic_filter_fallbacks_keep_the_original_text(monkeypatch, fallback)
         nodes,
         known_references,
         cache,
+        resolve_reference=lambda reference: (
+            None
+            if fallback == "unbound_route"
+            else configured._ConfiguredBindings(
+                nodes,
+            ).reference(("ns.fact",), reference)
+        ),
     )
     assert payload.values == (text,)
     assert not dependencies
@@ -312,38 +365,20 @@ def test_demand_context_returns_unknown_for_unresolved_or_unparseable_inputs(
 ):
     nodes = specs()
     graph = evaluate(nodes)
-    index = configured._context_link_index(nodes)
 
-    def demand(refs=(), parent="ns.fact", key="case", filters=(), cache=None):
-        return configured._demand_context(
-            nodes["ns.total"],
-            parent,
-            set(refs),
-            filters,
-            nodes,
-            graph.components,
-            key,
-            {},
-            index,
-            {},
-            {},
-            cache or {},
-            {},
-            {},
-        )[0]
+    def demand(refs=(), parent="ns.fact", filters=()):
+        bindings = configured._ConfiguredBindings(nodes)
+        key = ComponentKey("ns.total", "demand_context", "case")
+        bindings.context(nodes["ns.total"], parent, set(refs), filters, key)
+        return configured._evaluate_definitions(bindings.definitions, graph.components)[
+            key.token
+        ]
 
     assert demand(parent="ns.missing").digest is None
-    metric_output = next(iter(graph.nodes["ns.total"].outputs))
-    assert demand({f"ns.total.{metric_output}"}).digest
     assert demand({"ns.missing.field"}).digest is None
-
     with monkeypatch.context() as patcher:
         patcher.setattr(configured, "_semantic_link_contract", lambda *_: None)
         assert demand({"ns.country.name"}).digest is None
-
-    filters = ("ns.country.name = 'US'",)
-    cache = {(filters, frozenset({"ns.country.name"})): None}
-    assert demand({"ns.country.name"}, filters=filters, cache=cache).digest is None
 
     query = nodes["ns.total"].query_ast
     original_find_all = ast.Query.find_all
@@ -353,19 +388,17 @@ def test_demand_context_returns_unknown_for_unresolved_or_unparseable_inputs(
             raise DJParseException("invalid reference")
         return original_find_all(item, node_type)
 
-    monkeypatch.setattr(ast.Query, "find_all", fail_columns)
-    assert demand().digest is None
+    with monkeypatch.context() as patcher:
+        patcher.setattr(ast.Query, "find_all", fail_columns)
+        assert demand().digest is None
     monkeypatch.setattr(configured, "_join_columns", lambda *_: (set(), False))
     assert demand({"ns.country.name"}).digest is None
 
 
-def test_combine_returns_unknown_for_missing_payload_dependency():
-    result = configured._combine(
-        ComponentKey("ns.total", "demand_context", "missing"),
-        ComponentKey("ns.missing", "output", "value"),
-        [],
-        {},
-    )
+def test_component_extension_returns_unknown_for_missing_payload_dependency():
+    key = ComponentKey("ns.total", "demand_context", "missing")
+    definition = ComponentDefinition(key, ComponentKey("ns.missing", "output", "value"))
+    result = configured._evaluate_definitions({key.token: definition}, {})[key.token]
     assert result.digest is None
     assert result.reasons == ("unresolved_payload_dependency",)
 

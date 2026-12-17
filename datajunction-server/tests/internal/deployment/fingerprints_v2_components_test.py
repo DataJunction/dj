@@ -66,6 +66,37 @@ def test_component_waits_for_all_inputs_and_propagates_their_changes():
     )
 
 
+@pytest.mark.parametrize("precision", ["precise", "conservative", "unknown"])
+def test_extending_a_component_graph_matches_evaluating_it_together(precision):
+    source = ComponentDefinition(
+        _source_definition().key,
+        {"value": 3},
+        precision=precision,
+        reasons=("upstream_evidence",),
+        unavailable=precision == "unknown",
+    )
+    consumer = ComponentDefinition(
+        ComponentKey("ns.metric", "full"),
+        {"input": source.key},
+        (("input", source.key),),
+    )
+    previous = _results(source, consumer)
+    changed = ComponentDefinition(
+        consumer.key,
+        {"input": source.key, "factor": 2},
+        consumer.dependencies,
+    )
+    # Cached results for redefined components must not shadow the new graph.
+    extended = _evaluate_definitions(
+        {changed.key.token: changed},
+        {
+            source.key: previous[source.key.token],
+            consumer.key: previous[consumer.key.token],
+        },
+    )
+    assert extended == _results(source, changed)
+
+
 def test_component_cycles_are_indeterminate_and_propagate_to_consumers():
     source = _source_definition()
     first = ComponentKey("ns.cycle", "output", "first")

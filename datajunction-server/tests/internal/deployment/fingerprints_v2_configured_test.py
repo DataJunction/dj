@@ -40,6 +40,17 @@ def compare(before, after, name):
     return compare_components(before.nodes[name].full, after.nodes[name].full)
 
 
+def _context_providers(graph):
+    pending = [key for key in graph.bindings if key.kind == "demand_context"]
+    providers = set()
+    while pending:
+        for _, provider in graph.bindings.get(pending.pop(), ()):
+            if provider not in providers:
+                providers.add(provider)
+                pending.append(provider)
+    return providers
+
+
 def _contextual(nodes):
     nodes["ns.total"].required_dimensions = ["ns.country.name"]
     return nodes
@@ -212,13 +223,7 @@ def test_cross_dimension_context_tracks_target_rows(opaque_fact):
     changed = evaluate(changed_specs)
 
     assert compare(before, changed, "ns.by_country") == "changed"
-    context_bindings = [
-        edges for key, edges in before.bindings.items() if key.kind == "demand_context"
-    ]
-    assert any(
-        ComponentKey("ns.country", "rows") in {provider for _, provider in edges}
-        for edges in context_bindings
-    )
+    assert ComponentKey("ns.country", "rows") in _context_providers(before)
 
 
 def test_selected_dimension_output_type_change_updates_cube():
@@ -347,9 +352,7 @@ def test_context_precision_is_conservative_and_bindings_are_recorded():
         result.components[key].precision == "conservative" for key in context_keys
     )
     assert all(result.bindings[key] for key in context_keys)
-    providers = {
-        provider for key in context_keys for _, provider in result.bindings[key]
-    }
+    providers = _context_providers(result)
     assert ComponentKey("ns.country", "rows") in providers
     assert ComponentKey("ns.country", "output", "name") in providers
     assert ComponentKey("ns.country", "output", "id") in providers
@@ -363,12 +366,7 @@ def test_context_precision_is_conservative_and_bindings_are_recorded():
 
 def test_intermediate_context_rows_and_both_join_endpoints_are_bound():
     result = evaluate(_indirect_country_route())
-    providers = {
-        provider
-        for key, edges in result.bindings.items()
-        if key.kind == "demand_context"
-        for _, provider in edges
-    }
+    providers = _context_providers(result)
 
     assert ComponentKey("ns.fact", "output", "region_id") in providers
     assert ComponentKey("ns.region", "output", "id") in providers
@@ -458,18 +456,19 @@ def test_filter_and_join_predicates_reuse_bounded_parse_cache(monkeypatch):
     assert parse_calls.count(join_sql) == 1
 
 
-def test_same_unqualified_filter_uses_provider_specific_semantic_cache():
+def test_same_unqualified_filter_keeps_provider_specific_bindings():
     nodes = specs()
-    semantics_cache = {}
-    column_cache = {}
+    bindings = v2_configured._ConfiguredBindings(nodes)
     contracts = []
     for provider in ("ns.country", "ns.region"):
-        contract, dependencies = v2_configured._cached_semantic_filters(
+        contract, dependencies = v2_configured._semantic_filters(
             ("name IS NOT NULL",),
             nodes,
             {f"{provider}.name"},
-            semantics_cache,
-            column_cache,
+            resolve_reference=lambda reference: bindings.reference(
+                ("ns.fact",),
+                reference,
+            ),
         )
         contracts.append(contract)
         assert {key.node for key in dependencies} == {provider}
@@ -503,31 +502,34 @@ def test_fixed_grain_provider_change_is_preserved_when_required_dimensions_match
 
 
 def test_configured_metric_partition_reference_keeps_provider_identity():
+    from datajunction_server.models.deployment import PartitionSpec
+
     nodes = specs()
-    for name, country in (("ns.first", "US"), ("ns.second", "CA")):
+    nodes["ns.fact"].dimension_links.append(
+        DimensionJoinLinkSpec(
+            dimension_node="ns.region",
+            join_on="ns.fact.region_id = ns.region.id",
+        ),
+    )
+    dimensions = ["ns.country.name", "ns.region.name"]
+    for name, dimension in (("ns.first", dimensions[0]), ("ns.second", dimensions[1])):
         nodes[name] = MetricSpec(
             name=name,
             query="SELECT SUM(amount) FROM ns.fact",
-            required_filters=[
-                FilterRequirement(
-                    dimension=["ns.country.name"],
-                    default=f"ns.country.name = '{country}'",
-                ),
-            ],
+            required_dimensions=dimensions,
+            fixed_grain=[dimension],
         )
-
-    first, first_dependencies = v2_configured._semantic_column_reference(
-        "ns.first",
-        nodes,
-    )
-    second, second_dependencies = v2_configured._semantic_column_reference(
-        "ns.second",
-        nodes,
-    )
-
-    assert first != second
-    assert first_dependencies == (ComponentKey("ns.first", "full"),)
-    assert second_dependencies == (ComponentKey("ns.second", "full"),)
+    nodes["ns.by_country"].metrics = ["ns.first", "ns.second"]
+    nodes["ns.by_country"].dimensions = dimensions
+    nodes["ns.by_country"].columns = [
+        ColumnSpec(
+            name="ns.first",
+            partition=PartitionSpec(type="temporal", granularity="day"),
+        ),
+    ]
+    before = evaluate(nodes)
+    nodes["ns.by_country"].columns[0].name = "ns.second"
+    assert compare(before, evaluate(nodes), "ns.by_country") == "changed"
 
 
 def test_nonmetric_definitions_are_shared_only_within_one_evaluation(monkeypatch):
