@@ -122,6 +122,40 @@ def test_derived_operand_order_uses_the_cube_configured_inputs(nested):
     assert compare(before, evaluate(nodes), "ns.by_country") == "changed"
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT ns.total WHERE FALSE",
+        "SELECT ns.total GROUP BY ns.total",
+        "SELECT ns.total HAVING FALSE",
+        "SELECT DISTINCT ns.total",
+        "SELECT ns.total UNION ALL SELECT ns.total * 2",
+        "SELECT ns.total LIMIT 0",
+        "SELECT ns.total OFFSET 1",
+        "SELECT ns.total ORDER BY ns.total",
+    ],
+)
+def test_derived_query_clauses_are_not_discarded(query):
+    nodes = configured_graph_specs()
+    nodes["ns.derived"] = MetricSpec(
+        name="ns.derived",
+        query="SELECT ns.total WHERE TRUE",
+    )
+    nodes["ns.by_country"].metrics = ["ns.derived"]
+    before = evaluate(nodes)
+    nodes["ns.derived"].query = query
+    after = evaluate(nodes)
+
+    for name in ("ns.derived", "ns.by_country"):
+        assert compare(before, after, name) == "changed"
+
+    # The fallback must retain configured inputs as well as the full query.
+    nodes["ns.total"].query = "SELECT SUM(amount) * 2 FROM ns.fact"
+    changed_input = evaluate(nodes)
+    for name in ("ns.derived", "ns.by_country"):
+        assert compare(after, changed_input, name) == "changed"
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_configured_bindings_ignore_renames_order_and_unused_outputs(nested):
     nodes, _, _ = _derived_routes(nested=nested)

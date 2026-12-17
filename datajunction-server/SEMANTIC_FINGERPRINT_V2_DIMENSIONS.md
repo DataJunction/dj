@@ -25,6 +25,11 @@ configured input values for that consumer, including inherited dimensions and
 filters, rather than to the standalone formula hashes. Logical names address
 components but do not contribute to their semantic hashes.
 
+Derived formula normalization accepts only a single expression without other
+query clauses. Unsupported shapes retain the complete query tokens and configured
+input dependencies through the conservative fallback, so clauses such as `WHERE`,
+`GROUP BY`, and `LIMIT` cannot disappear from the fingerprint.
+
 Role progress is part of route state, so a role-bearing self-link can be resolved
 without creating an artificial cycle. Cyclic route evidence returns unknown
 through the common evaluator; it is never flattened into an apparently equal

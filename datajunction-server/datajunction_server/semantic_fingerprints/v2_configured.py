@@ -109,8 +109,28 @@ def _derived_formula_contract(
         query = metric.query_ast
         if (
             query is None
+            or not isinstance(query.select, ast.Select)
             or query.ctes
-            or query.select.from_ is not None
+            # Only a bare formula is represented below. Preserve the full query
+            # through the conservative fallback if it has other semantic clauses.
+            or any(
+                getattr(query.select, name)
+                for name in (
+                    "from_",
+                    "quantifier",
+                    "where",
+                    "group_by",
+                    "having",
+                    "lateral_views",
+                    "set_op",
+                    "limit",
+                    "offset",
+                )
+            )
+            or (
+                query.select.organization is not None
+                and (query.select.organization.order or query.select.organization.sort)
+            )
             or len(query.select.projection) != 1
             or _has_lossy_sql_tokens(raw_query)
         ):
