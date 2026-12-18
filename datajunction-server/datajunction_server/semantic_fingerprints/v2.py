@@ -238,7 +238,9 @@ def _component_hash(
 
 def _evaluate_definitions(
     definitions: Mapping[str, ComponentDefinition],
+    available: Mapping[ComponentKey, ComponentResult] | None = None,
 ) -> dict[str, ComponentResult]:
+    """Evaluate components, optionally extending an already evaluated graph."""
     graph = {
         token: sorted(
             provider.token
@@ -280,8 +282,16 @@ def _evaluate_definitions(
         if not component_dependencies[index]
     ]
     heapify(ready)
-    results: dict[str, ComponentResult] = {}
-    digest_by_token: dict[str, SemanticFingerprint] = {}
+    results = {
+        key.token: result
+        for key, result in (available or {}).items()
+        if key.token not in definitions
+    }
+    digest_by_token = {
+        token: result.fingerprint
+        for token, result in results.items()
+        if isinstance(result.fingerprint, SemanticFingerprint)
+    }
     evaluated = 0
     while ready:
         _, index = heappop(ready)
@@ -300,7 +310,7 @@ def _evaluate_definitions(
         unavailable = unknown_precision or any(
             definitions[token].unavailable
             or any(
-                provider.token not in definitions
+                (provider.token not in definitions and provider.token not in results)
                 or (
                     provider.token in results and results[provider.token].digest is None
                 )

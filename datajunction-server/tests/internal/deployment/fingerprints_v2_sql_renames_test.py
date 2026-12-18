@@ -2,6 +2,8 @@
 
 import asyncio
 
+import pytest
+
 from datajunction_server.models.deployment import (
     ColumnSpec,
     MetricSpec,
@@ -12,6 +14,9 @@ from datajunction_server.naming import amenable_name
 from datajunction_server.semantic_fingerprints.v2 import (
     SemanticGraphSnapshot,
     compute_v2_fingerprints,
+)
+from tests.internal.deployment.configured_fingerprint_specs import (
+    configured_graph_specs,
 )
 
 
@@ -155,3 +160,85 @@ def test_renaming_transform_output_changes_metric_hash():
         baseline.nodes["ns.total"].full.digest
         != renamed_output.nodes["ns.total"].full.digest
     )
+
+
+@pytest.mark.parametrize("modifier", ["LIMIT 5", "ORDER BY amount"])
+def test_opaque_node_renames_preserve_downstream_hashes(modifier):
+    query = f"SELECT amount AS value FROM ns.source {modifier}"
+    before = _evaluate(transform_query=query).nodes["ns.total"].full
+    after = (
+        _evaluate(
+            transform_name="ns.renamed",
+            transform_query=query,
+            metric_query="SELECT SUM(value) FROM ns.renamed",
+        )
+        .nodes["ns.total"]
+        .full
+    )
+    assert before.digest and before == after
+
+
+@pytest.mark.parametrize(
+    "predicate,values",
+    [
+        ("'{}' = 'keep'", ("ns.source", "ns.order_events")),
+        ("amount > {}", ("0.100000000000000001", "0.100000000000000002")),
+    ],
+)
+def test_name_like_strings_and_precise_numeric_literals_remain_semantic(
+    predicate,
+    values,
+):
+    before, after = (
+        _evaluate(
+            transform_query=f"SELECT amount - debug AS value FROM ns.source WHERE {predicate.format(value)}",
+        )
+        for value in values
+    )
+    assert before.nodes["ns.total"].full.digest
+    assert before.nodes["ns.total"].full != after.nodes["ns.total"].full
+
+
+def test_joined_renames_preserve_provider_identity_despite_lexical_order():
+    results = []
+    for left, right in (("ns.alpha", "ns.zeta"), ("ns.zeta", "ns.alpha")):
+        columns = [ColumnSpec(name=name, type="double") for name in ("id", "amount")]
+        sources = [
+            SourceSpec(
+                name=name,
+                catalog="w",
+                schema_="s",
+                table=table,
+                columns=columns,
+            )
+            for name, table in ((left, "alpha_rows"), (right, "zeta_rows"))
+        ]
+        joined = TransformSpec(
+            name="ns.joined",
+            query=f"SELECT a.amount + z.amount AS total FROM {left} a JOIN {right} z "
+            "ON a.id = z.id AND a.amount > 0 WHERE z.amount > 1.000000000000000001",
+        )
+        specs = {spec.rendered_name: spec for spec in (*sources, joined)}
+        results.append(
+            asyncio.run(compute_v2_fingerprints(SemanticGraphSnapshot(specs))),
+        )
+    before, after = (result.nodes["ns.joined"] for result in results)
+    assert before.rows.digest is not None
+    assert before.rows == after.rows
+    assert before.outputs == after.outputs
+
+
+def test_dimension_join_preserves_exact_numeric_literal_values():
+    def evaluate(value):
+        specs = configured_graph_specs()
+        specs["ns.fact"].dimension_links[
+            0
+        ].join_on = f"ns.fact.country_id + {value} = ns.country.id"
+        return asyncio.run(compute_v2_fingerprints(SemanticGraphSnapshot(specs)))
+
+    before, after = (
+        evaluate(value).nodes["ns.fact"].full
+        for value in ("0.100000000000000001", "0.100000000000000002")
+    )
+    assert before.digest is not None
+    assert before != after

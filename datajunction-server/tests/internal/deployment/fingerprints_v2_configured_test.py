@@ -9,9 +9,7 @@ from datajunction_server.models.deployment import (
     ColumnSpec,
     CubeSpec,
     DimensionJoinLinkSpec,
-    DimensionSpec,
     MetricSpec,
-    SourceSpec,
     TransformSpec,
 )
 from datajunction_server.models.filter_requirements import FilterRequirement
@@ -26,71 +24,10 @@ from datajunction_server.semantic_fingerprints.v2_configured import (
     compute_configured_v2_fingerprints,
 )
 from datajunction_server.sql.parsing import ast
-
-
-def specs(*, opaque_fact=False):
-    fact = SourceSpec(
-        name="ns.fact",
-        catalog="warehouse",
-        schema_="sales",
-        table="fact",
-        columns=[
-            ColumnSpec(name="amount", type="double"),
-            ColumnSpec(name="debug", type="bigint"),
-            ColumnSpec(name="country_id", type="bigint"),
-            ColumnSpec(name="region_id", type="bigint"),
-        ],
-        dimension_links=[
-            DimensionJoinLinkSpec(
-                dimension_node="ns.country",
-                join_on="ns.fact.country_id = ns.country.id",
-            ),
-        ],
-    )
-    lookup = SourceSpec(
-        name="ns.lookup",
-        catalog="warehouse",
-        schema_="sales",
-        table="lookup",
-        columns=[
-            ColumnSpec(name="id", type="bigint"),
-            ColumnSpec(name="name", type="string"),
-        ],
-    )
-    country = DimensionSpec(
-        name="ns.country",
-        query="SELECT id, name FROM ns.lookup",
-        columns=lookup.columns,
-        primary_key=["id"],
-    )
-    region = country.model_copy(update={"name": "ns.region"})
-    metric = MetricSpec(
-        name="ns.total",
-        query="SELECT SUM(amount) FROM ns.fact",
-    )
-    cube = CubeSpec(
-        name="ns.by_country",
-        metrics=["ns.total"],
-        dimensions=["ns.country.name"],
-    )
-    nodes = {
-        item.rendered_name: item
-        for item in (fact, lookup, country, region, metric, cube)
-    }
-    if opaque_fact:
-        nodes["ns.fact_rows"] = fact.model_copy(
-            update={"name": "ns.fact_rows", "dimension_links": []},
-        )
-        nodes["ns.fact"] = TransformSpec(
-            name="ns.fact",
-            query=(
-                "SELECT unknown_udf(amount) AS amount, debug, country_id, region_id "
-                "FROM ns.fact_rows"
-            ),
-            columns=fact.columns,
-            dimension_links=fact.dimension_links,
-        )
-    return nodes
+from datajunction_server.sql.parsing.backends import antlr4
+from tests.internal.deployment.configured_fingerprint_specs import (
+    configured_graph_specs as specs,
+)
 
 
 def evaluate(nodes):
@@ -101,6 +38,17 @@ def evaluate(nodes):
 
 def compare(before, after, name):
     return compare_components(before.nodes[name].full, after.nodes[name].full)
+
+
+def _context_providers(graph):
+    pending = [key for key in graph.bindings if key.kind == "demand_context"]
+    providers = set()
+    while pending:
+        for _, provider in graph.bindings.get(pending.pop(), ()):
+            if provider not in providers:
+                providers.add(provider)
+                pending.append(provider)
+    return providers
 
 
 def _contextual(nodes):
@@ -275,13 +223,7 @@ def test_cross_dimension_context_tracks_target_rows(opaque_fact):
     changed = evaluate(changed_specs)
 
     assert compare(before, changed, "ns.by_country") == "changed"
-    context_bindings = [
-        edges for key, edges in before.bindings.items() if key.kind == "demand_context"
-    ]
-    assert any(
-        ComponentKey("ns.country", "rows") in {provider for _, provider in edges}
-        for edges in context_bindings
-    )
+    assert ComponentKey("ns.country", "rows") in _context_providers(before)
 
 
 def test_selected_dimension_output_type_change_updates_cube():
@@ -410,9 +352,7 @@ def test_context_precision_is_conservative_and_bindings_are_recorded():
         result.components[key].precision == "conservative" for key in context_keys
     )
     assert all(result.bindings[key] for key in context_keys)
-    providers = {
-        provider for key in context_keys for _, provider in result.bindings[key]
-    }
+    providers = _context_providers(result)
     assert ComponentKey("ns.country", "rows") in providers
     assert ComponentKey("ns.country", "output", "name") in providers
     assert ComponentKey("ns.country", "output", "id") in providers
@@ -426,12 +366,7 @@ def test_context_precision_is_conservative_and_bindings_are_recorded():
 
 def test_intermediate_context_rows_and_both_join_endpoints_are_bound():
     result = evaluate(_indirect_country_route())
-    providers = {
-        provider
-        for key, edges in result.bindings.items()
-        if key.kind == "demand_context"
-        for _, provider in edges
-    }
+    providers = _context_providers(result)
 
     assert ComponentKey("ns.fact", "output", "region_id") in providers
     assert ComponentKey("ns.region", "output", "id") in providers
@@ -491,7 +426,7 @@ def test_ancestry_walk_is_reused_within_one_evaluation(monkeypatch):
     assert table_walks == 2
 
 
-def test_filter_and_join_predicates_parse_once_per_evaluation(monkeypatch):
+def test_filter_and_join_predicates_reuse_bounded_parse_cache(monkeypatch):
     nodes = specs()
     filter_text = "ns.country.name IS NOT NULL"
     nodes["ns.total"].required_dimensions = ["ns.country.name"]
@@ -502,23 +437,99 @@ def test_filter_and_join_predicates_parse_once_per_evaluation(monkeypatch):
         ),
     ]
     snapshot = SemanticGraphSnapshot(nodes)
+    antlr4._cached_parse.cache_clear()
     parse_calls = []
-    original_parse = v2_configured.parse
+    original_parse = antlr4.parse
 
     def count_parse(query):
         parse_calls.append(query)
         return original_parse(query)
 
-    monkeypatch.setattr(v2_configured, "parse", count_parse)
-    monkeypatch.setattr(v2_dependencies, "parse", count_parse)
+    monkeypatch.setattr(antlr4, "parse", count_parse)
     for _ in range(2):
         asyncio.run(compute_configured_v2_fingerprints(snapshot))
 
     filter_sql = f"SELECT 1 WHERE ({filter_text})"
     link = nodes["ns.fact"].dimension_links[0]
     join_sql = f"SELECT 1 WHERE ({link.rendered_join_on})"
-    assert parse_calls.count(filter_sql) == 2
-    assert parse_calls.count(join_sql) == 2
+    assert parse_calls.count(filter_sql) == 1
+    assert parse_calls.count(join_sql) == 1
+
+
+def test_same_unqualified_filter_keeps_provider_specific_bindings():
+    nodes = specs()
+    bindings = v2_configured._ConfiguredBindings(nodes)
+    contracts = []
+    for provider in ("ns.country", "ns.region"):
+        contract, dependencies = v2_configured._semantic_filters(
+            ("name IS NOT NULL",),
+            nodes,
+            {f"{provider}.name"},
+            resolve_reference=lambda reference: bindings.reference(
+                ("ns.fact",),
+                reference,
+            ),
+        )
+        contracts.append(contract)
+        assert {key.node for key in dependencies} == {provider}
+    assert contracts[0] != contracts[1]
+
+
+def test_fixed_grain_provider_change_is_preserved_when_required_dimensions_match():
+    nodes = specs()
+    nodes["ns.fact"].dimension_links.append(
+        DimensionJoinLinkSpec(
+            dimension_node="ns.region",
+            join_on="ns.fact.region_id = ns.region.id",
+        ),
+    )
+    nodes["ns.region_rows"] = nodes["ns.lookup"].model_copy(
+        update={"name": "ns.region_rows", "table": "region_rows"},
+    )
+    nodes["ns.region"].query = "SELECT id, name FROM ns.region_rows"
+    nodes["ns.total"].required_dimensions = [
+        "ns.country.name",
+        "ns.region.name",
+    ]
+    nodes["ns.total"].fixed_grain = ["ns.country.name"]
+    before = evaluate(nodes)
+
+    after_nodes = copy.deepcopy(nodes)
+    after_nodes["ns.total"].fixed_grain = ["ns.region.name"]
+    after = evaluate(after_nodes)
+
+    assert compare(before, after, "ns.total") == "changed"
+
+
+def test_configured_metric_partition_reference_keeps_provider_identity():
+    from datajunction_server.models.deployment import PartitionSpec
+
+    nodes = specs()
+    nodes["ns.fact"].dimension_links.append(
+        DimensionJoinLinkSpec(
+            dimension_node="ns.region",
+            join_on="ns.fact.region_id = ns.region.id",
+        ),
+    )
+    dimensions = ["ns.country.name", "ns.region.name"]
+    for name, dimension in (("ns.first", dimensions[0]), ("ns.second", dimensions[1])):
+        nodes[name] = MetricSpec(
+            name=name,
+            query="SELECT SUM(amount) FROM ns.fact",
+            required_dimensions=dimensions,
+            fixed_grain=[dimension],
+        )
+    nodes["ns.by_country"].metrics = ["ns.first", "ns.second"]
+    nodes["ns.by_country"].dimensions = dimensions
+    nodes["ns.by_country"].columns = [
+        ColumnSpec(
+            name="ns.first",
+            partition=PartitionSpec(type="temporal", granularity="day"),
+        ),
+    ]
+    before = evaluate(nodes)
+    nodes["ns.by_country"].columns[0].name = "ns.second"
+    assert compare(before, evaluate(nodes), "ns.by_country") == "changed"
 
 
 def test_nonmetric_definitions_are_shared_only_within_one_evaluation(monkeypatch):

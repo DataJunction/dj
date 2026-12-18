@@ -69,7 +69,11 @@ def evaluate(*specs):
 
 
 def test_fingerprinting_reuses_cached_asts_without_mutating_them(monkeypatch):
-    specs = [source(), project(), metric()]
+    specs = [
+        source(),
+        project(),
+        metric(required_dimensions=["ns.project.amount"]),
+    ]
     fresh_result = evaluate(*specs)
     query_specs = [spec for spec in specs if spec.rendered_query]
     caller_asts = {
@@ -99,9 +103,9 @@ def test_fingerprinting_reuses_cached_asts_without_mutating_them(monkeypatch):
     assert result.nodes == fresh_result.nodes
     assert parse_calls == []
     assert result.nodes["ns.project"].precision == "precise"
-    assert result.nodes["ns.total"].precision == "precise"
+    assert result.nodes["ns.total"].precision == "conservative"
     assert result.nodes["ns.total"].full.digest == (
-        "3f2a2844688f8db51239ad785745ed58716e4b3388e9ce1078ef9549228cd9a7"
+        "e8afd49da11f8d5e2c8537331c6aede7cb7422bc191f6b86724644bad42de19b"
     )
     assert {
         spec.rendered_name: structural.serialize_ast(spec.query_ast, version=1)

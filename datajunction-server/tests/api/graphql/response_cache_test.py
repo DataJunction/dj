@@ -386,6 +386,7 @@ async def test_availability_only_matters_to_a_query_that_selects_it(
     cache,
     allow,
     mocker,
+    session,
 ):
     allow("findNodes")
     executed = mocker.spy(GraphQLRouter, "run")
@@ -395,6 +396,9 @@ async def test_availability_only_matters_to_a_query_that_selects_it(
     }
 
     await client_with_roads.post("/graphql", json=with_availability)
+    # Production requests use separate sessions. Discard the GraphQL resolver's
+    # partial ORM objects before the availability endpoint reuses this session.
+    session.expunge_all()
     published = await client_with_roads.post(
         "/data/default.repair_orders/availability/",
         json={

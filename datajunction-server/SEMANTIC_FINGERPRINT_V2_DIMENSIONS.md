@@ -16,6 +16,25 @@ Intrinsic metric formulas do not depend on downstream readers. Relational reads
 from metrics are unsupported, and neither invalid drafts nor legacy readers
 change which metric contracts are included in the intrinsic formula graph.
 
+Configured fields, join routes, and derived inputs use the same component graph
+and evaluator as intrinsic SQL. A configured field depends on its selected output
+and its route from the metric's row provider; each route step retains its
+predecessor and both join endpoints. Equal lookup outputs reached through different
+foreign keys therefore remain distinct. Derived formula operands refer to the
+configured input values for that consumer, including inherited dimensions and
+filters, rather than to the standalone formula hashes. Logical names address
+components but do not contribute to their semantic hashes.
+
+Derived formula normalization accepts only a single expression without other
+query clauses. Unsupported shapes retain the complete query tokens and configured
+input dependencies through the conservative fallback, so clauses such as `WHERE`,
+`GROUP BY`, and `LIMIT` cannot disappear from the fingerprint.
+
+Role progress is part of route state, so a role-bearing self-link can be resolved
+without creating an artificial cycle. Cyclic route evidence returns unknown
+through the common evaluator; it is never flattened into an apparently equal
+set of dependencies.
+
 This policy accepts extra invalidation. Adding an alternative link with the same
 role can change a configured consumer. Unrelated scalar outputs can remain
 independent because context does not automatically include the fact provider's
