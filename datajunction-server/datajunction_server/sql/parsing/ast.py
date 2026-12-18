@@ -41,7 +41,7 @@ if TYPE_CHECKING:
     from datajunction_server.models.dialect import Dialect
 
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import joinedload, raiseload, selectinload
+from sqlalchemy.orm import joinedload, selectinload
 
 from datajunction_server.utils import refresh_if_needed
 from datajunction_server.construction.utils import get_dj_node, to_namespaced_name
@@ -3805,24 +3805,14 @@ class Query(TableExpression, UnNamed):
             if table_names_to_lookup:
                 # Load options for AST compilation
                 # Includes parents/materializations for Pydantic serialization in validation
-                # Compilation never reads a dependency's creator or tags, nor those
-                # of the nodes it reaches through them; raise instead of loading.
-                no_creator_or_tags = (
-                    raiseload(DJNodeRef.created_by),
-                    raiseload(DJNodeRef.tags),
-                )
                 eager_options = [
-                    *no_creator_or_tags,
                     joinedload(DJNodeRef.current).options(
-                        raiseload(NodeRevision.created_by),
                         # Columns with attributes for proper type resolution
                         selectinload(NodeRevision.columns).options(
                             joinedload(DBColumn.attributes).joinedload(
                                 ColumnAttribute.attribute_type,
                             ),
-                            joinedload(DBColumn.dimension).options(
-                                *no_creator_or_tags,
-                            ),
+                            joinedload(DBColumn.dimension),
                         ),
                         # Catalog needed for get_table_for_node (SOURCE nodes)
                         joinedload(NodeRevision.catalog),
@@ -3831,17 +3821,13 @@ class Query(TableExpression, UnNamed):
                         # Dimension links for dimension graph traversal
                         selectinload(NodeRevision.dimension_links).options(
                             joinedload(DimensionLink.dimension).options(
-                                *no_creator_or_tags,
                                 joinedload(DJNodeRef.current).options(
-                                    raiseload(NodeRevision.created_by),
                                     selectinload(NodeRevision.columns),
                                 ),
                             ),
                         ),
                         # Parents and materializations needed for Pydantic serialization
-                        selectinload(NodeRevision.parents).options(
-                            *no_creator_or_tags,
-                        ),
+                        selectinload(NodeRevision.parents),
                         selectinload(NodeRevision.materializations),
                     ),
                 ]
