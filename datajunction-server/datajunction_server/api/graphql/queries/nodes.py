@@ -219,7 +219,7 @@ async def find_nodes(
         ),
     ] = None,
     default_branch_only: Annotated[
-        bool,
+        bool | None,
         strawberry.argument(description=DEFAULT_BRANCH_ONLY_DESCRIPTION),
     ] = False,
     limit: Annotated[
@@ -245,6 +245,9 @@ async def find_nodes(
             UPPER_LIMIT,
         )
         limit = UPPER_LIMIT
+
+    # The argument is nullable in the schema; an explicit null means off.
+    default_branch_only = bool(default_branch_only)
 
     pyd_filters = (
         [
@@ -452,7 +455,7 @@ async def find_nodes_paginated(
         ),
     ] = None,
     default_branch_only: Annotated[
-        bool,
+        bool | None,
         strawberry.argument(description=DEFAULT_BRANCH_ONLY_DESCRIPTION),
     ] = False,
     after: str | None = None,
@@ -471,6 +474,9 @@ async def find_nodes_paginated(
     """
     if not limit or limit < 0:
         limit = 100
+
+    # The argument is nullable in the schema; an explicit null means off.
+    default_branch_only = bool(default_branch_only)
 
     pyd_filters = (
         [
