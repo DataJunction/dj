@@ -9,8 +9,9 @@ from types import MappingProxyType
 from typing import cast
 
 from datajunction_server.construction.build_v3.filter_requirements import (
+    MetricFilterScope,
     RequirementEntry,
-    apply_requirements,
+    resolve_metric_filter_scopes,
 )
 from datajunction_server.construction.build_v3.filters import extract_subscript_role
 from datajunction_server.errors import DJException
@@ -557,7 +558,7 @@ async def compute_configured_v2_fingerprints(
     path_cache: _ContextPathCache = {}
     metric_parent_cache: dict[str, str | None] = {}
     contracts: dict[str, dict[str, object]] = {}
-    requirements_cache: dict[str, tuple[str, ...] | None] = {}
+    requirements_cache: dict[str, dict[str, MetricFilterScope] | None] = {}
     demands: dict[
         tuple[str, str],
         tuple[MetricSpec, str, set[str], tuple[str, ...], dict],
@@ -572,22 +573,21 @@ async def compute_configured_v2_fingerprints(
             contracts[spec.rendered_name] = _contract(spec)
         return contracts[spec.rendered_name]
 
-    def resolve_filters(
+    def resolve_scopes(
         metrics: list[MetricSpec],
         filters: tuple[str, ...],
-    ) -> tuple[str, ...] | None:
-        # Resolve the whole request before applying defaults. Applying one
-        # metric's defaults first would hide conflicts in its sibling inputs.
+    ) -> dict[str, MetricFilterScope] | None:
         pending = deque(metrics)
         visited: set[str] = set()
-        entries: list[RequirementEntry] = []
+        declared: dict[str, list[RequirementEntry]] = {}
+        parents: dict[str, list[str]] = {}
         while pending:
             metric = pending.popleft()
             metric_name = metric.rendered_name
             if metric_name in visited:
                 continue
             visited.add(metric_name)
-            entries.extend(
+            declared[metric_name] = [
                 RequirementEntry(
                     attributes=requirement.dimension,
                     default=requirement.default,
@@ -595,7 +595,8 @@ async def compute_configured_v2_fingerprints(
                     metrics=frozenset({metric_name}),
                 )
                 for requirement in _effective_filter_requirements(metric)
-            )
+            ]
+            parents[metric_name] = []
             if metric_name not in metric_parent_cache:
                 metric_parent_cache[metric_name] = _metric_parent(metric, specs)
             if metric_parent_cache[metric_name] is None:
@@ -604,13 +605,21 @@ async def compute_configured_v2_fingerprints(
                 children = derived_inputs[metric_name]
                 if children is None:
                     return None
+                parents[metric_name] = [child.rendered_name for child in children]
                 pending.extend(children)
 
-        requirements_key = canonical_json([sorted(visited), filters])
+        requirements_key = canonical_json(
+            [sorted({metric.rendered_name for metric in metrics}), filters],
+        )
         if requirements_key not in requirements_cache:
             try:
-                applied, _ = apply_requirements(entries, list(filters))
-                requirements_cache[requirements_key] = tuple(applied)
+                scopes, _ = resolve_metric_filter_scopes(
+                    [metric.rendered_name for metric in metrics],
+                    parents,
+                    declared,
+                    list(filters),
+                )
+                requirements_cache[requirements_key] = scopes
             except (DJException, TypeError, ValueError):
                 requirements_cache[requirements_key] = None
         return requirements_cache[requirements_key]
@@ -618,14 +627,11 @@ async def compute_configured_v2_fingerprints(
     def add_demand(
         consumer: str,
         metric: MetricSpec,
-        dimensions: tuple[str, ...] = (),
-        filters: tuple[str, ...] = (),
-        active: frozenset[str] = frozenset(),
+        dimensions: tuple[str, ...],
+        scope: MetricFilterScope,
     ) -> None:
         metric_name = metric.rendered_name
-        if metric_name in active:
-            unavailable.add(consumer)
-            return
+        filters = scope.filters
         parent = metric_parent_cache[metric_name]
         refs = set(dimensions) | set(metric.rendered_required_dimensions)
         refs.update(metric.rendered_fixed_grain or ())
@@ -641,7 +647,6 @@ async def compute_configured_v2_fingerprints(
         refs.update(filter_refs)
         contract = contract_for(metric)
         if parent is None:
-            children = cast(tuple[MetricSpec, ...], derived_inputs[metric_name])
             if metric_name not in formula_contracts:
                 try:
                     formula_contracts[metric_name] = {
@@ -652,13 +657,12 @@ async def compute_configured_v2_fingerprints(
                     unavailable.add(consumer)
                     return
             derived_formulas[consumer][metric_name] = formula_contracts[metric_name]
-            for child in children:
+            for child_scope in scope.children:
                 add_demand(
                     consumer,
-                    child,
+                    cast(MetricSpec, specs[child_scope.metric]),
                     tuple(sorted(refs)),
-                    filters,
-                    active | {metric_name},
+                    child_scope,
                 )
             return
         refs = {
@@ -703,12 +707,12 @@ async def compute_configured_v2_fingerprints(
                 requested_metrics.append(metric)
         else:
             continue
-        effective_filters = resolve_filters(requested_metrics, filters)
-        if effective_filters is None:
+        scopes = resolve_scopes(requested_metrics, filters)
+        if scopes is None:
             unavailable.add(name)
             continue
         for metric in requested_metrics:
-            add_demand(name, metric, dimensions, effective_filters)
+            add_demand(name, metric, dimensions, scopes[metric.rendered_name])
 
     nodes = {
         name: node for name, node in formula_graph.nodes.items() if name in selected

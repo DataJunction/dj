@@ -3,6 +3,16 @@
 import duckdb
 import pytest
 import sqlglot
+from sqlalchemy.orm import joinedload, selectinload
+
+from datajunction_server.database.node import Node, NodeRevision
+from datajunction_server.semantic_fingerprints.v2 import (
+    SemanticGraphSnapshot,
+    compare_components,
+)
+from datajunction_server.semantic_fingerprints.v2_configured import (
+    compute_configured_v2_fingerprints,
+)
 
 
 async def create_model(
@@ -143,6 +153,64 @@ async def test_siblings_can_have_different_defaults(client_with_build_v3):
         "v3.scope_b": 20,
         "v3.scope_c": 30,
     }
+
+
+@pytest.mark.asyncio
+async def test_moving_default_changes_both_sql_results_and_fingerprints(
+    client_with_build_v3,
+    session,
+):
+    client = client_with_build_v3
+    await create_model(client, b_expression="COUNT(*)")
+    metrics = ["v3.scope_a", "v3.scope_b", "v3.scope_c"]
+
+    async def fingerprints():
+        nodes = await Node.get_by_names(
+            session,
+            ["v3.scope_sales", "v3.scope_country", *metrics],
+            options=[
+                joinedload(Node.current).options(*NodeRevision.export_load_options()),
+                selectinload(Node.tags),
+                selectinload(Node.owners),
+            ],
+        )
+        specs = {node.name: await node.to_spec(session) for node in nodes}
+        return await compute_configured_v2_fingerprints(SemanticGraphSnapshot(specs))
+
+    before = await fingerprints()
+    assert await values(client, metrics) == {
+        "v3.scope_a": 10,
+        "v3.scope_b": 2,
+        "v3.scope_c": 12,
+    }
+    for name, requirements in (
+        ("v3.scope_a", []),
+        (
+            "v3.scope_b",
+            [
+                {
+                    "dimension": "v3.scope_sales.country",
+                    "default": "v3.scope_sales.country = 'US'",
+                },
+            ],
+        ),
+    ):
+        response = await client.patch(
+            f"/nodes/{name}/",
+            json={"required_filters": requirements},
+        )
+        assert response.status_code == 200, response.text
+    after = await fingerprints()
+    assert await values(client, metrics) == {
+        "v3.scope_a": 30,
+        "v3.scope_b": 1,
+        "v3.scope_c": 31,
+    }
+    for name in metrics:
+        assert (
+            compare_components(before.nodes[name].full, after.nodes[name].full)
+            == "changed"
+        )
 
 
 @pytest.mark.asyncio

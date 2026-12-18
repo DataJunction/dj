@@ -26,10 +26,12 @@ Required and recommended filter defaults, fixed grain, reaggregation, explicit
 required dimensions, cube filters/dimensions, and cube partition declarations
 remain semantic. Filter requirements without defaults are validation-only and
 excluded, including their declared attributes; their query-time values are not
-part of the configured definition. Defaults are resolved together across each
-consumer's metrics and their derived inputs, then applied to every input.
+part of the configured definition. Defaults are resolved within each metric's
+branch using the query planner's scope resolver. A derived metric's filters
+override matching defaults on its inputs without filtering sibling requests.
 Explicit cube filters suppress matching defaults and their requirement attributes.
-Conflicting defaults, invalid filters, and incomplete context remain unknown.
+Conflicting defaults within one metric, invalid filters, and incomplete context
+remain unknown; different defaults on sibling metrics are valid.
 Presentation metadata, Spark hints, and warning-only recommendations are excluded.
 Caller filters can make defaults irrelevant at runtime; the coarse context may
 still retain those defaults and report an extra change.

@@ -12,6 +12,7 @@ from datajunction_server.construction.build_v3.filter_requirements import (
     apply_node_filter_requirements,
     apply_requirements,
     load_revision_filters,
+    resolve_metric_filter_scopes,
     split_effective_entries,
 )
 from datajunction_server.models.filter_requirements import EffectiveFilterRequirement
@@ -36,6 +37,35 @@ def entry(attributes, default=None, required=True, metrics=("m",)):
 
 def test_no_entries_returns_filters_unchanged():
     assert apply_requirements([], ["a.b = 1"]) == (["a.b = 1"], [])
+
+
+def test_scope_resolution_keeps_direct_and_derived_requests_independent():
+    scopes, _ = resolve_metric_filter_scopes(
+        ["m", "derived"],
+        {"derived": ["m", "n"]},
+        {
+            "m": [entry(["fact.country"], default="fact.country = 'US'")],
+            "n": [],
+            "derived": [entry(["fact.country"], default="fact.country = 'CA'")],
+        },
+        [],
+    )
+    assert scopes["m"].filters == ("fact.country = 'US'",)
+    assert scopes["derived"].filters == ("fact.country = 'CA'",)
+    assert [child.filters for child in scopes["derived"].children] == [
+        ("fact.country = 'CA'",),
+        ("fact.country = 'CA'",),
+    ]
+
+
+def test_scope_resolution_rejects_cyclic_metric_inputs():
+    with pytest.raises(DJInvalidInputException, match="Cyclic metric dependency"):
+        resolve_metric_filter_scopes(
+            ["m"],
+            {"m": ["n"], "n": ["m"]},
+            {"m": [], "n": []},
+            [],
+        )
 
 
 def test_missing_required_without_default_raises_naming_attribute_and_metric():
