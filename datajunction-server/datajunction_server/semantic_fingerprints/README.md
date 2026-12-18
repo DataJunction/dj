@@ -170,8 +170,14 @@ The metric's formula is analyzed separately, then combined with this context:
 A required or recommended filter with `default=None` or `default=""` contributes
 no effective predicate. Changing only required versus recommended classification
 also leaves the data fingerprint unchanged when the effective defaults stay the
-same. Required-filter validation still happens in the query API. Conflicting or
-unresolvable effective filters produce an unknown result.
+same. Required-filter validation still happens in the query API.
+
+Defaults are resolved separately for each metric branch using the query planner's
+scope resolver. A derived metric's effective filters override matching defaults
+on its inputs without filtering sibling requests. Explicit cube filters override
+matching defaults in every requested branch. Different defaults on sibling
+metrics are valid; conflicting defaults within one metric or unresolvable
+effective filters produce an unknown result.
 
 A requested dimension column is local only when it belongs to the metric's
 direct input. Finding its provider somewhere in SQL ancestry does not establish
