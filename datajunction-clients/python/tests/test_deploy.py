@@ -826,11 +826,13 @@ def test_print_deployment_header_without_client_version():
     )
 
 
-def test_reconstruct_deployment_spec(tmp_path):
+@pytest.mark.parametrize("fingerprint_version", [None, 1, 2])
+def test_reconstruct_deployment_spec(tmp_path, fingerprint_version):
     # set up a fake exported project
-    (tmp_path / "dj.yaml").write_text(
-        yaml.safe_dump({"namespace": "foo", "tags": ["t1"]}),
-    )
+    project_config = {"namespace": "foo", "tags": ["t1"]}
+    if fingerprint_version is not None:
+        project_config["semantic_fingerprint_version"] = fingerprint_version
+    (tmp_path / "dj.yaml").write_text(yaml.safe_dump(project_config))
     node_dir = tmp_path / "foo"
     node_dir.mkdir()
     node_file = node_dir / "bar.yaml"
@@ -841,6 +843,10 @@ def test_reconstruct_deployment_spec(tmp_path):
     assert spec["namespace"] == "foo"
     assert spec["tags"] == ["t1"]
     assert spec["nodes"][0]["name"] == "foo.bar"
+    if fingerprint_version is None:
+        assert "semantic_fingerprint_version" not in spec
+    else:
+        assert spec["semantic_fingerprint_version"] == fingerprint_version
 
 
 def test_reconstruct_deployment_spec_missing_dir_raises(tmp_path):

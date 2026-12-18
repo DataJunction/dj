@@ -610,6 +610,11 @@ class DeploymentService:
         if "rulesets" in project_metadata:
             deployment_spec["rulesets"] = project_metadata["rulesets"]
 
+        if "semantic_fingerprint_version" in project_metadata:
+            deployment_spec["semantic_fingerprint_version"] = project_metadata[
+                "semantic_fingerprint_version"
+            ]
+
         # Add deployment source if available from env vars
         source = self._build_deployment_source(cwd=base_dir)
         if source:  # pragma: no branch
