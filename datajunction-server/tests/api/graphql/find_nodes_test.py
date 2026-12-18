@@ -5206,3 +5206,65 @@ def test_required_dimension_name(ref: str, expected: str) -> None:
     from datajunction_server.api.graphql.scalars.node import _required_dimension_name
 
     assert _required_dimension_name(ref) == expected
+
+
+@pytest.mark.asyncio
+async def test_default_branch_only_is_a_nullable_argument(
+    search_with_branch_namespaces: AsyncClient,
+) -> None:
+    """
+    ``defaultBranchOnly`` is a nullable Boolean defaulting to false on both queries,
+    so a subgraph that adds it stays compatible with consumers that omit it, and an
+    explicit null behaves like omitting it.
+    """
+    introspection = await search_with_branch_namespaces.post(
+        "/graphql",
+        json={
+            "query": """
+            {
+              __type(name: "Query") {
+                fields {
+                  name
+                  args { name defaultValue type { kind name } }
+                }
+              }
+            }
+            """,
+        },
+    )
+    assert introspection.status_code == 200
+    args = {
+        field["name"]: [
+            arg for arg in field["args"] if arg["name"] == "defaultBranchOnly"
+        ]
+        for field in introspection.json()["data"]["__type"]["fields"]
+        if field["name"] in {"findNodes", "findNodesPaginated"}
+    }
+    expected = [
+        {
+            "name": "defaultBranchOnly",
+            "defaultValue": "false",
+            "type": {"kind": "SCALAR", "name": "Boolean"},
+        },
+    ]
+    assert args == {"findNodes": expected, "findNodesPaginated": expected}
+
+    async def names(argument: str) -> list[str]:
+        response = await search_with_branch_namespaces.post(
+            "/graphql",
+            json={
+                "query": (
+                    'query { findNodesPaginated(namespace: "search_demo", limit: 50'
+                    f"{argument}) {{ edges {{ node {{ name }} }} }} }}"
+                ),
+            },
+        )
+        assert response.status_code == 200, response.text
+        return [
+            edge["node"]["name"]
+            for edge in response.json()["data"]["findNodesPaginated"]["edges"]
+        ]
+
+    omitted = await names("")
+    assert await names(", defaultBranchOnly: null") == omitted
+    assert await names(", defaultBranchOnly: false") == omitted

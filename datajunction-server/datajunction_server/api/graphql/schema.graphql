@@ -593,7 +593,7 @@ type Query {
     """
     Only return nodes whose namespace tracks its repo's default branch, or is not repo-backed. Excludes the copies of nodes that live on feature branches.
     """
-    defaultBranchOnly: Boolean! = false
+    defaultBranchOnly: Boolean = false
 
     """Limit nodes"""
     limit: Int = 1000
@@ -668,7 +668,7 @@ type Query {
     """
     Only return nodes whose namespace tracks its repo's default branch, or is not repo-backed. Excludes the copies of nodes that live on feature branches.
     """
-    defaultBranchOnly: Boolean! = false
+    defaultBranchOnly: Boolean = false
     after: String = null
     before: String = null
 
