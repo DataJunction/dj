@@ -3375,6 +3375,69 @@ async def test_find_nodes_paginated_default_branch_only(
 
 
 @pytest.mark.asyncio
+async def test_find_nodes_paginated_default_branch_only_resolves_nested_namespaces(
+    search_with_branch_namespaces: AsyncClient,
+    session: AsyncSession,
+    current_user: User,
+) -> None:
+    """
+    Only a branch's root namespace carries ``git_branch``, so a node in a
+    namespace nested under a branch follows that branch.
+    """
+    session.add_all(
+        [
+            NodeNamespace(namespace="search_demo.main.sub"),
+            NodeNamespace(namespace="search_demo.feature.sub"),
+        ],
+    )
+    await session.commit()
+    for namespace in ("search_demo.main.sub", "search_demo.feature.sub"):
+        name = f"{namespace}.nested_metric"
+        session.add(
+            NodeRevision(
+                node=Node(
+                    name=name,
+                    type=NodeType.METRIC,
+                    current_version="v1",
+                    namespace=namespace,
+                    created_by_id=current_user.id,
+                ),
+                name=name,
+                display_name="Nested Metric",
+                type=NodeType.METRIC,
+                version="v1",
+                created_by_id=current_user.id,
+            ),
+        )
+    await session.commit()
+
+    response = await search_with_branch_namespaces.post(
+        "/graphql",
+        json={
+            "query": """
+            {
+                findNodesPaginated(
+                    namespace: "search_demo",
+                    defaultBranchOnly: true,
+                    limit: 50,
+                ) {
+                    edges { node { name } }
+                    totalCount
+                }
+            }
+            """,
+        },
+    )
+    assert response.status_code == 200
+    data = response.json()["data"]["findNodesPaginated"]
+    assert sorted(edge["node"]["name"] for edge in data["edges"]) == [
+        "search_demo.main.revenue_boost",
+        "search_demo.main.sub.nested_metric",
+    ]
+    assert data["totalCount"] == 2
+
+
+@pytest.mark.asyncio
 async def test_find_nodes_paginated_default_branch_only_keeps_non_git_nodes(
     search_with_branch_namespaces: AsyncClient,
 ) -> None:

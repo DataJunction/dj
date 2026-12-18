@@ -199,6 +199,39 @@ def _normalize_for_search(text_col):
     )
 
 
+def _join_branch_namespaces(statement):
+    """
+    Join each node to the namespace row holding its git branch, and that row's
+    parent. The branch row is the node's namespace or its nearest ancestor with a
+    ``git_branch``, since only the branch root carries one. Returns the
+    statement and the two aliases ``_on_main_branch`` takes.
+    """
+    from datajunction_server.database.namespace import NodeNamespace
+
+    ns = aliased(NodeNamespace)
+    branch_row = (
+        select(ns)
+        .where(
+            ns.git_branch.is_not(None),
+            or_(
+                Node.namespace == ns.namespace,
+                func.left(Node.namespace, func.length(ns.namespace) + 1)
+                == ns.namespace + SEPARATOR,
+            ),
+        )
+        .order_by(func.length(ns.namespace).desc())
+        .limit(1)
+        .lateral()
+    )
+    ns_alias = aliased(NodeNamespace, branch_row)
+    parent_ns_alias = aliased(NodeNamespace)
+    statement = statement.outerjoin(ns_alias, sa.true()).outerjoin(
+        parent_ns_alias,
+        ns_alias.parent_namespace == parent_ns_alias.namespace,
+    )
+    return statement, ns_alias, parent_ns_alias
+
+
 def _on_main_branch(ns_alias, parent_ns_alias):
     """
     SQL expression that is true when a node's namespace tracks its repo's
@@ -1140,22 +1173,12 @@ class Node(Base):
         if not names:
             return set()
 
-        from datajunction_server.database.namespace import NodeNamespace
-
-        ns_alias = aliased(NodeNamespace)
-        parent_ns_alias = aliased(NodeNamespace)
-        statement = (
-            select(Node.name)
-            .select_from(Node)
-            .outerjoin(ns_alias, Node.namespace == ns_alias.namespace)
-            .outerjoin(
-                parent_ns_alias,
-                ns_alias.parent_namespace == parent_ns_alias.namespace,
-            )
-            .where(
-                _name_in(names),
-                _on_main_branch(ns_alias, parent_ns_alias),
-            )
+        statement, ns_alias, parent_ns_alias = _join_branch_namespaces(
+            select(Node.name).select_from(Node),
+        )
+        statement = statement.where(
+            _name_in(names),
+            _on_main_branch(ns_alias, parent_ns_alias),
         )
         result = await session.execute(statement)
         return set(result.scalars().all())
@@ -1258,16 +1281,8 @@ class Node(Base):
 
         search_score_expr = None
         if search or default_branch_only:
-            from datajunction_server.database.namespace import NodeNamespace
-
-            ns_alias = aliased(NodeNamespace)
-            parent_ns_alias = aliased(NodeNamespace)
-            statement = statement.outerjoin(
-                ns_alias,
-                Node.namespace == ns_alias.namespace,
-            ).outerjoin(
-                parent_ns_alias,
-                ns_alias.parent_namespace == parent_ns_alias.namespace,
+            statement, ns_alias, parent_ns_alias = _join_branch_namespaces(
+                statement,
             )
             if default_branch_only:
                 # Drop copies of nodes that live on non-default git branches.
