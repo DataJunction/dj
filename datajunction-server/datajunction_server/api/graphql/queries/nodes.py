@@ -264,6 +264,7 @@ async def find_nodes(
         node_types=node_types,
         namespace=namespace,
         tags=tags,
+        default_branch_only=default_branch_only,
         connection=False,
         unsupported={
             "search": search,
@@ -280,7 +281,6 @@ async def find_nodes(
             "has_materialization": has_materialization,
             "orphaned_dimension": orphaned_dimension,
             "custom_metadata_filters": custom_metadata_filters,
-            "default_branch_only": default_branch_only,
             "ascending": ascending,
             "order_by": order_by != NodeSortField.CREATED_AT,
         },
@@ -490,6 +490,7 @@ async def find_nodes_paginated(
         node_types=node_types,
         namespace=namespace,
         tags=tags,
+        default_branch_only=default_branch_only,
         unsupported={
             "search": search,
             "fragment": fragment,
@@ -506,7 +507,6 @@ async def find_nodes_paginated(
             "has_materialization": has_materialization,
             "orphaned_dimension": orphaned_dimension,
             "custom_metadata_filters": custom_metadata_filters,
-            "default_branch_only": default_branch_only,
             "ascending": ascending,
             "order_by": order_by != NodeSortField.CREATED_AT,
         },
