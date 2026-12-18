@@ -3852,7 +3852,7 @@ class TestPreAggJoinBack:
                    SUM(t1.rev_sum) rev_sum
             FROM v3_order_details_preagg t1
             LEFT OUTER JOIN v3_customer t2 ON t1.customer_id = t2.customer_id
-            GROUP BY t2.name
+            GROUP BY COALESCE(t2.name, 'Unknown')
             """,
         )
 
@@ -3907,7 +3907,7 @@ class TestPreAggJoinBack:
             FROM v3_order_details_preagg t1
             LEFT OUTER JOIN v3_customer t2 ON t1.customer_id = t2.customer_id
             WHERE COALESCE(t2.name, 'Unknown') = 'Unknown'
-            GROUP BY t1.status, t2.name
+            GROUP BY t1.status, COALESCE(t2.name, 'Unknown')
             """,
         )
 

@@ -1151,6 +1151,7 @@ def _build_group_by(
     grain_expressions: list[ast.Expression],
     filter_dimensions: set[str],
     parent_node_name: str | None = None,
+    ctx: BuildContext | None = None,
 ) -> tuple[list[ast.Expression], dict[str, int]]:
     """Build the GROUP BY clause from dimensions and grain columns.
 
@@ -1171,15 +1172,22 @@ def _build_group_by(
         dimension_positions[resolved_dim.original_ref] = len(group_by)
         table_alias = get_dimension_table_alias(resolved_dim, main_alias, dim_aliases)
         col_ref = make_column_ref(resolved_dim.column_name, table_alias)
-        group_by.append(
-            _maybe_coalesce_with_sibling(
-                col_ref,
-                resolved_dim,
-                resolved_dimensions,
-                dim_aliases,
-                parent_node_name,
-            ),
+        group_expr = _maybe_coalesce_with_sibling(
+            col_ref,
+            resolved_dim,
+            resolved_dimensions,
+            dim_aliases,
+            parent_node_name,
         )
+        # Group by the value the SELECT shows, so a missing value and a real
+        # value equal to the default land in one group.
+        default_literal = dimension_default_literal(resolved_dim, ctx)
+        if default_literal is not None:
+            group_expr = ast.Function(
+                ast.Name("COALESCE"),
+                args=[group_expr, default_literal],
+            )
+        group_by.append(group_expr)
 
     grouped_expressions = {str(expression) for expression in group_by}
     for expression in grain_expressions:
@@ -1615,6 +1623,7 @@ def build_select_ast(
         grain_expressions,
         effective_filter_dimensions,
         parent_node_name=parent_node.name,
+        ctx=ctx,
     )
 
     # Collect all nodes that need CTEs.
@@ -2186,11 +2195,16 @@ def build_grain_group_from_preagg(
                     ctx=ctx,
                 ),
             )
-            group_by.append(make_column_ref(dim.column_name, dim_table))
+            group_col: ast.Expression = make_column_ref(dim.column_name, dim_table)
             ref_columns[dim.original_ref] = (dim.column_name, dim_table)
             default_literal = dimension_default_literal(dim, ctx)
             if default_literal is not None:
                 joined_defaults[(dim.column_name, dim_table)] = default_literal
+                group_col = ast.Function(
+                    ast.Name("COALESCE"),
+                    args=[group_col, deepcopy(default_literal)],
+                )
+            group_by.append(group_col)
         else:
             # Physical column read from the table, remapped via dimension_columns
             # if present. Independent of the output alias above.

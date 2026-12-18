@@ -1475,7 +1475,7 @@ async def test_dimension_link_with_default_value(
     FROM default_events t1
     LEFT OUTER JOIN default_users t2
       ON t1.user_id = t2.user_id AND t1.event_start_date = t2.snapshot_date
-    GROUP BY t2.registration_country
+    GROUP BY COALESCE(t2.registration_country, 'N/A')
     """
     assert_sql_equal(v3_measures_sql, expected_v3_measures_sql)
 
@@ -1505,7 +1505,7 @@ async def test_dimension_link_with_default_value(
       FROM default_events t1
       LEFT OUTER JOIN default_users t2
         ON t1.user_id = t2.user_id AND t1.event_start_date = t2.snapshot_date
-      GROUP BY t2.registration_country
+      GROUP BY COALESCE(t2.registration_country, 'N/A')
     )
     SELECT
       events_0.registration_country AS registration_country,
@@ -1633,7 +1633,7 @@ async def test_dimension_link_with_numeric_default_value(
         AND t1.event_start_date = t2.snapshot_date
       LEFT OUTER JOIN default_countries t3
         ON t2.registration_country = t3.country_code
-      GROUP BY t3.population
+      GROUP BY COALESCE(t3.population, 0)
     )
     SELECT  events_0.population AS population,
       SUM(events_0.elapsed_secs_sum_88a2603f) AS elapsed_secs
@@ -2161,7 +2161,7 @@ async def test_default_values_apply_when_the_join_is_skipped(
         "SELECT  COALESCE(t1.user_id, -1) AS plan_id,\n"
         "\tSUM(t1.elapsed_secs) elapsed_secs_sum_88a2603f \n"
         " FROM default_events t1 \n"
-        " GROUP BY  t1.user_id\n"
+        " GROUP BY  COALESCE(t1.user_id, -1)\n"
     )
 
 
@@ -2190,7 +2190,7 @@ async def test_default_values_with_key_and_attribute_group_by_the_same_value(
         "\tSUM(t1.elapsed_secs) elapsed_secs_sum_88a2603f \n"
         " FROM default_events t1 LEFT OUTER JOIN default_plans t2 "
         "ON t1.user_id = t2.plan_id \n"
-        " GROUP BY  COALESCE(t1.user_id, t2.plan_id), t2.plan_name\n"
+        " GROUP BY  COALESCE(COALESCE(t1.user_id, t2.plan_id), -1), t2.plan_name\n"
     )
 
 
