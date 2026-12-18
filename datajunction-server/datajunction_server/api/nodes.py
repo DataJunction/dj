@@ -121,6 +121,7 @@ from datajunction_server.models.query import QueryCreate
 from datajunction_server.service_clients import QueryServiceClient
 from datajunction_server.sql.dag import (
     _node_output_options,
+    dag_listing_options,
     get_dimension_attributes,
     get_dimension_inbound_bfs,
     get_dimension_outbound_bfs,
@@ -416,7 +417,7 @@ async def get_node(
     node = await Node.get_by_name(
         session,
         name,
-        options=NodeOutput.load_options(),
+        options=NodeOutput.response_load_options(),
         raise_if_not_exists=True,
     )
     assert node is not None  # raise_if_not_exists=True ensures this
@@ -752,7 +753,7 @@ async def create_cube(
     return await Node.get_by_name(  # type: ignore
         session,
         node.name,
-        options=NodeOutput.load_options(),
+        options=NodeOutput.response_load_options(),
     )
 
 
@@ -1324,7 +1325,7 @@ async def update_node(
     node = await Node.get_by_name(
         session,
         name,
-        options=NodeOutput.load_options(),
+        options=NodeOutput.response_load_options(),
     )
 
     # Update views if this is a cube (non-blocking)
@@ -1403,6 +1404,7 @@ async def list_downstream_nodes(
         node_type=node_type,
         include_deactivated=False,
         depth=depth,
+        options=dag_listing_options(),
     )
 
     for node in downstreams:

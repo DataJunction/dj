@@ -28,6 +28,7 @@ from sqlalchemy.orm import (
     joinedload,
     load_only,
     noload,
+    raiseload,
     selectinload,
 )
 from sqlalchemy.sql.base import ExecutableOption
@@ -128,6 +129,45 @@ def _node_output_options():
     ]
 
 
+def dag_listing_options():
+    """
+    Statement options to load nodes only to serialize them as ``DAGNodeOutput``.
+
+    Leaner than ``_node_output_options``: the output reads parents and
+    dimension-link targets by name only, so their current revisions, tags and
+    creators are not loaded (and raise if touched), nor are a revision's own
+    creator or node, which the output does not read. A node's creator is joined
+    into the node query. For read-only listings; not for nodes that are passed on
+    to code walking their parents or links.
+    """
+    name_only = (
+        raiseload(Node.current),
+        raiseload(Node.tags),
+        raiseload(Node.created_by),
+    )
+    return [
+        selectinload(Node.current).options(
+            raiseload(NodeRevision.created_by),
+            raiseload(NodeRevision.node),
+            selectinload(NodeRevision.columns).options(
+                selectinload(Column.attributes).joinedload(
+                    ColumnAttribute.attribute_type,
+                ),
+                selectinload(Column.dimension).options(*name_only),
+                selectinload(Column.partition),
+            ),
+            selectinload(NodeRevision.catalog),
+            selectinload(NodeRevision.parents).options(*name_only),
+            selectinload(NodeRevision.dimension_links).options(
+                selectinload(DimensionLink.dimension).options(*name_only),
+            ),
+        ),
+        selectinload(Node.tags),
+        joinedload(Node.created_by),
+        selectinload(Node.owners),
+    ]
+
+
 def _dimension_graph_node_options():
     """
     Statement options for ``get_dimension_nodes``, covering only the display
@@ -171,16 +211,20 @@ async def get_downstream_nodes(
     """
     result_options = options if options is not None else _node_output_options()
 
-    node = await Node.get_by_name(
-        session,
-        node_name,
-        options=[joinedload(Node.current)],
-    )
-    if not node:
+    # Only the id is needed; selecting it avoids loading the node's relationships.
+    node_id = (
+        await session.execute(
+            select(Node.id).where(
+                Node.name == node_name,
+                is_(Node.deactivated_at, None),
+            ),
+        )
+    ).scalar_one_or_none()
+    if node_id is None:
         return []
 
-    visited: set[int] = {node.id}
-    frontier: list[int] = [node.id]
+    visited: set[int] = {node_id}
+    frontier: list[int] = [node_id]
     current_depth = 0
 
     deactivated_filter = (
@@ -218,7 +262,7 @@ async def get_downstream_nodes(
             )
             break
 
-    all_downstream_ids = visited - {node.id}
+    all_downstream_ids = visited - {node_id}
     if not all_downstream_ids:
         return []
 
