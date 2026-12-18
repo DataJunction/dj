@@ -250,6 +250,14 @@ def _on_main_branch(ns_alias, parent_ns_alias):
     )
 
 
+def restrict_to_default_branch(statement):
+    """
+    Keep only nodes on their repo's default branch, or in no git namespace.
+    """
+    statement, ns_alias, parent_ns_alias = _join_branch_namespaces(statement)
+    return statement.where(_on_main_branch(ns_alias, parent_ns_alias))
+
+
 def _build_search_score(
     nr_alias,
     ns_alias,

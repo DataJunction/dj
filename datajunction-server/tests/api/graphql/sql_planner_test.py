@@ -22,6 +22,7 @@ from datajunction_server.database.node import Node, NodeRevision
 from datajunction_server.database.nodeowner import NodeOwner
 from datajunction_server.database.user import OAuthProvider, User
 from datajunction_server.models.node import NodeCursor
+from datajunction_server.models.node_type import NodeType
 from datajunction_server.utils import get_settings
 
 INDEXER_QUERY = """
@@ -194,6 +195,161 @@ async def test_planner_matches_orm_path(seeded: AsyncClient) -> None:
     assert any(n["current"]["dimensionLinks"] for n in nodes)
     assert any(n["current"]["catalog"] is None for n in nodes)
     assert any(n["current"]["catalog"] is not None for n in nodes)
+    assert planned == orm
+
+
+def branch_metric(name: str, namespace: str, user: User) -> NodeRevision:
+    """A metric named ``name`` in ``namespace``."""
+    return NodeRevision(
+        node=Node(
+            name=name,
+            type=NodeType.METRIC,
+            current_version="v1",
+            namespace=namespace,
+            created_by_id=user.id,
+        ),
+        name=name,
+        display_name=name,
+        type=NodeType.METRIC,
+        version="v1",
+        created_by_id=user.id,
+    )
+
+
+BRANCH_NODES = {
+    "shared.main.direct": "shared.main",
+    "shared.main.sub.nested": "shared.main.sub",
+    "shared.feat_x.direct": "shared.feat_x",
+    "shared.feat_x.sub.nested": "shared.feat_x.sub",
+    "flat_on_main.flat": "flat_on_main",
+    "flat_on_feature.flat": "flat_on_feature",
+    "plain.plain": "plain",
+}
+
+
+@pytest_asyncio.fixture
+async def branch_tree(seeded: AsyncClient, session: AsyncSession) -> AsyncClient:
+    """Branch namespaces under a repo root, nested and flat ones, a plain one."""
+    owner = (
+        await session.execute(sa.select(User).where(User.username == "dj"))
+    ).scalar_one()
+    session.add(
+        NodeNamespace(
+            namespace="shared",
+            github_repo_path="corp/shared",
+            default_branch="main",
+        ),
+    )
+    await session.flush()
+    session.add_all(
+        [
+            NodeNamespace(
+                namespace="shared.main",
+                github_repo_path="corp/shared",
+                git_branch="main",
+                parent_namespace="shared",
+            ),
+            NodeNamespace(
+                namespace="shared.feat_x",
+                github_repo_path="corp/shared",
+                git_branch="feat-x",
+                parent_namespace="shared",
+            ),
+            NodeNamespace(namespace="shared.main.sub"),
+            NodeNamespace(namespace="shared.feat_x.sub"),
+            NodeNamespace(
+                namespace="flat_on_main",
+                github_repo_path="corp/flat",
+                git_branch="main",
+                default_branch="main",
+            ),
+            NodeNamespace(
+                namespace="flat_on_feature",
+                github_repo_path="corp/flat",
+                git_branch="feature",
+                default_branch="main",
+            ),
+            NodeNamespace(namespace="plain"),
+        ],
+    )
+    await session.commit()
+    session.add_all(
+        [branch_metric(name, ns, owner) for name, ns in BRANCH_NODES.items()],
+    )
+    await session.commit()
+    session.expunge_all()
+    return seeded
+
+
+@pytest.mark.asyncio
+async def test_default_branch_only_is_served_by_the_planner(
+    branch_tree: AsyncClient,
+) -> None:
+    """``defaultBranchOnly`` returns the same page on the planner and ORM paths."""
+    query = """
+    query Q($names: [String!], $only: Boolean!) {
+      findNodesPaginated(limit: 50, names: $names, defaultBranchOnly: $only) {
+        edges { node { name } }
+        totalCount
+      }
+    }
+    """
+    variables = {"names": list(BRANCH_NODES), "only": True}
+    orm, planned = await both_paths(branch_tree, query, variables)
+    kept = [
+        "flat_on_main.flat",
+        "plain.plain",
+        "shared.main.direct",
+        "shared.main.sub.nested",
+    ]
+    for result in (orm, planned):
+        page = result["data"]["findNodesPaginated"]
+        assert sorted(edge["node"]["name"] for edge in page["edges"]) == kept
+        assert page["totalCount"] == 4
+    assert planned == orm
+
+    with (
+        sql_planner(True),
+        mock.patch.object(nodes_queries, "find_nodes_by", side_effect=AssertionError),
+    ):
+        again = await graphql(branch_tree, query, variables)
+    assert again == planned
+
+
+@pytest.mark.asyncio
+async def test_default_branch_only_off_keeps_every_node_on_the_planner(
+    branch_tree: AsyncClient,
+) -> None:
+    """Without the flag, branch nodes are returned on both paths."""
+    query = """
+    query Q($names: [String!]) {
+      findNodes(limit: 50, names: $names) { name }
+    }
+    """
+    orm, planned = await both_paths(branch_tree, query, {"names": list(BRANCH_NODES)})
+    assert sorted(n["name"] for n in planned["data"]["findNodes"]) == sorted(
+        BRANCH_NODES,
+    )
+    assert planned == orm
+
+
+@pytest.mark.asyncio
+async def test_default_branch_only_on_find_nodes_matches_the_orm_path(
+    branch_tree: AsyncClient,
+) -> None:
+    """The unpaginated query filters the same way on both paths."""
+    query = """
+    query Q($names: [String!]) {
+      findNodes(limit: 50, names: $names, defaultBranchOnly: true) { name }
+    }
+    """
+    orm, planned = await both_paths(branch_tree, query, {"names": list(BRANCH_NODES)})
+    assert sorted(n["name"] for n in planned["data"]["findNodes"]) == [
+        "flat_on_main.flat",
+        "plain.plain",
+        "shared.main.direct",
+        "shared.main.sub.nested",
+    ]
     assert planned == orm
 
 

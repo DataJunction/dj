@@ -41,6 +41,7 @@ from datajunction_server.database.node import (
     Node,
     NodeRevision,
     _name_in,
+    restrict_to_default_branch,
 )
 from datajunction_server.database.nodeowner import NodeOwner
 from datajunction_server.database.tag import Tag, TagNodeRelationship
@@ -575,6 +576,7 @@ class PagePlan:
         node_types: list | None = None,
         namespace: str | None = None,
         tags: list[str] | None = None,
+        default_branch_only: bool = False,
     ) -> Select:
         """The single statement for the page (default order: created_at DESC, id DESC)."""
         cols: list = []
@@ -603,6 +605,8 @@ class PagePlan:
                     ),
                 ),
             )
+        if default_branch_only:
+            stmt = restrict_to_default_branch(stmt)
         if cursor is not None:
             # Inclusive of the cursor row, as the existing path's cursor is.
             stmt = stmt.where(
@@ -674,6 +678,7 @@ async def find_nodes_planned(
     namespace: str | None,
     unsupported: dict[str, Any],
     tags: list[str] | None = None,
+    default_branch_only: bool = False,
     connection: bool = True,
 ) -> list[PlannedRow] | None:
     """
@@ -699,6 +704,7 @@ async def find_nodes_planned(
         node_types,
         namespace,
         tags,
+        default_branch_only,
     )
     try:
         async with resolver_session(info) as session:
