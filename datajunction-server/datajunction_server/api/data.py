@@ -178,10 +178,11 @@ async def add_availability_state(
 
     receipt = (data.links or {}).get("fingerprint_v2")
     if receipt is not None:
+        # Retirement stops scheduling, but finishing jobs still report data
+        # against the saved plan and revision that produced it.
         expected = await session.scalars(
             select(Materialization.config).where(
                 Materialization.node_revision_id == node_revision.id,
-                Materialization.deactivated_at.is_(None),
             ),
         )
         fingerprint = MaterializationFingerprint.from_value(receipt)

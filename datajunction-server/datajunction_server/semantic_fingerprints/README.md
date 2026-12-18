@@ -376,9 +376,11 @@ it is not filtered through the user-metadata exclusion table.
 Capture also checks that the planner's node revisions still match current
 revisions. An availability callback that sends a V2 receipt must provide an
 explicit built `node_version` and echo the `fingerprint_v2` manifest for the
-planned artifact and physical table. Legacy callbacks without a V2 receipt
-remain accepted. Desired configuration alone cannot establish what produced
-existing data.
+planned artifact and physical table. The saved plan can be active or retired:
+retirement stops scheduling but does not invalidate a finishing job's receipt.
+Availability stays on the revision that produced the data. Legacy callbacks
+without a V2 receipt remain accepted. Desired configuration alone cannot establish
+what produced existing data.
 
 The GET `/cubes/{name}/materialization` endpoint previews a plan without saving
 it and leaves the receipt unset. Echoable receipts come from persisted

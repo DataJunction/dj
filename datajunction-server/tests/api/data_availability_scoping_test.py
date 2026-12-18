@@ -7,14 +7,18 @@ build a two-revision node, and interleaving those with the module-scoped
 availability suite in ``data_test.py`` perturbs that suite's shared DB state.
 """
 
+from datetime import UTC
+
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from datajunction_server.database.materialization import Materialization
 from datajunction_server.database.node import NodeRevision
 from datajunction_server.models.cube_materialization import materialized_table_name
+from datajunction_server.typing import UTCDatetime
 from datajunction_server.utils import get_settings
 
 
@@ -466,3 +470,105 @@ async def test_unprefixed_table_derivation(
     by_version = await _availability_by_version(session, node_name)
     assert by_version[v1].availability is not None
     assert by_version[v2].availability is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "retired,invalid_field",
+    [
+        (False, None),
+        (True, None),
+        (True, "node_version"),
+        (True, "table"),
+        (True, "malformed_receipt"),
+        (True, "unplanned_receipt"),
+        (True, "missing_version"),
+    ],
+)
+async def test_availability_receipt_matches_saved_producing_plan(
+    session: AsyncSession,
+    client_with_roads: AsyncClient,
+    retired: bool,
+    invalid_field: str | None,
+) -> None:
+    """A saved plan verifies its own revision's data even after scheduling stops."""
+    client = client_with_roads
+    node_name = "default.avail_receipt_scope"
+    response = await client.post(
+        "/nodes/cube/",
+        json={
+            "name": node_name,
+            "description": "receipt scoping regression",
+            "mode": "published",
+            "metrics": ["default.num_repair_orders"],
+            "dimensions": ["default.hard_hat.city"],
+        },
+    )
+    assert response.status_code in (200, 201), response.json()
+    old_version = response.json()["version"]
+    response = await client.patch(
+        f"/nodes/{node_name}/",
+        json={"dimensions": []},
+    )
+    assert response.status_code == 200, response.json()
+    current_version = response.json()["version"]
+    assert old_version != current_version
+
+    revisions = await _availability_by_version(session, node_name)
+    receipt = {
+        "semantic": {"version": 2, "digest": "a" * 64},
+        "storage": {"version": 1, "planner_epoch": 1, "digest": "b" * 64},
+    }
+    table = "receipt_scope_old_cube"
+    session.add(
+        Materialization(
+            name="druid_cube",
+            node_revision_id=revisions[old_version].id,
+            job="DruidCubeMaterializationJob",
+            schedule="",
+            config={
+                "version": "v3",
+                "druid_datasource": table,
+                "fingerprint_v2": receipt,
+            },
+            deactivated_at=UTCDatetime.now(UTC) if retired else None,
+        ),
+    )
+    await session.commit()
+    payload = {
+        "catalog": "default",
+        "schema_": "roads",
+        "table": table,
+        "valid_through_ts": 20230101,
+        "node_version": old_version,
+        "links": {"fingerprint_v2": receipt},
+    }
+    if invalid_field == "node_version":
+        payload["node_version"] = current_version
+    elif invalid_field == "table":
+        payload["table"] = "another_cube_table"
+    elif invalid_field == "malformed_receipt":
+        payload["links"] = {"fingerprint_v2": {}}
+    elif invalid_field == "unplanned_receipt":
+        payload["links"] = {
+            "fingerprint_v2": {
+                **receipt,
+                "semantic": {"version": 2, "digest": "c" * 64},
+            },
+        }
+    elif invalid_field == "missing_version":
+        del payload["node_version"]
+
+    response = await client.post(f"/data/{node_name}/availability/", json=payload)
+    assert response.status_code == (422 if invalid_field else 200), response.json()
+    if invalid_field:
+        assert "planned materialization" in response.json()["message"]
+    revisions = await _availability_by_version(session, node_name)
+    assert revisions[current_version].availability is None
+    if invalid_field:
+        assert revisions[old_version].availability is None
+    else:
+        availability = revisions[old_version].availability
+        assert availability is not None
+        assert availability.table == table
+        assert availability.links["fingerprint_v2"] == receipt
