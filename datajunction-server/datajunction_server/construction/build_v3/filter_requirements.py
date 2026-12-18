@@ -1,6 +1,7 @@
 """Enforce the filter requirements declared on metrics."""
 
 from dataclasses import dataclass, field
+from collections.abc import Mapping, Sequence
 
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -335,31 +336,31 @@ class CheckedFilters:
     metric_scopes: dict[str, MetricFilterScope] = field(default_factory=dict)
 
 
-async def check_filter_requirements(
-    session: AsyncSession,
+def resolve_metric_filter_scopes(
     metrics: list[str],
-    filters: list[str] | None,
-) -> CheckedFilters:
+    parents: Mapping[str, Sequence[str]],
+    declared: Mapping[str, list[RequirementEntry]],
+    filters: list[str],
+) -> tuple[dict[str, MetricFilterScope], list[DJWarning]]:
+    """Resolve branch-local defaults from captured metric declarations.
+
+    Each metric's effective filters become caller filters for its inputs, so a
+    derived default overrides input defaults without affecting sibling requests.
+    Both SQL planning and semantic fingerprints use this scope tree.
     """
-    Validate requirements, retaining different defaults in separate metric scopes.
-    """
-    caller_filters = list(filters or [])
-    if not metrics:
-        return CheckedFilters(caller_filters)
-    names, parents = await find_upstream_node_names(session, metrics)
-    declared = await load_declared_entries(session, names)
-    entries = [entry for items in declared.values() for entry in items]
-    if not any(entry.default for entry in entries):
-        effective, validation_warnings = apply_requirements(entries, caller_filters)
-        return CheckedFilters(effective, validation_warnings)
     warnings: dict[tuple[ErrorCode | None, str], DJWarning] = {}
-    leaves: set[tuple[str, ...]] = set()
     scopes: dict[tuple[str, tuple[str, ...]], MetricFilterScope] = {}
+    active: set[str] = set()
 
     def scope(name: str, inherited: tuple[str, ...]) -> MetricFilterScope:
+        if name in active:
+            raise DJInvalidInputException(
+                message=f"Cyclic metric dependency involving {name}",
+            )
         key = (name, inherited)
         if key in scopes:
             return scopes[key]
+        active.add(name)
         effective, current_warnings = apply_requirements(
             declared.get(name, []),
             list(inherited),
@@ -373,15 +374,51 @@ async def check_filter_requirements(
         )
         result = MetricFilterScope(name, tuple(effective), children)
         scopes[key] = result
-        if not children:
-            leaves.add(tuple(effective))
+        active.remove(name)
         return result
 
-    roots = {name: scope(name, tuple(caller_filters)) for name in metrics}
+    roots = {name: scope(name, tuple(filters)) for name in metrics}
+    return roots, list(warnings.values())
+
+
+async def check_filter_requirements(
+    session: AsyncSession,
+    metrics: list[str],
+    filters: list[str] | None,
+) -> CheckedFilters:
+    """Validate requirements, retaining different defaults in separate metric scopes."""
+    caller_filters = list(filters or [])
+    if not metrics:
+        return CheckedFilters(caller_filters)
+    names, parents = await find_upstream_node_names(session, metrics)
+    declared = await load_declared_entries(session, names)
+    entries = [entry for items in declared.values() for entry in items]
+    if not any(entry.default for entry in entries):
+        effective, validation_warnings = apply_requirements(entries, caller_filters)
+        return CheckedFilters(effective, validation_warnings)
+    roots, warnings = resolve_metric_filter_scopes(
+        metrics,
+        parents,
+        declared,
+        caller_filters,
+    )
+    leaves: set[tuple[str, ...]] = set()
+    pending = list(roots.values())
+    visited: set[tuple[str, tuple[str, ...]]] = set()
+    while pending:
+        current = pending.pop()
+        key = (current.metric, current.filters)
+        if key in visited:
+            continue
+        visited.add(key)
+        if current.children:
+            pending.extend(current.children)
+        else:
+            leaves.add(current.filters)
     # Keep the usual combined build when all branches read the same rows.
     # Otherwise defaults must travel with their metric, never in shared filters.
     if len(leaves) == 1:
-        return CheckedFilters(list(next(iter(leaves))), list(warnings.values()))
+        return CheckedFilters(list(next(iter(leaves))), warnings)
     # A shared time default still needs lookback expansion even when other
     # defaults (for example country) differ between the branches.
     shared_filters = caller_filters + [
@@ -390,7 +427,7 @@ async def check_filter_requirements(
         if predicate not in caller_filters
         and all(predicate in branch for branch in leaves)
     ]
-    return CheckedFilters(shared_filters, list(warnings.values()), roots)
+    return CheckedFilters(shared_filters, warnings, roots)
 
 
 REQUIREMENT_WARNING_CODES = frozenset(

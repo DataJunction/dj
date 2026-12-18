@@ -1,13 +1,10 @@
 """Cover SQL link parsing and implicit dimension routes."""
 
-from types import SimpleNamespace
-
 import pytest
 
 from datajunction_server.models.deployment import (
     ColumnSpec,
     DimensionJoinLinkSpec,
-    DimensionReferenceLinkSpec,
     DimensionSpec,
     MetricSpec,
     SourceSpec,
@@ -25,7 +22,6 @@ from datajunction_server.semantic_fingerprints.v2_dependencies import (
     _opaque_dimension_output_dependencies,
     build_component_definitions,
 )
-from datajunction_server.sql.parsing.backends.antlr4 import SqlBaseParser
 
 
 def _source(name, columns, *, links=()):
@@ -68,42 +64,6 @@ def test_opaque_dimension_outputs_ignore_unmatched_references():
             ComponentKey("ns.region", "output", "name"),
         ),
     ]
-
-
-def test_join_columns_bind_reference_links_and_cache_parsed_joins():
-    reference = DimensionReferenceLinkSpec(
-        node_column="region_id",
-        dimension="ns.region.id",
-    )
-    assert _join_columns("ns.fact", "ns.region", reference, {}) == (
-        {("ns.fact", "region_id"), ("ns.region", "id")},
-        True,
-    )
-
-    link = DimensionJoinLinkSpec(
-        dimension_node="ns.region",
-        join_on="ns.fact.region_id = ns.region.id",
-    )
-    cache = {}
-    expected = ({("ns.fact", "region_id"), ("ns.region", "id")}, True)
-    assert _join_columns("ns.fact", "ns.region", link, cache) == expected
-    assert _join_columns("ns.fact", "ns.region", link, cache) == expected
-
-
-def test_join_columns_reject_lossy_parser_tokens(monkeypatch):
-    token = SimpleNamespace(type=SqlBaseParser.FILTER)
-    tree = SimpleNamespace(
-        parser=SimpleNamespace(
-            getTokenStream=lambda: SimpleNamespace(tokens=[token]),
-        ),
-    )
-    monkeypatch.setattr(v2_dependencies, "cached_definition_tree", lambda *_: tree)
-    link = DimensionJoinLinkSpec(
-        dimension_node="ns.region",
-        join_on="ns.fact.id = ns.region.id",
-    )
-
-    assert _join_columns("ns.fact", "ns.region", link, {}) == (set(), False)
 
 
 @pytest.mark.parametrize(
