@@ -31,22 +31,12 @@ def _parse_error(_):
     raise DJParseException("invalid SQL")
 
 
-def test_resolution_and_contract_fallback(monkeypatch):
+def test_node_and_dimension_resolution():
     nodes = specs()
-    nodes["ns.total"].required_dimensions = ["ns.country.name"]
     assert configured._resolved_node("ns.fact.amount", nodes) == "ns.fact"
     assert configured._resolved_node("fact", nodes) == "ns.fact"
     assert configured._resolved_node("missing.column", nodes) is None
     assert configured._dimension_ref("amount", nodes) is None
-
-    monkeypatch.setattr(
-        MetricSpec,
-        "canonical_required_dimensions",
-        property(_parse_error),
-    )
-    assert configured._contract(nodes["ns.total"])["required_dimensions"] == [
-        "ns.country.name",
-    ]
 
 
 def test_cube_contract_and_partition_references():
@@ -64,7 +54,6 @@ def test_cube_contract_and_partition_references():
             ),
         ],
     )
-    assert configured._contract(cube)["metrics"] == ["ns.total"]
     assert (
         configured._semantic_contract(
             cube,

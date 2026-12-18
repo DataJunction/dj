@@ -10,8 +10,9 @@ from types import MappingProxyType
 from typing import cast
 
 from datajunction_server.construction.build_v3.filter_requirements import (
+    MetricFilterScope,
     RequirementEntry,
-    apply_requirements,
+    resolve_metric_filter_scopes,
 )
 from datajunction_server.construction.build_v3.filters import extract_subscript_role
 from datajunction_server.errors import DJException
@@ -29,9 +30,7 @@ from datajunction_server.models.deployment import (
 from datajunction_server.naming import amenable_name
 from datajunction_server.semantic_fingerprints.normalization import (
     canonical_json,
-    normalize_cube_columns,
     normalize_fixed_grain,
-    normalize_sequence,
     normalize_value,
 )
 from datajunction_server.semantic_fingerprints.v2 import (
@@ -76,24 +75,6 @@ _FilterColumnCache = dict[str, tuple[frozenset[str], bool, ast.Query | None]]
 _ReferenceEvidence = tuple[object, tuple[ComponentKey, ...]]
 _ReferenceResolver = Callable[[str], _ReferenceEvidence | None]
 _RouteState = tuple[str, int]
-
-
-def _contract(spec: MetricSpec | CubeSpec) -> dict[str, object]:
-    if isinstance(spec, MetricSpec):
-        return {
-            "required_dimensions": _required_dimensions_contract(spec),
-            "reaggregate": normalize_value(spec.rendered_reaggregate),
-            "fixed_grain": normalize_fixed_grain(spec.rendered_fixed_grain),
-        }
-    return {
-        "metrics": normalize_sequence(spec.rendered_metrics, preserve_order=False),
-        "dimensions": normalize_sequence(
-            spec.rendered_dimensions,
-            preserve_order=False,
-        ),
-        "filters": normalize_sequence(spec.rendered_filters, preserve_order=False),
-        "columns": normalize_cube_columns(spec.matched_rendered_columns),
-    }
 
 
 def _derived_formula_contract(
@@ -936,7 +917,7 @@ async def compute_configured_v2_fingerprints(
     metric_parents: dict[str, str | None] = {}
     derived_inputs: dict[str, tuple[MetricSpec, ...] | None] = {}
     parent_sets: dict[str, tuple[str, ...] | None] = {}
-    requirements_cache: dict[str, tuple[str, ...] | None] = {}
+    requirements_cache: dict[str, dict[str, MetricFilterScope] | None] = {}
     demands: dict[
         tuple[str, tuple[str, ...], tuple[str, ...]],
         tuple[ComponentKey, ComponentKey] | None,
@@ -971,13 +952,14 @@ async def compute_configured_v2_fingerprints(
         parent_sets[name] = result
         return result
 
-    def resolve_filters(
+    def resolve_scopes(
         metrics: list[MetricSpec],
         filters: tuple[str, ...],
-    ) -> tuple[str, ...] | None:
+    ) -> dict[str, MetricFilterScope] | None:
         pending = deque(metrics)
         visited: set[str] = set()
-        entries: list[RequirementEntry] = []
+        declared: dict[str, list[RequirementEntry]] = {}
+        parents: dict[str, list[str]] = {}
         while pending:
             metric = pending.popleft()
             name = metric.rendered_name
@@ -986,7 +968,7 @@ async def compute_configured_v2_fingerprints(
             visited.add(name)
             if parents_for(metric) is None:
                 return None
-            entries.extend(
+            declared[name] = [
                 RequirementEntry(
                     attributes=requirement.dimension,
                     default=requirement.default,
@@ -994,14 +976,22 @@ async def compute_configured_v2_fingerprints(
                     metrics=frozenset({name}),
                 )
                 for requirement in _effective_filter_requirements(metric)
-            )
-            if metric_parents[name] is None:
-                pending.extend(derived_inputs[name] or ())
-        cache_key = canonical_json([sorted(visited), filters])
+            ]
+            children = derived_inputs.get(name) or ()
+            parents[name] = [child.rendered_name for child in children]
+            pending.extend(children)
+        cache_key = canonical_json(
+            [sorted({metric.rendered_name for metric in metrics}), filters],
+        )
         if cache_key not in requirements_cache:
             try:
-                applied, _ = apply_requirements(entries, list(filters))
-                requirements_cache[cache_key] = tuple(applied)
+                scopes, _ = resolve_metric_filter_scopes(
+                    [metric.rendered_name for metric in metrics],
+                    parents,
+                    declared,
+                    list(filters),
+                )
+                requirements_cache[cache_key] = scopes
             except (DJException, TypeError, ValueError):
                 requirements_cache[cache_key] = None
         return requirements_cache[cache_key]
@@ -1009,8 +999,9 @@ async def compute_configured_v2_fingerprints(
     def add_demand(
         metric: MetricSpec,
         dimensions: tuple[str, ...],
-        filters: tuple[str, ...],
+        scope: MetricFilterScope,
     ) -> tuple[ComponentKey, ComponentKey] | None:
+        filters = scope.filters
         name = metric.rendered_name
         if name not in formula_graph.nodes:
             return None
@@ -1018,7 +1009,7 @@ async def compute_configured_v2_fingerprints(
         if cache_key in demands:
             return demands[cache_key]
         demands[cache_key] = None
-        # resolve_filters validates and discovers every input before demands
+        # resolve_scopes validates and discovers every input before demands
         # are declared, including nested metrics and their row providers.
         parents = cast(tuple[str, ...], parent_sets[name])
 
@@ -1086,11 +1077,11 @@ async def compute_configured_v2_fingerprints(
                 ),
             )
         else:
-            children = derived_inputs[name] or ()
             child_values = {}
             child_rows = []
-            for child in children:
-                demand = add_demand(child, tuple(sorted(refs)), filters)
+            for child_scope in scope.children:
+                child = cast(MetricSpec, specs[child_scope.metric])
+                demand = add_demand(child, tuple(sorted(refs)), child_scope)
                 if demand is None:
                     return None
                 child_rows.append(("input-rows", demand[0]))
@@ -1145,8 +1136,8 @@ async def compute_configured_v2_fingerprints(
         dimensions = (
             () if isinstance(spec, MetricSpec) else tuple(spec.rendered_dimensions)
         )
-        effective_filters = resolve_filters(requested, filters)
-        unavailable = len(requested) != len(metrics) or effective_filters is None
+        scopes = resolve_scopes(requested, filters)
+        unavailable = len(requested) != len(metrics) or scopes is None
         row_inputs = []
         value_inputs = []
         metric_inputs = {}
@@ -1154,8 +1145,8 @@ async def compute_configured_v2_fingerprints(
         for metric in requested:
             parents.update(parents_for(metric) or ())
             demand = (
-                add_demand(metric, dimensions, effective_filters)
-                if effective_filters is not None
+                add_demand(metric, dimensions, scopes[metric.rendered_name])
+                if scopes is not None
                 else None
             )
             if demand is None:
