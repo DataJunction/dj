@@ -1,4 +1,4 @@
-# Conservative configured context for narrow v2
+# Configured semantic fingerprints V2
 
 `await compute_configured_v2_fingerprints(snapshot)` adds configured metric and
 cube context to the output/row analyzer. Production callers continue to use v1.
@@ -58,3 +58,7 @@ still retain those defaults and report an extra change.
 The configured graph is conservative. It provides fewer independence claims
 than the previous selected-path candidate. Complex SQL uses the intrinsic
 fallback closure. Validation and query planning are unchanged.
+
+Metric/cube demands, dimension-link context, effective filter defaults, and
+remaining conservative propagation are documented in the
+[`semantic_fingerprints` package README](datajunction_server/semantic_fingerprints/README.md#configured-metrics-and-dimension-context).
