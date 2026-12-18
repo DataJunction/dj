@@ -52,6 +52,11 @@ class CustomMetadataFilterInput:
 
 DEFAULT_LIMIT = 1000
 UPPER_LIMIT = 10000
+DEFAULT_BRANCH_ONLY_DESCRIPTION = (
+    "Only return nodes whose namespace tracks its repo's default branch, or "
+    "is not repo-backed. Excludes the copies of nodes that live on feature "
+    "branches."
+)
 
 logger = logging.getLogger(__name__)
 
@@ -213,6 +218,10 @@ async def find_nodes(
             description="Filter to nodes matching ALL of these custom metadata conditions",
         ),
     ] = None,
+    default_branch_only: Annotated[
+        bool,
+        strawberry.argument(description=DEFAULT_BRANCH_ONLY_DESCRIPTION),
+    ] = False,
     limit: Annotated[
         int | None,
         strawberry.argument(description="Limit nodes"),
@@ -271,6 +280,7 @@ async def find_nodes(
             "has_materialization": has_materialization,
             "orphaned_dimension": orphaned_dimension,
             "custom_metadata_filters": custom_metadata_filters,
+            "default_branch_only": default_branch_only,
             "ascending": ascending,
             "order_by": order_by != NodeSortField.CREATED_AT,
         },
@@ -301,6 +311,7 @@ async def find_nodes(
         order_by=order_by,
         ascending=ascending,
         search=search,
+        default_branch_only=default_branch_only,
     )
 
 
@@ -440,6 +451,10 @@ async def find_nodes_paginated(
             description="Filter to nodes matching ALL of these custom metadata conditions",
         ),
     ] = None,
+    default_branch_only: Annotated[
+        bool,
+        strawberry.argument(description=DEFAULT_BRANCH_ONLY_DESCRIPTION),
+    ] = False,
     after: str | None = None,
     before: str | None = None,
     limit: Annotated[
@@ -491,6 +506,7 @@ async def find_nodes_paginated(
             "has_materialization": has_materialization,
             "orphaned_dimension": orphaned_dimension,
             "custom_metadata_filters": custom_metadata_filters,
+            "default_branch_only": default_branch_only,
             "ascending": ascending,
             "order_by": order_by != NodeSortField.CREATED_AT,
         },
@@ -524,6 +540,7 @@ async def find_nodes_paginated(
             # Ranking is for the unpaginated query; a rank-ordered first page can't
             # be resumed from a cursor.
             rank_search=False,
+            default_branch_only=default_branch_only,
         )
 
     # Run a separate count query only when the client asked for totalCount
@@ -549,6 +566,7 @@ async def find_nodes_paginated(
             orphaned_dimension=orphaned_dimension,
             search=search,
             custom_metadata_filters=pyd_filters,
+            default_branch_only=default_branch_only,
         )
 
     return Connection.from_list(

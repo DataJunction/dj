@@ -590,6 +590,11 @@ type Query {
     """Filter to nodes matching ALL of these custom metadata conditions"""
     customMetadataFilters: [CustomMetadataFilterInput!] = null
 
+    """
+    Only return nodes whose namespace tracks its repo's default branch, or is not repo-backed. Excludes the copies of nodes that live on feature branches.
+    """
+    defaultBranchOnly: Boolean! = false
+
     """Limit nodes"""
     limit: Int = 1000
     orderBy: NodeSortField! = CREATED_AT
@@ -659,6 +664,11 @@ type Query {
 
     """Filter to nodes matching ALL of these custom metadata conditions"""
     customMetadataFilters: [CustomMetadataFilterInput!] = null
+
+    """
+    Only return nodes whose namespace tracks its repo's default branch, or is not repo-backed. Excludes the copies of nodes that live on feature branches.
+    """
+    defaultBranchOnly: Boolean! = false
     after: String = null
     before: String = null
 

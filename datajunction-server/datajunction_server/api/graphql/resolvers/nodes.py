@@ -246,6 +246,7 @@ async def find_nodes_by(
     search: str | None = None,
     custom_metadata_filters: list[CustomMetadataFilter] | None = None,
     rank_search: bool = True,
+    default_branch_only: bool = False,
 ) -> list[DBNode]:
     """
     Finds nodes based on the search parameters. This function also tries to optimize
@@ -314,6 +315,7 @@ async def find_nodes_by(
             search=search,
             custom_metadata_filters=custom_metadata_filters,
             rank_search=rank_search,
+            default_branch_only=default_branch_only,
         )
 
         # For the scalar-only cube path, fetch column data as raw tuples instead
@@ -351,6 +353,7 @@ async def count_nodes_by(
     orphaned_dimension: bool = False,
     search: str | None = None,
     custom_metadata_filters: list[CustomMetadataFilter] | None = None,
+    default_branch_only: bool = False,
 ) -> int:
     """
     Count nodes that match the same filters as ``find_nodes_by``. Used to
@@ -386,6 +389,7 @@ async def count_nodes_by(
             orphaned_dimension=orphaned_dimension,
             search=search,
             custom_metadata_filters=custom_metadata_filters,
+            default_branch_only=default_branch_only,
         )
 
 
