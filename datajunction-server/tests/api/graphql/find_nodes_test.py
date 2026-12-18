@@ -3438,6 +3438,83 @@ async def test_find_nodes_paginated_default_branch_only_resolves_nested_namespac
 
 
 @pytest.mark.asyncio
+async def test_find_nodes_paginated_default_branch_only_flat_git_namespaces(
+    search_with_branch_namespaces: AsyncClient,
+    session: AsyncSession,
+    current_user: User,
+) -> None:
+    """
+    A flat git-backed namespace, with no parent row, carries its own branch and
+    default branch.
+    """
+    session.add_all(
+        [
+            NodeNamespace(
+                namespace="flat_on_main",
+                github_repo_path="corp/flat",
+                git_branch="main",
+                default_branch="main",
+            ),
+            NodeNamespace(
+                namespace="flat_on_feature",
+                github_repo_path="corp/flat",
+                git_branch="feature",
+                default_branch="main",
+            ),
+        ],
+    )
+    await session.commit()
+    for namespace in ("flat_on_main", "flat_on_feature"):
+        name = f"{namespace}.flat_metric"
+        session.add(
+            NodeRevision(
+                node=Node(
+                    name=name,
+                    type=NodeType.METRIC,
+                    current_version="v1",
+                    namespace=namespace,
+                    created_by_id=current_user.id,
+                ),
+                name=name,
+                display_name="Flat Metric",
+                type=NodeType.METRIC,
+                version="v1",
+                created_by_id=current_user.id,
+            ),
+        )
+    await session.commit()
+
+    query = """
+    query Flat($namespace: String!) {
+        findNodesPaginated(
+            namespace: $namespace,
+            defaultBranchOnly: true,
+            limit: 50,
+        ) {
+            edges { node { name } }
+            totalCount
+        }
+    }
+    """
+    results = {}
+    for namespace in ("flat_on_main", "flat_on_feature"):
+        response = await search_with_branch_namespaces.post(
+            "/graphql",
+            json={"query": query, "variables": {"namespace": namespace}},
+        )
+        assert response.status_code == 200
+        data = response.json()["data"]["findNodesPaginated"]
+        results[namespace] = (
+            [edge["node"]["name"] for edge in data["edges"]],
+            data["totalCount"],
+        )
+    assert results == {
+        "flat_on_main": (["flat_on_main.flat_metric"], 1),
+        "flat_on_feature": ([], 0),
+    }
+
+
+@pytest.mark.asyncio
 async def test_find_nodes_paginated_default_branch_only_keeps_non_git_nodes(
     search_with_branch_namespaces: AsyncClient,
 ) -> None:

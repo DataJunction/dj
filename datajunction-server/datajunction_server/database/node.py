@@ -237,10 +237,15 @@ def _on_main_branch(ns_alias, parent_ns_alias):
     SQL expression that is true when a node's namespace tracks its repo's
     default branch, or is not repo-backed at all.
     """
+    # A branch with no parent row keeps its own default branch.
+    default_branch = func.coalesce(
+        parent_ns_alias.default_branch,
+        ns_alias.default_branch,
+    )
     return case(
-        (parent_ns_alias.namespace.is_(None), True),
-        (parent_ns_alias.default_branch.is_(None), True),
-        (ns_alias.git_branch == parent_ns_alias.default_branch, True),
+        (ns_alias.namespace.is_(None), True),
+        (default_branch.is_(None), True),
+        (ns_alias.git_branch == default_branch, True),
         else_=False,
     )
 
