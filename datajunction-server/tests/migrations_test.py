@@ -7,7 +7,7 @@ from alembic.runtime.environment import EnvironmentContext
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from httpx import AsyncClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.engine.base import Connection
 from testcontainers.postgres import PostgresContainer
 
@@ -27,6 +27,76 @@ def connection(postgres_container: PostgresContainer) -> Connection:
         transaction = conn.begin()
         yield conn
         transaction.rollback()
+
+
+def _alembic_script() -> tuple[Config, ScriptDirectory]:
+    config = Config("alembic.ini")
+    config.set_main_option("script_location", "datajunction_server/alembic")
+    return config, ScriptDirectory.from_config(config)
+
+
+def _migrate(connection: Connection, target: str, downgrade: bool = False) -> None:
+    """
+    Run migrations on ``connection`` up (or down) to ``target``.
+    """
+    config, script = _alembic_script()
+    revs = script._downgrade_revs if downgrade else script._upgrade_revs
+    context = EnvironmentContext(
+        config,
+        script,
+        fn=lambda rev, _: revs(target, rev),
+    )
+    context.configure(connection=connection)
+    context.run_migrations()
+
+
+def _unit_column_type(connection: Connection) -> tuple[str, str]:
+    return connection.execute(
+        text(
+            "SELECT data_type, udt_name FROM information_schema.columns "
+            "WHERE table_name = 'metricmetadata' AND column_name = 'unit'",
+        ),
+    ).one()
+
+
+def _units_by_id(connection: Connection) -> dict[int, str | None]:
+    rows = connection.execute(text("SELECT id, unit FROM metricmetadata"))
+    return {row.id: row.unit for row in rows}
+
+
+def _metricunit_type_exists(connection: Connection) -> bool:
+    return connection.execute(
+        text("SELECT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'metricunit')"),
+    ).scalar()
+
+
+def test_metricunit_enum_to_varchar_migration(connection):
+    """
+    The metricunit enum -> varchar migration keeps existing values, accepts
+    units the old enum didn't know about, and round-trips on downgrade.
+    """
+    _migrate(connection, "hb0001heartbeat")
+    assert _unit_column_type(connection) == ("USER-DEFINED", "metricunit")
+    connection.execute(
+        text(
+            "INSERT INTO metricmetadata (id, unit) "
+            "VALUES (1, 'SECOND'), (2, 'DOLLAR'), (3, NULL)",
+        ),
+    )
+
+    _migrate(connection, "mu0001varchar")
+    assert _unit_column_type(connection) == ("character varying", "varchar")
+    assert not _metricunit_type_exists(connection)
+    assert _units_by_id(connection) == {1: "SECOND", 2: "DOLLAR", 3: None}
+
+    # A unit the old enum never had can be stored without a migration.
+    connection.execute(
+        text("INSERT INTO metricmetadata (id, unit) VALUES (4, 'FURLONG')"),
+    )
+
+    _migrate(connection, "hb0001heartbeat", downgrade=True)
+    assert _unit_column_type(connection) == ("USER-DEFINED", "metricunit")
+    assert _units_by_id(connection) == {1: "SECOND", 2: "DOLLAR", 3: None, 4: None}
 
 
 def test_migrations_are_current(connection):
