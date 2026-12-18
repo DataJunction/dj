@@ -1476,7 +1476,7 @@ async def test_dimension_link_with_default_value(
     FROM default_events t1
     LEFT OUTER JOIN default_users t2
       ON t1.user_id = t2.user_id AND t1.event_start_date = t2.snapshot_date
-    GROUP BY t2.registration_country
+    GROUP BY COALESCE(t2.registration_country, 'N/A')
     """
     assert_sql_equal(v3_measures_sql, expected_v3_measures_sql)
 
@@ -1506,7 +1506,7 @@ async def test_dimension_link_with_default_value(
       FROM default_events t1
       LEFT OUTER JOIN default_users t2
         ON t1.user_id = t2.user_id AND t1.event_start_date = t2.snapshot_date
-      GROUP BY t2.registration_country
+      GROUP BY COALESCE(t2.registration_country, 'N/A')
     )
     SELECT
       events_0.registration_country AS registration_country,
@@ -1634,7 +1634,7 @@ async def test_dimension_link_with_numeric_default_value(
         AND t1.event_start_date = t2.snapshot_date
       LEFT OUTER JOIN default_countries t3
         ON t2.registration_country = t3.country_code
-      GROUP BY t3.population
+      GROUP BY COALESCE(t3.population, 0)
     )
     SELECT  events_0.population AS population,
       SUM(events_0.elapsed_secs_sum_88a2603f) AS elapsed_secs
@@ -1975,3 +1975,252 @@ async def test_dimension_link_default_values_validation(
         )
         assert response.status_code == 422
         assert message in response.text
+
+
+TYPED_PLAN_COLUMNS = {
+    "tier": "int",
+    "plan_name": "string",
+    "score": "double",
+    "price": "decimal(10,2)",
+    "is_active": "boolean",
+    "started_on": "date",
+    "updated_at": "timestamp",
+    "payload": "binary",
+}
+
+
+async def _link_typed_dimension(
+    client: AsyncClient,
+    link_extra: dict[str, Any],
+) -> None:
+    """Create a dimension with one column per type and link events to it."""
+    columns = [{"name": "plan_id", "type": "int"}] + [
+        {"name": name, "type": col_type}
+        for name, col_type in TYPED_PLAN_COLUMNS.items()
+    ]
+    response = await client.post(
+        "/nodes/source/",
+        json={
+            "name": "default.plans_table",
+            "description": "Plans table",
+            "mode": "published",
+            "catalog": "default",
+            "schema_": "examples",
+            "table": "plans",
+            "columns": columns,
+        },
+    )
+    assert response.status_code in (200, 201), response.text
+    response = await client.post(
+        "/nodes/dimension/",
+        json={
+            "name": "default.plans",
+            "description": "Plans",
+            "mode": "published",
+            "query": f"SELECT plan_id, {', '.join(TYPED_PLAN_COLUMNS)} "
+            "FROM default.plans_table",
+            "primary_key": ["plan_id"],
+        },
+    )
+    assert response.status_code in (200, 201), response.text
+    response = await client.post(
+        "/nodes/default.events/link",
+        json={
+            "dimension_node": "default.plans",
+            "join_type": "left",
+            "join_on": "default.events.user_id = default.plans.plan_id",
+            "join_cardinality": "many_to_one",
+            **link_extra,
+        },
+    )
+    assert response.status_code == 201, response.text
+
+
+async def _typed_projection(client: AsyncClient, v3_path: str) -> str:
+    """Generate SQL over every typed column and return the SQL text."""
+    response = await client.get(
+        v3_path,
+        params={
+            "metrics": ["default.elapsed_secs"],
+            "dimensions": [f"default.plans.{name}" for name in TYPED_PLAN_COLUMNS],
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    if "grain_groups" in body:
+        return body["grain_groups"][0]["sql"]
+    return body["sql"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("v3_path", ["/sql/measures/v3/", "/sql/metrics/v3/"])
+async def test_default_values_select_literal_by_column_type(
+    dimensions_link_client: AsyncClient,
+    v3_path: str,
+):
+    """Each column gets the default for its type; types with no entry stay plain."""
+    await _link_typed_dimension(
+        dimensions_link_client,
+        {"default_values": {"string": "Unknown", "integer": -1, "date": "1970-01-01"}},
+    )
+    sql = await _typed_projection(dimensions_link_client, v3_path)
+    assert "COALESCE(t2.plan_name, 'Unknown') AS plan_name" in sql
+    assert "COALESCE(t2.tier, -1) AS tier" in sql
+    assert "COALESCE(t2.started_on, DATE '1970-01-01') AS started_on" in sql
+    # No entry for these types: no COALESCE
+    for column in ("score", "price", "is_active", "updated_at", "payload"):
+        assert f"COALESCE(t2.{column}" not in sql
+        assert f"t2.{column}" in sql
+
+
+@pytest.mark.asyncio
+async def test_default_values_decimal_boolean_timestamp(
+    dimensions_link_client: AsyncClient,
+):
+    """Decimal, boolean and timestamp entries render as typed literals."""
+    await _link_typed_dimension(
+        dimensions_link_client,
+        {
+            "default_values": {
+                "decimal": 0.5,
+                "boolean": False,
+                "timestamp": "1970-01-01T00:00:00",
+            },
+        },
+    )
+    sql = await _typed_projection(dimensions_link_client, "/sql/measures/v3/")
+    # DECIMAL(10,2) and DOUBLE both take the decimal entry
+    assert "COALESCE(t2.score, 0.5) AS score" in sql
+    assert "COALESCE(t2.price, 0.5) AS price" in sql
+    assert "COALESCE(t2.is_active, False) AS is_active" in sql
+    assert "COALESCE(t2.updated_at, TIMESTAMP '1970-01-01 00:00:00')" in sql
+    for column in ("tier", "plan_name", "started_on", "payload"):
+        assert f"COALESCE(t2.{column}" not in sql
+
+
+@pytest.mark.asyncio
+async def test_default_value_still_applies_to_every_column(
+    dimensions_link_client: AsyncClient,
+):
+    """The deprecated default_value keeps wrapping every projected column."""
+    await _link_typed_dimension(dimensions_link_client, {"default_value": "Unknown"})
+    sql = await _typed_projection(dimensions_link_client, "/sql/measures/v3/")
+    for column in TYPED_PLAN_COLUMNS:
+        assert f"COALESCE(t2.{column}, " in sql
+
+
+@pytest.mark.asyncio
+async def test_default_values_apply_to_single_node_sql(
+    dimensions_link_client: AsyncClient,
+):
+    """The single-node query picks the default by the column's type too."""
+    await _link_typed_dimension(
+        dimensions_link_client,
+        {"default_values": {"string": "Unknown", "integer": -1}},
+    )
+    response = await dimensions_link_client.get(
+        "/sql/default.events/",
+        params={
+            "dimensions": ["default.plans.plan_name", "default.plans.tier"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    final_query = response.json()["sql"].split("\n\n")[-1]
+    assert final_query == (
+        "SELECT  t1.user_id,\n"
+        "\tt1.event_start_date,\n"
+        "\tt1.event_end_date,\n"
+        "\tt1.elapsed_secs,\n"
+        "\tt1.user_registration_country,\n"
+        "\tCOALESCE(t2.plan_name, 'Unknown') AS plan_name,\n"
+        "\tCOALESCE(t2.tier, -1) AS tier \n"
+        " FROM default_events t1 LEFT OUTER JOIN default_plans t2 "
+        "ON t1.user_id = t2.plan_id\n"
+    )
+
+
+@pytest.mark.asyncio
+async def test_default_values_apply_when_the_join_is_skipped(
+    dimensions_link_client: AsyncClient,
+):
+    """Asking for the dimension's key reads the fact's foreign key, which still
+    falls back to the link's default for its type."""
+    await _link_typed_dimension(
+        dimensions_link_client,
+        {"default_values": {"integer": -1}},
+    )
+    response = await dimensions_link_client.get(
+        "/sql/measures/v3/",
+        params={
+            "metrics": ["default.elapsed_secs"],
+            "dimensions": ["default.plans.plan_id"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    final_query = response.json()["grain_groups"][0]["sql"].split("\n\n")[-1]
+    assert final_query == (
+        "SELECT  COALESCE(t1.user_id, -1) AS plan_id,\n"
+        "\tSUM(t1.elapsed_secs) elapsed_secs_sum_88a2603f \n"
+        " FROM default_events t1 \n"
+        " GROUP BY  COALESCE(t1.user_id, -1)\n"
+    )
+
+
+@pytest.mark.asyncio
+async def test_default_values_with_key_and_attribute_group_by_the_same_value(
+    dimensions_link_client: AsyncClient,
+):
+    """The key skips its join while the attribute keeps it, so GROUP BY must
+    cover what the key's default wraps."""
+    await _link_typed_dimension(
+        dimensions_link_client,
+        {"default_values": {"integer": -1}},
+    )
+    response = await dimensions_link_client.get(
+        "/sql/measures/v3/",
+        params={
+            "metrics": ["default.elapsed_secs"],
+            "dimensions": ["default.plans.plan_id", "default.plans.plan_name"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    final_query = response.json()["grain_groups"][0]["sql"].split("\n\n")[-1]
+    assert final_query == (
+        "SELECT  COALESCE(COALESCE(t1.user_id, t2.plan_id), -1) AS plan_id,\n"
+        "\tt2.plan_name,\n"
+        "\tSUM(t1.elapsed_secs) elapsed_secs_sum_88a2603f \n"
+        " FROM default_events t1 LEFT OUTER JOIN default_plans t2 "
+        "ON t1.user_id = t2.plan_id \n"
+        " GROUP BY  COALESCE(COALESCE(t1.user_id, t2.plan_id), -1), t2.plan_name\n"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    ["/sql/default.events/", "/sql/measures/v3/", "/sql/metrics/v3/"],
+)
+async def test_filters_compare_the_default_a_query_shows(
+    dimensions_link_client: AsyncClient,
+    path: str,
+):
+    """A filter on a defaulted column matches the default, and is not pushed
+    into the dimension's own query, where it would drop the rows the default
+    fills in."""
+    await _link_typed_dimension(
+        dimensions_link_client,
+        {"default_values": {"string": "Unknown"}},
+    )
+    params: dict[str, Any] = {
+        "dimensions": ["default.plans.plan_name"],
+        "filters": ["default.plans.plan_name = 'Unknown'"],
+    }
+    if "events" not in path:
+        params["metrics"] = ["default.elapsed_secs"]
+    response = await dimensions_link_client.get(path, params=params)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    sql = body.get("sql") or body["grain_groups"][0]["sql"]
+    # The dimension's own query is not filtered.
+    assert "WHERE  plan_name = 'Unknown'" not in sql
+    assert "WHERE  COALESCE(t2.plan_name, 'Unknown') = 'Unknown'" in sql

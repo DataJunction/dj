@@ -942,6 +942,8 @@ def test_group_by_positions_include_coalesced_sibling_dimension():
             },
             dimension=sibling_node,
             role=None,
+            default_value=None,
+            default_values=None,
         ),
     )
     path = JoinPath(links=[sibling_link], target_dimension=sibling_node)
