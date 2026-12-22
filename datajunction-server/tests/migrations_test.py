@@ -75,7 +75,7 @@ def test_metricunit_enum_to_varchar_migration(connection):
     The metricunit enum -> varchar migration keeps existing values, accepts
     units the old enum didn't know about, and round-trips on downgrade.
     """
-    _migrate(connection, "hb0001heartbeat")
+    _migrate(connection, "dvs0001values")
     assert _unit_column_type(connection) == ("USER-DEFINED", "metricunit")
     connection.execute(
         text(
@@ -94,7 +94,7 @@ def test_metricunit_enum_to_varchar_migration(connection):
         text("INSERT INTO metricmetadata (id, unit) VALUES (4, 'FURLONG')"),
     )
 
-    _migrate(connection, "hb0001heartbeat", downgrade=True)
+    _migrate(connection, "dvs0001values", downgrade=True)
     assert _unit_column_type(connection) == ("USER-DEFINED", "metricunit")
     assert _units_by_id(connection) == {1: "SECOND", 2: "DOLLAR", 3: None, 4: None}
 

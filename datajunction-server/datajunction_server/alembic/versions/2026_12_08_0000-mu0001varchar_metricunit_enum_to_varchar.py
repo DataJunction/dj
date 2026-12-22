@@ -7,7 +7,7 @@ member names (``SECOND``, ``DOLLAR``, ...), so existing rows keep their values
 and the Python ``MetricUnit`` enum stays the source of truth for validation.
 
 Revision ID: mu0001varchar
-Revises: hb0001heartbeat
+Revises: dvs0001values
 Create Date: 2026-12-08 00:00:00.000000
 
 """
@@ -16,7 +16,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "mu0001varchar"
-down_revision = "hb0001heartbeat"
+down_revision = "dvs0001values"
 branch_labels = None
 depends_on = None
 
