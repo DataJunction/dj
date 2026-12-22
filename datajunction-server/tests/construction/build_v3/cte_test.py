@@ -39,7 +39,9 @@ def test_window_grain_detection_uses_each_metrics_own_definition():
     ctx = MagicMock(spec=BuildContext)
     ctx.metrics = ["v3.scalar", "v3.rolling"]
     ctx.nodes = {name: parse(query) for name, query in definitions.items()}
-    ctx.get_parsed_query.side_effect = lambda node: node
+    ctx.get_parsed_query.side_effect = lambda node: (
+        ctx.nodes[node] if isinstance(node, str) else node
+    )
     # Expanded combiners can inherit a parent's LAG. Grain detection must
     # inspect the original definitions instead, including unselected parents.
     decomposed = dict.fromkeys(
@@ -1089,24 +1091,28 @@ class TestAutoAddedDimensionRoles:
 
     @staticmethod
     def _ctx(dimensions: list[str]):
-        from types import SimpleNamespace
+        from datajunction_server.construction.build_v3.types import BuildContext
 
-        return SimpleNamespace(metrics=[], dimensions=list(dimensions))
+        return BuildContext(session=None, metrics=[], dimensions=list(dimensions))
 
     def test_named_role_is_not_covered_by_the_bare_ref(self):
         from datajunction_server.construction.build_v3.utils import (
-            _try_add_dim_to_ctx,
+            _require_dimension_ref,
         )
 
         ctx = self._ctx(["v3.date.week"])
-        _try_add_dim_to_ctx("v3.date.week[order]", ctx, set(ctx.dimensions), "test")
+        from datajunction_server.construction.build_v3.types import DimensionUse
+
+        _require_dimension_ref("v3.date.week[order]", ctx, DimensionUse.WINDOW)
         assert ctx.dimensions == ["v3.date.week", "v3.date.week[order]"]
 
     def test_same_role_is_covered(self):
         from datajunction_server.construction.build_v3.utils import (
-            _try_add_dim_to_ctx,
+            _require_dimension_ref,
         )
 
         ctx = self._ctx(["v3.date.week[order]"])
-        _try_add_dim_to_ctx("v3.date.week[order]", ctx, set(ctx.dimensions), "test")
+        from datajunction_server.construction.build_v3.types import DimensionUse
+
+        _require_dimension_ref("v3.date.week[order]", ctx, DimensionUse.WINDOW)
         assert ctx.dimensions == ["v3.date.week[order]"]

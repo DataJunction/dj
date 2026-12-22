@@ -47,6 +47,7 @@ def test_submit_query_default_engine(client: TestClient) -> None:
             "engine_version": None,
             "submitted_query": "SELECT 1 AS col",
             "async_": False,
+            "druid_cluster": None,
         },
     )
 
@@ -75,6 +76,58 @@ def test_submit_query_default_engine(client: TestClient) -> None:
     assert data["errors"] == []
 
 
+@pytest.mark.parametrize("druid_cluster", [None, "prod"])
+def test_submit_query_with_druid_cluster(
+    client: TestClient,
+    druid_cluster: str | None,
+) -> None:
+    """
+    Test ``POST /queries/`` accepts ``druid_cluster``.
+    """
+    payload = {
+        "catalog_name": "warehouse_inmemory",
+        "engine_name": "duckdb_inmemory",
+        "engine_version": "0.7.1",
+        "submitted_query": "SELECT 1 AS col",
+        "async_": False,
+        "druid_cluster": druid_cluster,
+    }
+    with freeze_time("2021-01-01T00:00:00Z"):
+        response = client.post(
+            "/queries/",
+            data=json.dumps(payload),
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+        )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data == {
+        "catalog_name": "warehouse_inmemory",
+        "engine_name": "duckdb_inmemory",
+        "engine_version": "0.7.1",
+        "id": data["id"],
+        "submitted_query": "SELECT 1 AS col",
+        "async_": False,
+        "executed_query": "SELECT 1 AS col",
+        "scheduled": "2021-01-01 00:00:00+00:00",
+        "started": "2021-01-01 00:00:00+00:00",
+        "finished": "2021-01-01 00:00:00+00:00",
+        "state": "FINISHED",
+        "progress": 1.0,
+        "results": [
+            {
+                "sql": "SELECT 1 AS col",
+                "columns": [],
+                "rows": [[1]],
+                "row_count": 1,
+            },
+        ],
+        "next": None,
+        "previous": None,
+        "errors": [],
+    }
+
+
 def test_submit_query(client: TestClient) -> None:
     """
     Test ``POST /queries/``.
@@ -93,6 +146,7 @@ def test_submit_query(client: TestClient) -> None:
             "engine_version": "0.7.1",
             "submitted_query": "SELECT 1 AS col",
             "async_": False,
+            "druid_cluster": None,
         },
     )
 
@@ -139,6 +193,7 @@ def test_submit_query_generic_sqlalchemy(client: TestClient) -> None:
             "engine_version": "1.0",
             "submitted_query": "SELECT 1 AS col",
             "async_": False,
+            "druid_cluster": None,
         },
     )
 
@@ -187,6 +242,7 @@ def test_submit_query_with_sqlalchemy_uri_header(
             "engine_version": "0.7.1",
             "submitted_query": "SELECT 1 AS col",
             "async_": False,
+            "druid_cluster": None,
         },
     )
 
@@ -780,6 +836,7 @@ def test_read_query(client: TestClient) -> None:
             "engine_version": "0.7.1",
             "submitted_query": "SELECT 1 AS col",
             "async_": False,
+            "druid_cluster": None,
         },
     )
 
@@ -841,6 +898,7 @@ def test_submit_duckdb_query(client: TestClient) -> None:
             "engine_version": "0.7.1",
             "submitted_query": "SELECT 1 AS col",
             "async_": False,
+            "druid_cluster": None,
         },
     )
 
@@ -899,6 +957,7 @@ def test_submit_snowflake_query(
             "engine_version": "7.37",
             "submitted_query": "SELECT 1 AS int_col, 'a' as str_col",
             "async_": False,
+            "druid_cluster": None,
         },
     )
 
@@ -960,6 +1019,7 @@ def test_submit_bigquery_query(
             "engine_version": "2.0",
             "submitted_query": "SELECT 1 AS int_col, 'a' as str_col",
             "async_": False,
+            "druid_cluster": None,
         },
     )
 

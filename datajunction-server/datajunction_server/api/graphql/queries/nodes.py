@@ -4,12 +4,13 @@ Find nodes GraphQL queries.
 
 import logging
 from enum import Enum
-from typing import Annotated
+from typing import Annotated, Any
 
 import strawberry
 from strawberry.scalars import JSON
 from strawberry.types import Info
 
+from datajunction_server.api.graphql.sql_planner import find_nodes_planned
 from datajunction_server.api.graphql.resolvers.nodes import (
     count_nodes_by,
     count_nodes_grouped,
@@ -51,6 +52,11 @@ class CustomMetadataFilterInput:
 
 DEFAULT_LIMIT = 1000
 UPPER_LIMIT = 10000
+DEFAULT_BRANCH_ONLY_DESCRIPTION = (
+    "Only return nodes whose namespace tracks its repo's default branch, or "
+    "is not repo-backed. Excludes the copies of nodes that live on feature "
+    "branches."
+)
 
 logger = logging.getLogger(__name__)
 
@@ -212,6 +218,10 @@ async def find_nodes(
             description="Filter to nodes matching ALL of these custom metadata conditions",
         ),
     ] = None,
+    default_branch_only: Annotated[
+        bool | None,
+        strawberry.argument(description=DEFAULT_BRANCH_ONLY_DESCRIPTION),
+    ] = False,
     limit: Annotated[
         int | None,
         strawberry.argument(description="Limit nodes"),
@@ -236,6 +246,9 @@ async def find_nodes(
         )
         limit = UPPER_LIMIT
 
+    # The argument is nullable in the schema; an explicit null means off.
+    default_branch_only = bool(default_branch_only)
+
     pyd_filters = (
         [
             CustomMetadataFilter(key=f.key, op=f.op, value=f.value)
@@ -244,6 +257,39 @@ async def find_nodes(
         if custom_metadata_filters
         else None
     )
+
+    # Selection-driven SQL planner; ``None`` means it declined.
+    planned: list[Any] | None = await find_nodes_planned(
+        info,
+        limit=limit,
+        after=None,
+        names=names,
+        node_types=node_types,
+        namespace=namespace,
+        tags=tags,
+        default_branch_only=default_branch_only,
+        connection=False,
+        unsupported={
+            "search": search,
+            "fragment": fragment,
+            "dimensions": dimensions,
+            "tables": tables,
+            "edited_by": edited_by,
+            "mode": mode,
+            "owned_by": owned_by,
+            "include_team": include_team,
+            "missing_description": missing_description,
+            "missing_owner": missing_owner,
+            "statuses": statuses,
+            "has_materialization": has_materialization,
+            "orphaned_dimension": orphaned_dimension,
+            "custom_metadata_filters": custom_metadata_filters,
+            "ascending": ascending,
+            "order_by": order_by != NodeSortField.CREATED_AT,
+        },
+    )
+    if planned is not None:
+        return planned
 
     return await find_nodes_by(  # type: ignore
         info=info,
@@ -268,6 +314,7 @@ async def find_nodes(
         order_by=order_by,
         ascending=ascending,
         search=search,
+        default_branch_only=default_branch_only,
     )
 
 
@@ -407,6 +454,10 @@ async def find_nodes_paginated(
             description="Filter to nodes matching ALL of these custom metadata conditions",
         ),
     ] = None,
+    default_branch_only: Annotated[
+        bool | None,
+        strawberry.argument(description=DEFAULT_BRANCH_ONLY_DESCRIPTION),
+    ] = False,
     after: str | None = None,
     before: str | None = None,
     limit: Annotated[
@@ -424,6 +475,9 @@ async def find_nodes_paginated(
     if not limit or limit < 0:
         limit = 100
 
+    # The argument is nullable in the schema; an explicit null means off.
+    default_branch_only = bool(default_branch_only)
+
     pyd_filters = (
         [
             CustomMetadataFilter(key=f.key, op=f.op, value=f.value)
@@ -433,35 +487,67 @@ async def find_nodes_paginated(
         else None
     )
 
-    nodes_list = await find_nodes_by(
-        info=info,
-        names=names,
-        fragment=fragment,
-        node_types=node_types,
-        tags=tags,
-        dimensions=dimensions,
-        tables=tables,
-        edited_by=edited_by,
-        namespace=namespace,
+    # Selection-driven SQL planner; ``None`` means it declined.
+    nodes_list: list[Any] | None = await find_nodes_planned(
+        info,
         limit=limit + 1,
-        before=before,
         after=after,
-        order_by=order_by,
-        ascending=ascending,
-        mode=mode,
-        owned_by=owned_by,
-        include_team=include_team,
-        missing_description=missing_description,
-        missing_owner=missing_owner,
-        statuses=statuses,
-        has_materialization=has_materialization,
-        orphaned_dimension=orphaned_dimension,
-        search=search,
-        custom_metadata_filters=pyd_filters,
-        # Ranking is for the unpaginated query; a rank-ordered first page can't
-        # be resumed from a cursor.
-        rank_search=False,
+        names=names,
+        node_types=node_types,
+        namespace=namespace,
+        tags=tags,
+        default_branch_only=default_branch_only,
+        unsupported={
+            "search": search,
+            "fragment": fragment,
+            "dimensions": dimensions,
+            "tables": tables,
+            "edited_by": edited_by,
+            "before": before,
+            "mode": mode,
+            "owned_by": owned_by,
+            "include_team": include_team,
+            "missing_description": missing_description,
+            "missing_owner": missing_owner,
+            "statuses": statuses,
+            "has_materialization": has_materialization,
+            "orphaned_dimension": orphaned_dimension,
+            "custom_metadata_filters": custom_metadata_filters,
+            "ascending": ascending,
+            "order_by": order_by != NodeSortField.CREATED_AT,
+        },
     )
+    if nodes_list is None:
+        nodes_list = await find_nodes_by(
+            info=info,
+            names=names,
+            fragment=fragment,
+            node_types=node_types,
+            tags=tags,
+            dimensions=dimensions,
+            tables=tables,
+            edited_by=edited_by,
+            namespace=namespace,
+            limit=limit + 1,
+            before=before,
+            after=after,
+            order_by=order_by,
+            ascending=ascending,
+            mode=mode,
+            owned_by=owned_by,
+            include_team=include_team,
+            missing_description=missing_description,
+            missing_owner=missing_owner,
+            statuses=statuses,
+            has_materialization=has_materialization,
+            orphaned_dimension=orphaned_dimension,
+            search=search,
+            custom_metadata_filters=pyd_filters,
+            # Ranking is for the unpaginated query; a rank-ordered first page can't
+            # be resumed from a cursor.
+            rank_search=False,
+            default_branch_only=default_branch_only,
+        )
 
     # Run a separate count query only when the client asked for totalCount
     total_count: int | None = None
@@ -486,6 +572,7 @@ async def find_nodes_paginated(
             orphaned_dimension=orphaned_dimension,
             search=search,
             custom_metadata_filters=pyd_filters,
+            default_branch_only=default_branch_only,
         )
 
     return Connection.from_list(

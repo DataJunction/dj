@@ -92,6 +92,7 @@ async def test_derive_frozen_measures_reraises_instead_of_swallowing(caplog):
     assert any("deriving frozen measures" in r.message.lower() for r in caplog.records)
 
 
+@pytest.mark.run_background_tasks
 @pytest.mark.asyncio
 async def test_lineage_is_scheduled_before_frozen_measures(
     client_with_roads: AsyncClient,
@@ -135,6 +136,34 @@ async def test_lineage_is_scheduled_before_frozen_measures(
     assert response.status_code == 201
 
     assert order == ["lineage", "derive"]
+
+
+@pytest.mark.asyncio
+async def test_background_tasks_are_skipped_without_the_mark(
+    client_with_roads: AsyncClient,
+    mocker,
+):
+    """
+    Post-response tasks only run in tests marked `run_background_tasks`.
+    """
+    lineage = mocker.patch(
+        "datajunction_server.internal.nodes.save_column_level_lineage",
+    )
+    derive = mocker.patch(
+        "datajunction_server.internal.nodes.derive_frozen_measures",
+    )
+    response = await client_with_roads.post(
+        "/nodes/metric/",
+        json={
+            "name": "default.bg_task_skipped_metric",
+            "description": "Its background tasks are queued but not run",
+            "query": "SELECT COUNT(repair_order_id) FROM default.repair_orders",
+            "mode": "published",
+        },
+    )
+    assert response.status_code == 201
+    lineage.assert_not_called()
+    derive.assert_not_called()
 
 
 @pytest.mark.asyncio

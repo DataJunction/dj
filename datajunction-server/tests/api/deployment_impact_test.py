@@ -99,7 +99,8 @@ async def _deploy(client, *specs: DeploymentSpec):
             json=spec.model_dump(by_alias=True),
         )
         assert response.status_code == 200
-        await _wait_for_deployment(client, response.json()["uuid"])
+        data = await _wait_for_deployment(client, response.json()["uuid"])
+        assert data["status"] == "success", data["results"]
 
 
 IMPACT_HEADERS = {"Prefer": "respond-async"}
@@ -861,10 +862,43 @@ class TestDeploymentImpactEndpoint:
         assert external["semantic_fingerprint"] == expected.model_dump()
 
     @pytest.mark.asyncio
+    async def test_invalid_published_cube_returns_impact_without_persisting(
+        self,
+        client,
+    ):
+        namespace = "impact_invalid_cube"
+        spec = DeploymentSpec(
+            namespace=namespace,
+            nodes=_dimension_project(namespace).nodes
+            + [
+                _source("fact"),
+                MetricSpec(name="metric", query="SELECT COUNT(*) FROM ${prefix}fact"),
+                CubeSpec(
+                    name="cube",
+                    metrics=["${prefix}metric"],
+                    filters=["${prefix}dimension.id > 0"],
+                ),
+            ],
+        )
+
+        data = await _impact(client, spec)
+        assert data["status"] == "success", data["results"]
+        cube = next(
+            r for r in data["results"] if r["name"] == "impact_invalid_cube.cube"
+        )
+        assert cube["status"] == "invalid"
+        assert "[invalid]" in cube["message"]
+        for node in spec.nodes:
+            assert (
+                await client.get(f"/nodes/{node.rendered_name}/")
+            ).status_code == 404
+
+    @pytest.mark.asyncio
     async def test_cube_filter_descendants_are_discovered(
         self,
         client_with_roads,
     ):
+        """Draft cubes track filter dependencies even when filters are unreachable."""
         parent = _dimension_project("impact_filter_parent")
         consumer = DeploymentSpec(
             namespace="impact_filter_consumer",
@@ -877,6 +911,7 @@ class TestDeploymentImpactEndpoint:
                 CubeSpec(
                     name="cube",
                     metrics=["${prefix}metric"],
+                    mode="draft",
                     filters=["impact_filter_parent.dimension.id > 0"],
                 ),
             ],

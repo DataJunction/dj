@@ -12,6 +12,9 @@ a perfect data model, you may not need to define any transform nodes. However, i
 nodes to clean up your external data within DJ by joining, aggregating, casting types, or any other SQL operation that your query
 engine supports.
 
+Transform queries cannot read from metric nodes, including materialized metrics. Drafts with
+metric dependencies are invalid and cannot be published.
+
 | Attribute    | Description                                                                                 | Type   |
 |--------------|---------------------------------------------------------------------------------------------|--------|
 | name         | Unique name used by other nodes to select from this node                                    | string |

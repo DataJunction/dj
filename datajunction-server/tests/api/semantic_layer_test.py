@@ -1303,6 +1303,357 @@ async def test_group_limit_builds_metrics_used_by_ranking_filters(override):
     assert generate.await_args.kwargs["orderby"][0] == "sem.total_amount DESC"
 
 
+async def _setup_required_grain_metrics(client, required_dimension="day"):
+    await _setup_cube(client)
+    await _expect(
+        await client.post(
+            "/nodes/source/",
+            json={
+                "name": "sem.daily_sales",
+                "description": "Sales observations by day",
+                "mode": "published",
+                "catalog": "semcat",
+                "schema_": "sem",
+                "table": "daily_sales",
+                "columns": [
+                    {"name": "day", "type": "int"},
+                    {"name": "country", "type": "string"},
+                    {"name": "amount", "type": "double"},
+                    {"name": "account_id", "type": "int"},
+                    {"name": "currency", "type": "string"},
+                ],
+            },
+        ),
+        200,
+        201,
+    )
+    for column in ("day", "country", "currency"):
+        await _expect(
+            await client.post(
+                f"/nodes/sem.daily_sales/columns/{column}/attributes/",
+                json=[{"namespace": "system", "name": "dimension"}],
+            ),
+            200,
+            201,
+        )
+    for metric, expression in (
+        ("daily_total", "SUM(amount)"),
+        ("daily_average", "AVG(amount)"),
+        ("daily_accounts", "COUNT(DISTINCT account_id)"),
+    ):
+        for name, required in (
+            (metric, [required_dimension]),
+            (metric.replace("daily_", "period_"), []),
+        ):
+            await _expect(
+                await client.post(
+                    "/nodes/metric/",
+                    json={
+                        "name": f"sem.{name}",
+                        "description": "Sales metric with explicit grain semantics",
+                        "mode": "published",
+                        "query": f"SELECT {expression} FROM sem.daily_sales",
+                        "required_dimensions": required,
+                    },
+                ),
+                200,
+                201,
+            )
+    await _expect(
+        await client.post(
+            "/nodes/cube/",
+            json={
+                "name": "sem.daily_sales_cube",
+                "description": "Daily sales metrics",
+                "mode": "published",
+                "metrics": [
+                    "sem.daily_total",
+                    "sem.daily_average",
+                    "sem.daily_accounts",
+                    "sem.period_total",
+                    "sem.period_average",
+                    "sem.period_accounts",
+                ],
+                "dimensions": [
+                    "sem.daily_sales.country",
+                    "sem.daily_sales.day",
+                    "sem.daily_sales.currency",
+                ],
+            },
+        ),
+        200,
+        201,
+    )
+    return "sem.daily_sales_cube"
+
+
+def _execute_required_grain_sql(sql):
+    import duckdb
+
+    with duckdb.connect() as connection:
+        connection.execute("ATTACH ':memory:' AS semcat")
+        connection.execute("CREATE SCHEMA semcat.sem")
+        connection.execute(
+            "CREATE TABLE semcat.sem.daily_sales(day INT, country VARCHAR, amount DOUBLE, account_id INT)",
+        )
+        # A has the largest individual day and mean of daily means. B has the
+        # largest period sum and weighted average. C repeats the same accounts
+        # across days, so summing daily distinct counts would wrongly rank it.
+        rows = (
+            [(1, "A", 100, 1)]
+            + [(2, "A", 0, 1)] * 9
+            + [(1, "B", 40, 2), (1, "B", 40, 3), (2, "B", 40, 4)]
+            + [(day, "C", 1, account) for day in (1, 2) for account in (5, 6)]
+        )
+        connection.executemany(
+            "INSERT INTO semcat.sem.daily_sales VALUES (?, ?, ?, ?)",
+            rows,
+        )
+        result = connection.execute(sql)
+        names = [column[0] for column in result.description]
+        return [dict(zip(names, row)) for row in result.fetchall()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("view", ["sem.daily_sales_cube", "@explore:sem"])
+@pytest.mark.parametrize(
+    "required_dimension",
+    ["day", "sem.daily_sales.day", "currency"],
+)
+@pytest.mark.parametrize("group_others", [False, True])
+async def test_group_limit_rejects_collapsing_semantic_required_dimensions(
+    client: AsyncClient,
+    view,
+    required_dimension,
+    group_others,
+):
+    await _setup_required_grain_metrics(client, required_dimension)
+    response = await _expect(
+        await client.post(
+            f"/semantic/views/{view}/sql",
+            json={
+                "query": {
+                    "metrics": ["sem.daily_total"],
+                    "dimensions": ["sem.daily_sales.country"],
+                    "group_limit": {
+                        "dimensions": ["sem.daily_sales.country"],
+                        "top": 1,
+                        "group_others": group_others,
+                    },
+                },
+            },
+        ),
+        400,
+    )
+    assert "Required dimensions and window keys cannot be dropped" in response.text
+    assert "group_limit.metric" in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("required_dimension", ["day", "sem.daily_sales.day"])
+@pytest.mark.parametrize("metric", ["daily_total", "daily_average", "daily_accounts"])
+@pytest.mark.parametrize("group_others", [False, True])
+async def test_group_limit_ranks_period_metric_with_required_daily_output(
+    client: AsyncClient,
+    metric,
+    required_dimension,
+    group_others,
+):
+    view = await _setup_required_grain_metrics(client, required_dimension)
+    response = await _expect(
+        await client.post(
+            f"/semantic/views/{view}/sql",
+            json={
+                "query": {
+                    "metrics": [f"sem.{metric}"],
+                    # Day is deliberately omitted: ordinary output must still add
+                    # it, while group selection must compute across both days.
+                    "dimensions": ["sem.daily_sales.country"],
+                    "filters": [
+                        {
+                            "column": "sem.daily_sales.day",
+                            "operator": "BETWEEN",
+                            "value": [1, 2],
+                        },
+                    ],
+                    "group_limit": {
+                        "dimensions": ["sem.daily_sales.country"],
+                        "metric": f"sem.{metric.replace('daily_', 'period_')}",
+                        "top": 1,
+                        "group_others": group_others,
+                    },
+                },
+            },
+        ),
+        200,
+    )
+    rows = _execute_required_grain_sql(response.json()["sql"])
+    ranked = sorted(
+        (row for row in rows if row["country"] == "B"),
+        key=lambda row: row["day"],
+    )
+    expected = {
+        "daily_total": [80, 40],
+        "daily_average": [40, 40],
+        "daily_accounts": [2, 1],
+    }[metric]
+    assert [row["day"] for row in ranked] == [1, 2]
+    assert [row[metric] for row in ranked] == expected
+    assert {row["country"] for row in rows} == (
+        {"B", "Others"} if group_others else {"B"}
+    )
+    assert len(rows) == (4 if group_others else 2)
+    if group_others:
+        others = sorted(
+            (row for row in rows if row["country"] == "Others"),
+            key=lambda row: row["day"],
+        )
+        expected_others = {
+            "daily_total": [102, 2],
+            "daily_average": [34, 2 / 11],
+            "daily_accounts": [3, 3],
+        }[metric]
+        assert [row[metric] for row in others] == pytest.approx(expected_others)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("view", ["sem.daily_sales_cube", "@explore:sem"])
+async def test_group_limit_required_grain_uses_independent_ranking_filters(
+    client: AsyncClient,
+    view,
+):
+    await _setup_required_grain_metrics(client)
+    response = await _expect(
+        await client.post(
+            f"/semantic/views/{view}/sql",
+            json={
+                "query": {
+                    "metrics": ["sem.daily_total"],
+                    "dimensions": ["sem.daily_sales.country"],
+                    "filters": [{"column": "sem.daily_sales.day", "value": 2}],
+                    "group_limit": {
+                        "dimensions": ["sem.daily_sales.country"],
+                        "metric": "sem.period_total",
+                        "top": 1,
+                        "filters": [{"column": "sem.daily_sales.day", "value": 1}],
+                    },
+                },
+            },
+        ),
+        200,
+    )
+    assert _execute_required_grain_sql(response.json()["sql"]) == [
+        {"country": "A", "day": 2, "daily_total": 0},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["ascending", "having"])
+async def test_group_limit_required_grain_ranking_order_and_having(
+    client: AsyncClient,
+    mode,
+):
+    view = await _setup_required_grain_metrics(client)
+    group_limit = {
+        "dimensions": ["sem.daily_sales.country"],
+        "metric": "sem.period_total",
+        "top": 1,
+    }
+    if mode == "ascending":
+        group_limit["direction"] = "ASC"
+    else:
+        group_limit["filters"] = [
+            {
+                "type": "HAVING",
+                "column": "sem.period_average",
+                "operator": "<",
+                "value": 30,
+            },
+        ]
+    response = await _expect(
+        await client.post(
+            f"/semantic/views/{view}/sql",
+            json={
+                "query": {
+                    "metrics": ["sem.daily_total"],
+                    "dimensions": ["sem.daily_sales.country"],
+                    "group_limit": group_limit,
+                },
+            },
+        ),
+        200,
+    )
+    rows = _execute_required_grain_sql(response.json()["sql"])
+    assert {row["country"] for row in rows} == ({"C"} if mode == "ascending" else {"A"})
+    assert {row["day"] for row in rows} == {1, 2}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("group_others", [False, True])
+@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize(
+    "window_clause",
+    [
+        "ORDER BY sem.region.region_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+        "PARTITION BY sem.region.region_id",
+        "PARTITION BY sem.region.region_id ORDER BY sem.region.region_name",
+    ],
+)
+async def test_group_limit_rejects_window_ranking_with_required_window_dimension(
+    client: AsyncClient,
+    group_others,
+    filtered,
+    window_clause,
+):
+    """A filter must not hide the window's intrinsic grain from the guard."""
+    await _setup_cube(client)
+    await _expect(
+        await client.post(
+            "/nodes/metric/",
+            json={
+                "name": "sem.cumulative_sales",
+                "description": "Window sales metric requiring region ID",
+                "mode": "published",
+                "query": f"SELECT SUM(sem.total_amount) OVER ({window_clause})",
+                "required_dimensions": ["sem.region.region_id"],
+            },
+        ),
+        200,
+        201,
+    )
+    # Explore exposes the new metric without changing the cube definition.
+    response = await _expect(
+        await client.post(
+            "/semantic/views/@explore:sem/sql",
+            json={
+                "query": {
+                    "metrics": ["sem.total_amount"],
+                    "dimensions": ["sem.region.region_name"],
+                    "filters": (
+                        [
+                            {
+                                "column": "sem.region.region_id",
+                                "operator": "BETWEEN",
+                                "value": [1, 2],
+                            },
+                        ]
+                        if filtered
+                        else []
+                    ),
+                    "group_limit": {
+                        "dimensions": ["sem.region.region_name"],
+                        "metric": "sem.cumulative_sales",
+                        "top": 1,
+                        "group_others": group_others,
+                    },
+                },
+            },
+        ),
+        400,
+    )
+    assert "one row per requested dimension tuple" in response.text
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("group_others", [False, True])
 @pytest.mark.parametrize("ranked_dimensions", [[], ["sem.country", "sem.day"]])
@@ -3768,12 +4119,14 @@ async def test_bigquery_offset_only_row_count_has_required_limit(monkeypatch):
     )
     monkeypatch.setattr(
         semantic_layer_api,
-        "resolve_dialect_and_engine_for_metrics",
+        "prepare_metrics_query",
         AsyncMock(
             return_value=SimpleNamespace(
-                dialect=Dialect.BIGQUERY,
-                catalog_name="warehouse",
-                engine=SimpleNamespace(uri="bigquery://real-project"),
+                execution=SimpleNamespace(
+                    dialect=Dialect.BIGQUERY,
+                    catalog_name="warehouse",
+                    engine=SimpleNamespace(uri="bigquery://real-project"),
+                ),
             ),
         ),
     )
@@ -3785,7 +4138,7 @@ async def test_bigquery_offset_only_row_count_has_required_limit(monkeypatch):
     response, _, _ = await semantic_layer_api._generate_sql(
         None,
         QueryPayload(metrics=["metric"], offset=3),
-        SimpleNamespace(cube_node_metrics=["metric"]),
+        SimpleNamespace(cube_node_metrics=["metric"], cube_filters=[]),
         row_count=True,
     )
     assert "LIMIT 9223372036854775807" in response.sql
@@ -3990,6 +4343,7 @@ async def test_generate_sql_djexception_returns_problem(
         current=SimpleNamespace(
             cube_node_metrics=["sem.total_amount"],
             cube_node_dimensions=["sem.region.region_name"],
+            cube_filters=[],
         ),
     )
     monkeypatch.setattr(
@@ -3997,12 +4351,14 @@ async def test_generate_sql_djexception_returns_problem(
         AsyncMock(return_value=fake_cube),
     )
     monkeypatch.setattr(
-        "datajunction_server.api.semantic_layer.resolve_dialect_and_engine_for_metrics",
+        "datajunction_server.api.semantic_layer.prepare_metrics_query",
         AsyncMock(
             return_value=SimpleNamespace(
-                dialect=Dialect.TRINO,
-                catalog_name="warehouse",
-                engine=SimpleNamespace(uri="trino://host"),
+                execution=SimpleNamespace(
+                    dialect=Dialect.TRINO,
+                    catalog_name="warehouse",
+                    engine=SimpleNamespace(uri="trino://host"),
+                ),
             ),
         ),
     )
@@ -4394,3 +4750,135 @@ async def test_discovery_endpoint_request_contract(client, endpoint, payload):
     assert response.headers["content-type"] == "application/problem+json"
     assert response.json()["code"] == "VALIDATION_ERROR"
     assert response.json()["invalid_params"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    ["divergent", "compatible", "request_override", "stored_override"],
+)
+async def test_semantic_metrics_select_engine_after_defaults(
+    client,
+    monkeypatch,
+    scenario,
+):
+    """A pinned Druid cube cannot determine the engine of a live scoped build."""
+    await _setup_cube(client)
+    await _expect(
+        await client.post(
+            "/nodes/metric/",
+            json={
+                "name": "sem.north_amount",
+                "description": "North amount",
+                "mode": "published",
+                "query": "SELECT SUM(amount) FROM sem.sales",
+                "required_filters": [
+                    {
+                        "dimension": "sem.region.region_name",
+                        "default": "sem.region.region_name = 'North'",
+                    },
+                ],
+            },
+        ),
+        201,
+    )
+    metrics = (
+        ["sem.north_amount"]
+        if scenario == "compatible"
+        else ["sem.north_amount", "sem.total_amount"]
+    )
+    stored_filters = (
+        ["sem.region.region_name = 'South'"] if scenario == "stored_override" else []
+    )
+    await _expect(
+        await client.post(
+            "/nodes/cube/",
+            json={
+                "name": "sem.scoped_cube",
+                "description": "Scoped cube",
+                "mode": "published",
+                "metrics": metrics,
+                "dimensions": ["sem.region.region_name"],
+                "filters": stored_filters,
+            },
+        ),
+        201,
+    )
+    await _expect(
+        await client.post(
+            "/engines/",
+            json={"name": "druid", "version": "30", "dialect": "druid"},
+        ),
+        200,
+        201,
+        409,
+    )
+    await _expect(await client.post("/catalogs/", json={"name": "semdruid"}), 200, 201)
+    await _expect(
+        await client.post(
+            "/catalogs/semdruid/engines/",
+            json=[{"name": "druid", "version": "30"}],
+        ),
+        200,
+        201,
+    )
+    await _expect(
+        await client.post(
+            "/data/sem.scoped_cube/availability/",
+            json={
+                "catalog": "semdruid",
+                "schema_": "druid",
+                "table": "materialized_scoped_cube",
+                "valid_through_ts": int(datetime.now(UTC).timestamp() * 1000),
+            },
+        ),
+        200,
+    )
+    filters = (
+        [{"column": "sem.region.region_name", "operator": "=", "value": "South"}]
+        if scenario == "request_override"
+        else []
+    )
+    query = {
+        "query": {
+            "metrics": metrics,
+            "dimensions": ["sem.region.region_name"],
+            "filters": filters,
+        },
+    }
+    # Record actual preparation: its checked filters must be reused for the build.
+    prepare = AsyncMock(wraps=semantic_layer_api.prepare_metrics_query)
+    monkeypatch.setattr(semantic_layer_api, "prepare_metrics_query", prepare)
+    response = await _expect(
+        await client.post("/semantic/views/sem.scoped_cube/sql", json=query),
+        200,
+    )
+    expected_engine = "trino" if scenario == "divergent" else "druid"
+    assert response.json()["dialect"] == expected_engine
+    assert ("materialized_scoped_cube" in response.json()["sql"]) == (
+        expected_engine == "druid"
+    )
+    assert prepare.await_count == 1
+    prepared_filters = prepare.call_args.args[3]
+    assert len(prepared_filters) == (1 if scenario.endswith("override") else 0)
+    result = SimpleNamespace(
+        state=QueryState.FINISHED,
+        errors=[],
+        results=SimpleNamespace(root=[SimpleNamespace(rows=[])]),
+    )
+    service = SimpleNamespace(submit_query=AsyncMock(return_value=result))
+    monkeypatch.setitem(
+        client.app.dependency_overrides,
+        get_query_service_client,
+        lambda: service,
+    )
+    await _expect(
+        await client.post("/semantic/views/sem.scoped_cube/query", json=query),
+        200,
+    )
+    submitted = service.submit_query.call_args.args[0]
+    assert submitted.engine_name == expected_engine
+    assert submitted.engine_version == ("451" if expected_engine == "trino" else "30")
+    assert submitted.catalog_name == (
+        "semcat" if expected_engine == "trino" else "semdruid"
+    )

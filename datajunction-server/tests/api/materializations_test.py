@@ -9,6 +9,7 @@ from unittest import mock
 import pytest
 import pytest_asyncio
 from httpx import AsyncClient
+from sqlalchemy import event
 
 from datajunction_server.models.cube_materialization import (
     Aggregability,
@@ -1143,6 +1144,7 @@ async def test_spark_sql_full(
     }
 
 
+@pytest.mark.run_background_tasks
 @pytest.mark.asyncio
 async def test_spark_sql_incremental(
     module__client_with_roads: AsyncClient,
@@ -1906,6 +1908,7 @@ async def test_hard_deleting_cube_completes_when_query_service_fails(
     assert response.status_code == 404
 
 
+@pytest.mark.run_background_tasks
 @pytest.mark.asyncio
 async def test_deactivating_cube_stops_its_materialization_workflows(
     module__client_with_roads: AsyncClient,
@@ -2689,3 +2692,337 @@ async def test_loading_a_cube_to_schedule_it_does_not_fan_out_through_its_owners
     # Hand every node back, so nothing later in this module inherits an extra owner.
     await module__session.execute(delete(NodeOwner).where(NodeOwner.user_id == busy.id))
     await module__session.commit()
+
+
+async def _add_materialization(client: AsyncClient, node: str, strategy: str):
+    response = await client.post(
+        f"/nodes/{node}/materialization/",
+        json={
+            "job": "spark_sql",
+            "strategy": strategy,
+            "config": {},
+            "schedule": "0 * * * *",
+        },
+    )
+    assert response.status_code in (200, 201), response.json()
+
+
+@pytest.mark.asyncio
+async def test_list_node_materializations_behavior(
+    client_with_query_service_example_loader,
+    query_service_client: QueryServiceClient,
+):
+    """
+    Pins the response of listing a node's materializations: no materializations,
+    several, inactive ones, all revisions, and a missing node.
+    """
+    client = await client_with_query_service_example_loader(["BASIC"])
+    await client.post(
+        "/engines/",
+        json={"name": "spark", "version": "2.4.4", "dialect": "spark"},
+    )
+    node = "basic.transform.country_agg"
+    url = f"/nodes/{node}/materializations/"
+
+    # No materializations, and no query service calls
+    query_service_client.get_materialization_info.reset_mock()  # type: ignore
+    response = await client.get(url)
+    assert response.status_code == 200
+    assert response.json() == []
+    query_service_client.get_materialization_info.assert_not_called()  # type: ignore
+
+    # Missing node
+    response = await client.get("/nodes/basic.does_not_exist/materializations/")
+    assert response.status_code == 404
+    assert "does not exist" in response.json()["message"]
+
+    # Two materializations on the current revision
+    await _add_materialization(client, node, "full")
+    await _add_materialization(client, node, "snapshot")
+    response = await client.get(url)
+    assert response.status_code == 200
+    data = response.json()
+    assert sorted(m["name"] for m in data) == ["spark_sql__full", "spark_sql__snapshot"]
+    for materialization in data:
+        assert set(materialization) == {
+            "node_revision_id",
+            "name",
+            "config",
+            "schedule",
+            "job",
+            "backfills",
+            "strategy",
+            "deactivated_at",
+            "output_tables",
+            "urls",
+            "workflow_names",
+            "node_version",
+        }
+        assert materialization["urls"] == ["http://fake.url/job"]
+        assert materialization["output_tables"] == ["common.a", "common.b"]
+        assert materialization["node_version"] == "v1.0"
+        assert materialization["backfills"] == []
+    assert query_service_client.get_materialization_info.call_count == 2  # type: ignore
+
+    # Deactivated ones only show up with show_inactive
+    response = await client.delete(
+        f"/nodes/{node}/materializations/?materialization_name=spark_sql__snapshot",
+    )
+    assert response.status_code == 200
+    response = await client.get(url)
+    assert [m["name"] for m in response.json()] == ["spark_sql__full"]
+    response = await client.get(url, params={"show_inactive": True})
+    inactive = {m["name"]: m["deactivated_at"] for m in response.json()}
+    assert inactive["spark_sql__full"] is None
+    assert inactive["spark_sql__snapshot"] is not None
+
+    # A new revision starts without materializations, old ones need include_all_revisions
+    response = await client.patch(f"/nodes/{node}/", json={"description": "changed"})
+    assert response.status_code == 200
+    new_version = response.json()["version"]
+    assert new_version != "v1.0"
+    response = await client.get(url)
+    assert [m for m in response.json() if m["node_version"] == "v1.0"] == []
+    response = await client.get(
+        url,
+        params={"include_all_revisions": True, "show_inactive": True},
+    )
+    assert {(m["name"], m["node_version"]) for m in response.json()} >= {
+        ("spark_sql__full", "v1.0"),
+        ("spark_sql__snapshot", "v1.0"),
+    }
+
+
+@pytest.mark.asyncio
+async def test_list_node_materializations_query_count(
+    client_with_query_service_example_loader,
+    session,
+    capture_queries: list[str],
+):
+    """
+    Listing materializations should take a couple of queries, regardless of how
+    much the node has hanging off of it.
+    """
+    client = await client_with_query_service_example_loader(["BASIC"])
+    await client.post(
+        "/engines/",
+        json={"name": "spark", "version": "2.4.4", "dialect": "spark"},
+    )
+    node = "basic.transform.country_agg"
+    await _add_materialization(client, node, "full")
+    await _add_materialization(client, node, "snapshot")
+
+    # Ignoring the per-request user and permission lookups
+    auth_tables = ("FROM users", "FROM group_members", "FROM role_assignments")
+    for node_name, expected in ((node, 1), ("basic.source.users", 1)):
+        session.expunge_all()
+        del capture_queries[:]
+        response = await client.get(f"/nodes/{node_name}/materializations/")
+        assert response.status_code == 200
+        queries = [q for q in capture_queries if not any(t in q for t in auth_tables)]
+        assert len(queries) <= expected, "\n".join(q[:150] for q in queries)
+
+
+async def _post_availability(client: AsyncClient, node: str, table: str, **extra):
+    response = await client.post(
+        f"/data/{node}/availability/",
+        json={
+            "catalog": "default",
+            "schema_": "test_schema",
+            "table": table,
+            "valid_through_ts": 20220131,
+            "url": f"http://example.com/{table}",
+            "min_temporal_partition": ["2022", "01", "01"],
+            "max_temporal_partition": ["2022", "01", "31"],
+            **extra,
+        },
+    )
+    assert response.status_code in (200, 201), response.json()
+
+
+async def _new_revision(client: AsyncClient, node: str, description: str) -> str:
+    response = await client.patch(
+        f"/nodes/{node}/?refresh_materialization=true",
+        json={"description": description},
+    )
+    assert response.status_code == 200, response.json()
+    return response.json()["version"]
+
+
+@pytest.mark.asyncio
+async def test_list_node_availability_states_behavior(
+    module__client_with_roads: AsyncClient,
+) -> None:
+    """
+    Pins the whole availability response: every field, ordering across revisions,
+    revisions without availability, and the 404s for missing and deactivated nodes.
+    """
+    client = module__client_with_roads
+    cube = "default.availability_behavior_cube"
+    response = await client.post(
+        "/nodes/cube/",
+        json={
+            "metrics": ["default.num_repair_orders"],
+            "dimensions": ["default.hard_hat.country"],
+            "description": "Cube for pinning availability behavior",
+            "mode": "published",
+            "name": cube,
+        },
+    )
+    assert response.status_code == 201
+    v1 = response.json()["version"]
+
+    # No availability yet
+    response = await client.get(f"/nodes/{cube}/availability/")
+    assert response.status_code == 200
+    assert response.json() == []
+
+    # Availability on the first and third revisions, none on the second
+    await _post_availability(
+        client,
+        cube,
+        "behavior_t1",
+        categorical_partitions=["country"],
+        temporal_partitions=["date"],
+        links={"dashboard": "http://dashboard.example.com"},
+        partitions=[
+            {
+                "value": ["US"],
+                "min_temporal_partition": ["2022", "01", "01"],
+                "max_temporal_partition": ["2022", "01", "15"],
+                "valid_through_ts": 20220115,
+            },
+        ],
+        total_size_bytes=1024,
+        total_row_count=10,
+        total_partitions=3,
+        ttl_days=30,
+    )
+    v2 = await _new_revision(client, cube, "second")
+    v3 = await _new_revision(client, cube, "third")
+    await _post_availability(client, cube, "behavior_t3")
+    assert len({v1, v2, v3}) == 3
+
+    response = await client.get(f"/nodes/{cube}/availability/")
+    assert response.status_code == 200
+    states = response.json()
+    assert [s["node_version"] for s in states] == [v1, v3]
+    assert [s["table"] for s in states] == ["behavior_t1", "behavior_t3"]
+    assert len({s["node_revision_id"] for s in states}) == 2
+    assert len({s["id"] for s in states}) == 2
+
+    expected_keys = {
+        "id",
+        "catalog",
+        "schema_",
+        "table",
+        "valid_through_ts",
+        "url",
+        "links",
+        "categorical_partitions",
+        "temporal_partitions",
+        "min_temporal_partition",
+        "max_temporal_partition",
+        "partitions",
+        "updated_at",
+        "node_revision_id",
+        "node_version",
+        "total_size_bytes",
+        "total_row_count",
+        "total_partitions",
+        "ttl_days",
+    }
+    first, third = states
+    assert set(first) == expected_keys == set(third)
+    assert {
+        k: v
+        for k, v in first.items()
+        if k not in ("id", "updated_at", "node_revision_id")
+    } == {
+        "catalog": "default",
+        "schema_": "test_schema",
+        "table": "behavior_t1",
+        "valid_through_ts": 20220131,
+        "url": "http://example.com/behavior_t1",
+        "links": {"dashboard": "http://dashboard.example.com"},
+        "categorical_partitions": ["country"],
+        "temporal_partitions": ["date"],
+        "min_temporal_partition": ["2022", "01", "01"],
+        "max_temporal_partition": ["2022", "01", "31"],
+        "partitions": [
+            {
+                "value": ["US"],
+                "min_temporal_partition": ["2022", "01", "01"],
+                "max_temporal_partition": ["2022", "01", "15"],
+                "valid_through_ts": 20220115,
+            },
+        ],
+        "node_version": v1,
+        "total_size_bytes": 1024,
+        "total_row_count": 10,
+        "total_partitions": 3,
+        "ttl_days": 30,
+    }
+    assert third["total_size_bytes"] is None
+    assert third["ttl_days"] is None
+    assert third["links"] == {}
+    assert third["partitions"] == []
+    assert isinstance(first["updated_at"], str)
+
+    # Missing node
+    response = await client.get("/nodes/default.not_a_node/availability/")
+    assert response.status_code == 404
+    assert "does not exist" in response.json()["message"]
+
+    # Deactivated node
+    response = await client.delete(f"/nodes/{cube}/")
+    assert response.status_code == 200
+    response = await client.get(f"/nodes/{cube}/availability/")
+    assert response.status_code == 404
+    assert "does not exist" in response.json()["message"]
+
+
+@pytest.mark.asyncio
+async def test_list_node_availability_states_query_count(
+    module__client_with_roads: AsyncClient,
+    module__session,
+) -> None:
+    """
+    Listing availability states should be a single statement, however many
+    revisions and relationships the node has.
+    """
+    client = module__client_with_roads
+    cube = "default.availability_query_count_cube"
+    response = await client.post(
+        "/nodes/cube/",
+        json={
+            "metrics": ["default.num_repair_orders"],
+            "dimensions": ["default.hard_hat.country"],
+            "description": "Cube for counting availability queries",
+            "mode": "published",
+            "name": cube,
+        },
+    )
+    assert response.status_code == 201
+    await _post_availability(client, cube, "query_count_t1")
+    await _new_revision(client, cube, "second")
+    await _post_availability(client, cube, "query_count_t2")
+
+    # Ignoring the per-request user and permission lookups
+    auth_tables = ("FROM users", "FROM group_members", "FROM role_assignments")
+    module__session.expunge_all()
+    capture_queries: list[str] = []
+
+    def record(_conn, _cursor, statement, *_args):
+        capture_queries.append(statement)
+
+    sync_engine = module__session.bind.sync_engine
+    event.listen(sync_engine, "before_cursor_execute", record)
+    try:
+        response = await client.get(f"/nodes/{cube}/availability/")
+    finally:
+        event.remove(sync_engine, "before_cursor_execute", record)
+    assert response.status_code == 200
+    assert len(response.json()) == 2
+    queries = [q for q in capture_queries if not any(t in q for t in auth_tables)]
+    assert len(queries) <= 1, "\n".join(q[:150] for q in queries)

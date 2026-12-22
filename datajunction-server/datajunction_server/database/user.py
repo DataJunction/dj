@@ -141,7 +141,7 @@ class User(Base):
         secondary="node_owners",
         back_populates="owners",
         overlaps="owned_associations,user",
-        lazy="selectin",
+        lazy="raise",  # owners can own huge numbers of nodes; use selectinload when needed
         viewonly=True,
     )
 

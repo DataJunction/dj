@@ -36,6 +36,7 @@ from datajunction_server.api.graphql.scalars.metricmetadata import (
     MetricMetadata,
     ReaggregateSpec,
 )
+from datajunction_server.api.graphql.sql_planner import PlannedRow
 from datajunction_server.api.graphql.scalars.user import User
 from datajunction_server.api.graphql.utils import extract_fields
 from datajunction_server.construction.build_v3.dimension_refs import (
@@ -221,6 +222,7 @@ class DimensionLink:
     role: str | None
     foreign_keys: JSON
     default_value: JSON | None
+    default_values: JSON | None
 
 
 @strawberry.type
@@ -373,6 +375,8 @@ class NodeRevision:
         """
         Returns the dimension links for this node revision.
         """
+        if isinstance(self, PlannedRow):
+            return self.dimension_links  # type: ignore[return-value]
         # Pre-seed each link's node rev to short-circuit the lazy load.
         for link in self.dimension_links:
             set_committed_value(link, "node_revision", self)
@@ -713,6 +717,8 @@ class NodeRevision:
         """
         Metrics for a cube node
         """
+        if isinstance(root, PlannedRow):
+            return root.cube_metrics  # type: ignore[return-value]
         if root.type != NodeType.CUBE:
             return []
 
@@ -729,8 +735,6 @@ class NodeRevision:
             ordering = _raw_columns_ordering(root._cube_raw_columns)
             stubs: list = [
                 _ScalarOnlyRevision(**metric_scalars[col.name])
-                if col.name in metric_scalars
-                else _ScalarOnlyRevision(name=col.name)
                 for col in root._cube_raw_columns
                 if col.name in metric_names
             ]
@@ -765,6 +769,8 @@ class NodeRevision:
         """
         Dimensions for a cube node
         """
+        if isinstance(root, PlannedRow):
+            return root.cube_dimensions  # type: ignore[return-value]
         if root.type != NodeType.CUBE:
             return []
 
@@ -772,7 +778,7 @@ class NodeRevision:
         # _attach_raw_columns onto separate attributes (the real ``columns``
         # relationship is left untouched).
         if hasattr(root, "_cube_raw_columns") and is_scalar_only(extract_fields(info)):
-            metric_names: set[str] = getattr(root, "_cube_metric_names", set())
+            dimension_names: set[str] = getattr(root, "_cube_dimension_names", set())
             # Ordering derived from the raw columns (ORM ``columns`` not loaded).
             ordering = _raw_columns_ordering(root._cube_raw_columns)
             return sorted(
@@ -786,7 +792,7 @@ class NodeRevision:
                         _dimension_node=None,
                     )
                     for col in root._cube_raw_columns
-                    if col.name not in metric_names
+                    if col.name in dimension_names
                 ],
                 key=lambda x: ordering.get(
                     x.name,

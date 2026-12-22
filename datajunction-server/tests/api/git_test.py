@@ -15,6 +15,7 @@ from http import HTTPStatus
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import pytest_asyncio
 from httpx import AsyncClient
 
 
@@ -4535,16 +4536,16 @@ class TestCopyNodesToNamespace:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["draft", "published"])
 async def test_branch_copy_preserves_invalid_source_status(
     session,
+    mode,
     client_with_service_setup: AsyncClient,
 ):
-    """Branch creation copies INVALID source-node status into the branch.
+    """Invalid drafts stay invalid when copied; invalid published copies fail.
 
-    Before the fix, the copy fast-path unconditionally set status=VALID, so
-    an INVALID source node would silently become VALID in the branch. This
-    test marks a transform as INVALID at the DB layer, branches the parent
-    namespace, and asserts the branched copy stays INVALID.
+    Mark a transform invalid at the DB layer to represent a node invalidated
+    after its creation, then branch the parent namespace.
     """
     from sqlalchemy import select
 
@@ -4574,6 +4575,7 @@ async def test_branch_copy_preserves_invalid_source_status(
         "/nodes/transform/",
         json={
             "name": f"{parent}.t1",
+            "mode": mode,
             "query": f"SELECT id FROM {parent}.src",
         },
     )
@@ -4616,14 +4618,18 @@ async def test_branch_copy_preserves_invalid_source_status(
             f"/namespaces/{parent}/branches",
             json={"branch_name": "feature-copy"},
         )
-    assert response.status_code == HTTPStatus.CREATED, response.json()
-
-    # The copied transform must keep INVALID status.
     copied = (
         await session.execute(select(Node).where(Node.name == f"{branch_full}.t1"))
-    ).scalar_one()
-    await session.refresh(copied, ["current"])
-    assert copied.current.status == NodeStatus.INVALID
+    ).scalar_one_or_none()
+    if mode == "published":
+        assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY, response.json()
+        assert "Cannot publish invalid nodes" in response.text
+        assert copied is None
+    else:
+        assert response.status_code == HTTPStatus.CREATED, response.json()
+        assert copied is not None
+        await session.refresh(copied, ["current"])
+        assert copied.current.status == NodeStatus.INVALID
 
     # Sanity-check the source node is still untouched.
     src_after = (
@@ -4841,6 +4847,11 @@ async def test_branch_copy_validates_all_specs_match(
         copied_node = await Node.get_by_name(session, copied_name, options=options)
         assert copied_node is not None, f"Copied node {copied_name} not found"
         copied_spec = await copied_node.to_spec(session)
+        if node_type == "metric":
+            # Exclusion from YAML must not discard the in-memory copy metadata.
+            assert "columns" not in original_spec.model_dump()
+            assert copied_spec.columns
+            assert copied_node.current.status == "valid"
 
         # Compare specs with namespace transformation
         _assert_specs_equivalent(
@@ -5548,6 +5559,25 @@ class TestGitSyncEdgeCases:
 
 class TestSyncFromGit:
     """Tests for sync-from-git endpoint (DJ-pull model)."""
+
+    @pytest_asyncio.fixture
+    async def raw_dates_source(self, client_with_service_setup: AsyncClient):
+        """Source relation for the date dimensions used in hierarchy sync tests."""
+        response = await client_with_service_setup.post(
+            "/nodes/source/",
+            json={
+                "name": "default.raw_dates",
+                "catalog": "default",
+                "schema_": "test",
+                "table": "raw_dates",
+                "columns": [
+                    {"name": "date_id", "type": "int"},
+                    {"name": "month_id", "type": "int"},
+                    {"name": "year_id", "type": "int"},
+                ],
+            },
+        )
+        assert response.status_code == HTTPStatus.OK, response.text
 
     @pytest.mark.asyncio
     async def test_sync_from_git_success(
@@ -6415,6 +6445,7 @@ columns:
             assert data["source"]["commit_author_email"] is None
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("raw_dates_source")
     async def test_sync_from_git_hierarchy_only_push_applies_hierarchies(
         self,
         client_with_service_setup: AsyncClient,
@@ -6437,6 +6468,7 @@ columns:
 name: ${prefix}dim_date
 node_type: dimension
 query: "SELECT date_id, month_id FROM default.raw_dates"
+primary_key: [date_id]
 """
         # First push: create the dimension node
         first_tarball = create_mock_tarball({"dim_date.yaml": dim_date_yaml})
@@ -6493,6 +6525,7 @@ levels:
         assert len(data["levels"]) == 2
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("raw_dates_source")
     async def test_sync_from_git_hierarchy_with_single_level_rejected(
         self,
         client_with_service_setup: AsyncClient,
@@ -6521,6 +6554,7 @@ levels:
 name: ${prefix}dim_date
 node_type: dimension
 query: "SELECT date_id FROM default.raw_dates"
+primary_key: [date_id]
 """
         tarball = create_mock_tarball(
             {
@@ -6549,6 +6583,7 @@ query: "SELECT date_id FROM default.raw_dates"
         assert hier_response.status_code == HTTPStatus.NOT_FOUND
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("raw_dates_source")
     async def test_sync_from_git_hierarchies_in_subdirectory_are_loaded(
         self,
         client_with_service_setup: AsyncClient,
@@ -6569,6 +6604,7 @@ query: "SELECT date_id FROM default.raw_dates"
 name: ${prefix}dim_date
 node_type: dimension
 query: "SELECT date_id, month_id, year_id FROM default.raw_dates"
+primary_key: [date_id]
 """
         hierarchy_yaml = """
 type: hierarchy
@@ -6614,6 +6650,7 @@ levels:
         assert hier_response.json()["name"] == "nested_hier_ns.nested_date_hierarchy"
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("raw_dates_source")
     async def test_sync_from_git_hierarchy_update_replaces_levels(
         self,
         client_with_service_setup: AsyncClient,
@@ -6632,6 +6669,7 @@ levels:
 name: ${prefix}dim_date
 node_type: dimension
 query: "SELECT date_id, month_id FROM default.raw_dates"
+primary_key: [date_id]
 """
         v1_hierarchy_yaml = """
 type: hierarchy
@@ -6694,6 +6732,7 @@ levels:
 name: ${prefix}dim_date
 node_type: dimension
 query: "SELECT date_id, month_id, year_id FROM default.raw_dates"
+primary_key: [date_id]
 """
         second_tarball = create_mock_tarball(
             {
@@ -6767,6 +6806,7 @@ levels:
         assert len(data["levels"]) == 3
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("raw_dates_source")
     async def test_sync_from_git_hierarchy_files_not_treated_as_nodes(
         self,
         client_with_service_setup: AsyncClient,
@@ -6786,6 +6826,7 @@ levels:
 name: ${prefix}dim_date
 node_type: dimension
 query: "SELECT date_id, month_id FROM default.raw_dates"
+primary_key: [date_id]
 """
         # Hierarchy YAML has type: hierarchy — routed to hierarchy path, not node path
         hierarchy_yaml = """
@@ -6830,6 +6871,7 @@ levels:
         assert hier_response.status_code == HTTPStatus.OK
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("raw_dates_source")
     async def test_sync_from_git_invalid_hierarchy_preserves_existing(
         self,
         client_with_service_setup: AsyncClient,
@@ -6851,6 +6893,7 @@ levels:
 name: ${prefix}dim_date
 node_type: dimension
 query: "SELECT date_id, month_id FROM default.raw_dates"
+primary_key: [date_id]
 """
         valid_hierarchy_yaml = """
 type: hierarchy
@@ -6927,6 +6970,7 @@ levels:
         assert survive_response.status_code == HTTPStatus.OK
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("raw_dates_source")
     async def test_sync_from_git_node_type_hierarchy_routed_to_nodes(
         self,
         client_with_service_setup: AsyncClient,
@@ -6950,6 +6994,7 @@ name: ${prefix}dim_with_type
 node_type: dimension
 type: hierarchy
 query: "SELECT date_id FROM default.raw_dates"
+primary_key: [date_id]
 """
         tarball = create_mock_tarball({"dim_with_type.yaml": ambiguous_yaml})
         with patch("datajunction_server.api.git_sync.GitHubService") as mock_cls:

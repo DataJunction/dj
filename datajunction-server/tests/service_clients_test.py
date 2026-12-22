@@ -367,6 +367,7 @@ class TestQueryServiceClient:
                 "engine_version": "15.2",
                 "submitted_query": "SELECT 1",
                 "async_": False,
+                "druid_cluster": None,
             },
         )
 

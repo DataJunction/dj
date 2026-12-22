@@ -44,6 +44,8 @@ class QueryCreate(BaseQuery):
     catalog_name: str
     submitted_query: str
     async_: bool = False
+    # Druid cluster the cube was materialized to; unset for other engines.
+    druid_cluster: str | None = None
     # Execution metadata for direct clients; never send the URI to DJQS.
     engine_uri: str | None = Field(default=None, exclude=True, repr=False)
 

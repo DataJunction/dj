@@ -81,7 +81,7 @@ from datajunction_server.construction.build_v3.utils import (
     make_column_ref,
     make_name,
 )
-from datajunction_server.construction.utils import dimension_link_default_literal
+from datajunction_server.construction.utils import dimension_link_default_for_column
 from datajunction_server.database.node import Node
 from datajunction_server.errors import DJInvalidInputException
 from datajunction_server.internal.scan_estimation import calculate_scan_estimate
@@ -341,6 +341,7 @@ def _add_table_prefixes_to_filter(
     main_alias: str,
     dim_aliases: dict[tuple[str, str | None], str],
     parent_node: Node,
+    ctx: BuildContext | None = None,
 ) -> None:
     """
     Add table prefixes to column references in a filter AST.
@@ -358,6 +359,7 @@ def _add_table_prefixes_to_filter(
     """
     # Build a map from column alias to table alias
     col_to_table: dict[str, str] = {}
+    col_defaults: dict[str, ast.Expression] = {}
 
     for resolved_dim in resolved_dimensions:
         # Get the column name to use (parent's FK for local dimension refs, else dimension's column)
@@ -370,6 +372,11 @@ def _add_table_prefixes_to_filter(
         # first matching intermediate node for multi-hop join paths.
         table_alias = get_dimension_table_alias(resolved_dim, main_alias, dim_aliases)
         col_to_table[col_alias] = table_alias
+        # A filter compares what the query shows, so a column that shows a
+        # default is read through the same default.
+        default_literal = dimension_default_literal(resolved_dim, ctx)
+        if default_literal is not None:
+            col_defaults[col_alias] = default_literal
 
     def add_prefixes(node: ast.Expression) -> None:
         """Recursively add table prefixes to columns."""
@@ -391,6 +398,14 @@ def _add_table_prefixes_to_filter(
                 else:
                     # Default to main table for unknown columns (local fact columns)
                     node.name = ast.Name(col_name, namespace=ast.Name(main_alias))
+                if col_name in col_defaults:
+                    node.swap(
+                        ast.Function(
+                            ast.Name("COALESCE"),
+                            args=[deepcopy(node), deepcopy(col_defaults[col_name])],
+                        ),
+                    )
+                    return
 
         # Recursively process children
         for child in node.children:
@@ -625,6 +640,7 @@ def build_outer_where(
     dim_aliases: dict[tuple[str, str | None], str],
     parent_node: Node,
     nodes: dict[str, Node] | None = None,
+    ctx: BuildContext | None = None,
 ) -> ast.Expression | None:
     """Parse user filters and resolve column references for the outer WHERE clause.
 
@@ -653,6 +669,7 @@ def build_outer_where(
             main_alias,
             dim_aliases,
             parent_node,
+            ctx,
         )
     return where_clause
 
@@ -1007,6 +1024,61 @@ def _coalesce_partner_for_full_skipped_fk(
     return None
 
 
+def dimension_default_literal(
+    resolved_dim: ResolvedDimension,
+    ctx: BuildContext | None,
+) -> ast.Expression | None:
+    """The literal a dimension's link substitutes for a missing value, if any."""
+    # A requested key can be read off the fact's own foreign key, which skips
+    # the join but leaves the link to take the default from.
+    link_path = resolved_dim.join_path or resolved_dim.pre_skip_join_path
+    if not (link_path and link_path.links):
+        return None
+    last_link = link_path.links[-1]
+    column_type = None
+    if ctx and resolved_dim.node_name in ctx.nodes:
+        column_type = get_column_type(
+            ctx.nodes[resolved_dim.node_name],
+            resolved_dim.column_name,
+        )
+    return dimension_link_default_for_column(
+        last_link.default_value,
+        last_link.default_values,
+        column_type,
+    )
+
+
+def defaulted_dimension_refs(
+    resolved_dimensions: list[ResolvedDimension],
+    ctx: BuildContext,
+) -> set[str]:
+    """Requested dimension refs whose link substitutes a default."""
+    return {
+        resolved_dim.original_ref
+        for resolved_dim in resolved_dimensions
+        if dimension_default_literal(resolved_dim, ctx) is not None
+    }
+
+
+def without_defaulted_filters(
+    filters: list[str],
+    defaulted_refs: set[str],
+) -> list[str]:
+    """Filters that read no dimension showing a default."""
+    if not defaulted_refs:
+        return filters
+    from datajunction_server.construction.build_v3.cte import _filter_dim_refs
+
+    return [
+        filter_str
+        for filter_str in filters
+        if not any(
+            ref in defaulted_refs or ref.split("[")[0] in defaulted_refs
+            for ref in _filter_dim_refs(parse_filter(filter_str))
+        )
+    ]
+
+
 def build_dimension_col_expr(
     resolved_dim: ResolvedDimension,
     main_alias: str,
@@ -1028,28 +1100,7 @@ def build_dimension_col_expr(
     table_alias = get_dimension_table_alias(resolved_dim, main_alias, dim_aliases)
     col_ref = make_column_ref(resolved_dim.column_name, table_alias)
 
-    default_value = None
-    column_type = None
-    if resolved_dim.join_path and resolved_dim.join_path.links:
-        last_link = resolved_dim.join_path.links[-1]
-        default_value = last_link.default_value
-        if ctx and resolved_dim.node_name in ctx.nodes:
-            column_type = get_column_type(
-                ctx.nodes[resolved_dim.node_name],
-                resolved_dim.column_name,
-            )
-
-    if default_value is not None:
-        coalesce_func = ast.Function(
-            ast.Name("COALESCE"),
-            args=[
-                col_ref,
-                dimension_link_default_literal(default_value, column_type),
-            ],
-        )
-        col_expr = coalesce_func.set_alias(ast.Name(clean_alias))
-        col_expr.set_as(True)
-        return col_expr
+    default_literal = dimension_default_literal(resolved_dim, ctx)
 
     # Full-skip + co-joined-dim COALESCE.  When the FK was substituted
     # in via full-skip but a sibling dim shares the same alignment,
@@ -1062,6 +1113,10 @@ def build_dimension_col_expr(
         dim_aliases,
         parent_node_name,
     )
+    # The default wraps the sibling fallback, so GROUP BY can use the fallback
+    # alone and still cover everything the SELECT reads.
+    if default_literal is not None:
+        expr = ast.Function(ast.Name("COALESCE"), args=[expr, default_literal])
     if expr is not col_ref:
         aliased = expr.set_alias(ast.Name(clean_alias))
         aliased.set_as(True)
@@ -1096,6 +1151,7 @@ def _build_group_by(
     grain_expressions: list[ast.Expression],
     filter_dimensions: set[str],
     parent_node_name: str | None = None,
+    ctx: BuildContext | None = None,
 ) -> tuple[list[ast.Expression], dict[str, int]]:
     """Build the GROUP BY clause from dimensions and grain columns.
 
@@ -1116,15 +1172,22 @@ def _build_group_by(
         dimension_positions[resolved_dim.original_ref] = len(group_by)
         table_alias = get_dimension_table_alias(resolved_dim, main_alias, dim_aliases)
         col_ref = make_column_ref(resolved_dim.column_name, table_alias)
-        group_by.append(
-            _maybe_coalesce_with_sibling(
-                col_ref,
-                resolved_dim,
-                resolved_dimensions,
-                dim_aliases,
-                parent_node_name,
-            ),
+        group_expr = _maybe_coalesce_with_sibling(
+            col_ref,
+            resolved_dim,
+            resolved_dimensions,
+            dim_aliases,
+            parent_node_name,
         )
+        # Group by the value the SELECT shows, so a missing value and a real
+        # value equal to the default land in one group.
+        default_literal = dimension_default_literal(resolved_dim, ctx)
+        if default_literal is not None:
+            group_expr = ast.Function(
+                ast.Name("COALESCE"),
+                args=[group_expr, default_literal],
+            )
+        group_by.append(group_expr)
 
     grouped_expressions = {str(expression) for expression in group_by}
     for expression in grain_expressions:
@@ -1386,7 +1449,7 @@ def build_select_ast(
     # Add dimension columns to projection. A filter-only dimension stays hidden
     # unless it is also private grain required to collapse a reaggregate metric.
     internal_dimension_aliases = internal_dimension_aliases or {}
-    effective_filter_dimensions = ctx.filter_dimensions - set(
+    effective_filter_dimensions = ctx.input_dimensions - set(
         internal_dimension_aliases,
     )
 
@@ -1560,6 +1623,7 @@ def build_select_ast(
         grain_expressions,
         effective_filter_dimensions,
         parent_node_name=parent_node.name,
+        ctx=ctx,
     )
 
     # Collect all nodes that need CTEs.
@@ -1644,7 +1708,15 @@ def build_select_ast(
             dim_aliases,
             parent_node,
             nodes=ctx.nodes,
+            ctx=ctx,
         )
+
+    # A filter on a column that shows a default stays above the join, where the
+    # default is applied; below it, the rows the default fills in are lost.
+    pushdown_filters = without_defaulted_filters(
+        all_filters,
+        defaulted_dimension_refs(resolved_dimensions, ctx),
+    )
 
     # Build CTEs for all non-source nodes. Requested dimension filters and their
     # resolution map are passed through so each CTE can independently decide
@@ -1654,12 +1726,12 @@ def build_select_ast(
         nodes_for_ctes,
         injected_filters=injected_cte_filters or None,
         pushdown=PushdownFilters(
-            filters=all_filters,
+            filters=pushdown_filters,
             column_aliases=filter_column_aliases,
             outer_only_refs=pushdown_outer_only_refs,
             shared_read_nodes=_nodes_joined_more_than_once(dim_aliases),
         )
-        if all_filters
+        if pushdown_filters
         else None,
     )
     # Surface all CTE-consumed filters so the metrics layer's outer WHERE
@@ -1705,6 +1777,7 @@ def build_select_ast(
                 dim_aliases,
                 parent_node,
                 nodes=ctx.nodes,
+                ctx=ctx,
             )
             if remaining
             else None
@@ -2094,6 +2167,7 @@ def build_grain_group_from_preagg(
     dimension_group_by_positions: dict[str, int] = {}
     # Dimension ref -> (column, table alias) backing it, for the filter pushdown.
     ref_columns: dict[str, tuple[str, str | None]] = {}
+    joined_defaults: dict[tuple[str, str], ast.Expression] = {}
     for dim in resolved_dimensions:
         # Output name, via the alias registry so it matches what the source-built
         # path emits -- the metrics layer references grain columns by that alias.
@@ -2118,10 +2192,19 @@ def build_grain_group_from_preagg(
                     cast(str, scan_alias),
                     dim_aliases,
                     output_alias,
+                    ctx=ctx,
                 ),
             )
-            group_by.append(make_column_ref(dim.column_name, dim_table))
+            group_col: ast.Expression = make_column_ref(dim.column_name, dim_table)
             ref_columns[dim.original_ref] = (dim.column_name, dim_table)
+            default_literal = dimension_default_literal(dim, ctx)
+            if default_literal is not None:
+                joined_defaults[(dim.column_name, dim_table)] = default_literal
+                group_col = ast.Function(
+                    ast.Name("COALESCE"),
+                    args=[group_col, deepcopy(default_literal)],
+                )
+            group_by.append(group_col)
         else:
             # Physical column read from the table, remapped via dimension_columns
             # if present. Independent of the output alias above.
@@ -2280,12 +2363,12 @@ def build_grain_group_from_preagg(
     # Projected-dimension filters are left to the outer query. Guarded on
     # filter_dimensions: when empty -- the common case -- nothing can qualify and
     # the ANTLR parse below would be wasted.
-    if ctx.filter_dimensions:
+    if ctx.input_dimensions:
         for filter_str in ctx.dimension_filters or []:
             filter_ast = parse_filter(filter_str)
             if not references_filter_only_dimension(
                 filter_ast,
-                ctx.filter_dimensions,
+                ctx.input_dimensions,
             ):
                 continue
             # Qualified per reference: a joined attribute can share a name with
@@ -2302,6 +2385,18 @@ def build_grain_group_from_preagg(
                 },
                 cte_alias=None,
             )
+            # A joined attribute is compared through its default, as in the
+            # source-built query.
+            for column in list(filter_ast.find_all(ast.Column)):
+                name = column.name
+                key = (name.name, name.namespace.name if name.namespace else "")
+                if key in joined_defaults:
+                    column.swap(
+                        ast.Function(
+                            ast.Name("COALESCE"),
+                            args=[deepcopy(column), deepcopy(joined_defaults[key])],
+                        ),
+                    )
             # ANDed straight into the WHERE rather than pushed onto a joined
             # dimension's side of its LEFT JOIN: excluding the fact rows that
             # don't match is the whole point of the predicate, and it matches
@@ -2627,7 +2722,7 @@ def build_grain_group_sql(
             if resolved_dim.original_ref not in effective_output_dimension_refs:
                 continue
             # Skip filter-only dimensions from grain
-            if resolved_dim.original_ref in ctx.filter_dimensions:
+            if resolved_dim.original_ref in ctx.input_dimensions:
                 continue
             alias = (
                 ctx.alias_registry.get_alias(resolved_dim.original_ref)
@@ -2687,6 +2782,8 @@ def process_metric_group(
     Returns:
         List of GrainGroupSQL, one per aggregability level
     """
+    if metric_group.filters is not None:
+        ctx = ctx.for_filters(metric_group.filters)
     parent_node = metric_group.parent_node
 
     # Count components per metric to determine naming strategy
@@ -2699,18 +2796,17 @@ def process_metric_group(
     # reaggregate metric's private protected-dimension grain.
     resolution_dimensions = list(ctx.dimensions)
     dimensions_already_present = set(resolution_dimensions)
-    output_dimensions = [
-        dimension
-        for dimension in resolution_dimensions
-        if dimension not in ctx.filter_dimensions
-    ]
+    output_dimensions = ctx.output_dimensions
     output_dimension_refs = set(output_dimensions)
     grain_groups = analyze_grain_groups(metric_group, output_dimensions)
 
     # Merge compatible grain groups from same parent into single CTEs
     # This optimization reduces duplicate JOINs by outputting raw values
     # at finest grain, with aggregations applied in final SELECT
-    grain_groups = merge_grain_groups(grain_groups)
+    # Independent row scopes cannot share the raw-row merge optimization:
+    # rows retained in one scope can fan out aggregates in another.
+    if len({group.filters for group in ctx.metric_groups}) <= 1:
+        grain_groups = merge_grain_groups(grain_groups)
 
     # Build SQL for each grain group. Fan-out risk is flagged inside
     # build_grain_group_sql, where the full set of emitted join paths is known.
@@ -2741,6 +2837,11 @@ def process_metric_group(
             )
         finally:
             ctx.dimensions = original_dimensions
+        grain_group_sql.metrics = [
+            metric_group.metric_aliases.get(name, name)
+            for name in grain_group_sql.metrics
+        ]
+        grain_group_sql.filters = metric_group.filters
         grain_group_sqls.append(grain_group_sql)
     return grain_group_sqls
 
@@ -2778,82 +2879,6 @@ def build_window_metric_grain_groups(
     if not window_metric_grains:
         return []  # pragma: no cover
 
-    # First, determine the parent fact for each window metric
-    # This is based on which grain group the base metric(s) belong to
-    def find_grain_group_parent(metric_name: str, visited: set[str]) -> set[str]:
-        """
-        Recursively find the grain group parent(s) for a metric.
-
-        For base metrics: returns the grain group parent directly
-        For derived metrics: traces through to find the underlying base metrics
-
-        Returns set of grain group parent names (e.g., {"thumb_rating"})
-        """
-        if metric_name in visited:
-            return set()  # pragma: no cover
-        visited.add(metric_name)
-
-        # Check if this metric is directly in a grain group
-        for gg in existing_grain_groups:
-            if metric_name in gg.metrics:
-                return {gg.parent_name}
-
-        # Not in a grain group - might be a derived metric
-        # Check parent_map for dependencies
-        parent_names = ctx.parent_map.get(metric_name, [])
-        grain_group_parents: set[str] = set()
-        for parent_name in parent_names:
-            metric_parent = ctx.nodes.get(parent_name)
-            if (  # pragma: no branch
-                metric_parent and metric_parent.type.value == "metric"
-            ):
-                # Recursively find grain group parents
-                grain_group_parents.update(
-                    find_grain_group_parent(parent_name, visited),
-                )
-
-        return grain_group_parents
-
-    def find_parent_for_window_metric(
-        metric_name: str,
-    ) -> tuple[str | None, set[str]]:
-        """
-        Find the parent fact name and base metrics for a window metric.
-
-        Returns:
-            Tuple of (parent_name, base_metrics_set)
-            parent_name is None if base metrics span multiple facts (cross-fact)
-        """
-        decomposed = decomposed_metrics.get(metric_name)
-        if not decomposed or not isinstance(decomposed, DecomposedMetricInfo):
-            return None, set()  # pragma: no cover
-
-        base_metrics: set[str] = set()
-
-        # Find parent metrics from parent_map
-        metric_parent_names = ctx.parent_map.get(metric_name, [])
-        for parent_name in metric_parent_names:
-            metric_parent = ctx.nodes.get(parent_name)
-            if (
-                metric_parent and metric_parent.type.value == "metric"
-            ):  # pragma: no branch
-                base_metrics.add(parent_name)
-
-        # Trace through to find the grain group parents (handles derived metrics)
-        all_grain_group_parents: set[str] = set()
-        for base_metric in base_metrics:
-            all_grain_group_parents.update(
-                find_grain_group_parent(base_metric, set()),
-            )
-
-        if len(all_grain_group_parents) == 1:
-            return next(iter(all_grain_group_parents)), base_metrics
-        elif len(all_grain_group_parents) > 1:
-            # Cross-fact window metric
-            return None, base_metrics
-        else:
-            return None, base_metrics  # pragma: no cover
-
     def find_base_metrics_for_window_parent(
         metric_name: str,
         visited: set[str],
@@ -2881,33 +2906,34 @@ def build_window_metric_grain_groups(
                 )
         return grain_group_metrics
 
-    # Group window metrics by (ORDER BY grain, parent fact)
-    # This ensures window metrics from different facts are processed separately
-    # Key: (frozenset of grain cols, parent_name or "cross_fact")
-    grain_parent_to_metrics: dict[tuple[frozenset[str], str], list[str]] = {}
-    grain_parent_to_base_metrics: dict[tuple[frozenset[str], str], set[str]] = {}
+    # A window reads particular scan groups, not just a fact name. This also
+    # distinguishes different row scopes and aggregation grains on one fact.
+    grain_scan_to_metrics: dict[tuple[frozenset[str], tuple[int, ...]], list[str]] = {}
+    grain_scan_to_base_metrics: dict[
+        tuple[frozenset[str], tuple[int, ...]],
+        set[str],
+    ] = {}
 
     for metric_name, grains in window_metric_grains.items():
-        grain_key = frozenset(grains)
-        parent_name, base_metrics = find_parent_for_window_metric(metric_name)
-        # Use "cross_fact" as a marker for cross-fact window metrics
-        parent_key = parent_name if parent_name else "cross_fact"
-        component_metrics = set()
-        for base_metric in base_metrics:
-            component_metrics.update(
-                find_base_metrics_for_window_parent(base_metric, set()),
-            )
-
-        group_key = (grain_key, parent_key)
-        if group_key not in grain_parent_to_metrics:
-            grain_parent_to_metrics[group_key] = []
-            grain_parent_to_base_metrics[group_key] = set()
-        grain_parent_to_metrics[group_key].append(metric_name)
-        grain_parent_to_base_metrics[group_key].update(component_metrics)
+        component_metrics: set[str] = set()
+        for parent in ctx.parent_map.get(metric_name, []):
+            node = ctx.nodes.get(parent)
+            if node and node.type == NodeType.METRIC:
+                component_metrics.update(
+                    find_base_metrics_for_window_parent(parent, set()),
+                )
+        scan_ids = tuple(
+            index
+            for index, group in enumerate(existing_grain_groups)
+            if component_metrics.intersection(group.metrics)
+        )
+        key = (frozenset(grains), scan_ids)
+        grain_scan_to_metrics.setdefault(key, []).append(metric_name)
+        grain_scan_to_base_metrics.setdefault(key, set()).update(component_metrics)
 
     additional_grain_groups: list[GrainGroupSQL] = []
 
-    for (grain_cols, parent_key), metric_names in grain_parent_to_metrics.items():
+    for (grain_cols, scan_ids), metric_names in grain_scan_to_metrics.items():
         # Build dimension node mapping for this grain
         # grain_cols contains full refs like "v3.date.week" or "v3.date.week[order]"
         grain_dim_nodes: set[str] = set()
@@ -2920,7 +2946,7 @@ def build_window_metric_grain_groups(
             grain_col_names.add(col_name)
 
         # Get the base metrics needed for this group
-        base_metrics_needed = grain_parent_to_base_metrics[(grain_cols, parent_key)]
+        base_metrics_needed = grain_scan_to_base_metrics[(grain_cols, scan_ids)]
 
         if not base_metrics_needed:
             continue  # pragma: no cover
@@ -2930,7 +2956,15 @@ def build_window_metric_grain_groups(
         components_for_grain: list[tuple[Node, MetricComponent]] = []
         parent_node: Node | None = None
         component_aggregabilities: dict[str, Aggregability] = {}
-        is_cross_fact = parent_key == "cross_fact"
+        source_groups = [existing_grain_groups[index] for index in scan_ids]
+        is_cross_fact = len(source_groups) > 1
+        scan_ctx = (
+            ctx.for_filters(source_groups[0].filters)
+            if source_groups
+            and source_groups[0].filters is not None
+            and not is_cross_fact
+            else ctx
+        )
 
         for gg in existing_grain_groups:
             for base_metric_name in base_metrics_needed:
@@ -2959,7 +2993,7 @@ def build_window_metric_grain_groups(
         # Exclude all dimensions from the same dimension node as the ORDER BY columns
         # (except the ORDER BY columns themselves)
         filtered_dimensions: list[str] = []
-        for dim_ref in ctx.dimensions:
+        for dim_ref in scan_ctx.dimensions:
             clean_ref = strip_role_suffix(dim_ref)
             dim_node = extract_dimension_node(clean_ref)
             col_name = clean_ref.rsplit(SEPARATOR, 1)[-1]
@@ -2974,18 +3008,18 @@ def build_window_metric_grain_groups(
 
         # Skip creating a window grain group if the grain matches the user-requested grain
         # In this case, the window function can be applied directly to base_metrics
-        if set(filtered_dimensions) == set(ctx.dimensions):
+        if set(filtered_dimensions) == set(scan_ctx.dimensions):
             continue
 
         # Save original dimensions and temporarily set filtered dimensions
         # We can't deepcopy ctx because it contains AsyncSession
-        original_dimensions = ctx.dimensions
-        ctx.dimensions = filtered_dimensions
-        ctx.alias_registry = AliasRegistry()
-        ctx._table_alias_counter = 0
+        original_dimensions = scan_ctx.dimensions
+        scan_ctx.dimensions = filtered_dimensions
+        scan_ctx.alias_registry = AliasRegistry()
+        scan_ctx._table_alias_counter = 0
 
         # Resolve dimensions for this grain
-        resolved_dimensions = resolve_dimensions(ctx, parent_node)
+        resolved_dimensions = resolve_dimensions(scan_ctx, parent_node)
 
         # Create GrainGroup for the window metrics
         # Use FULL aggregability since we're aggregating to a specific grain
@@ -3009,14 +3043,14 @@ def build_window_metric_grain_groups(
                 components_per_metric[metric_name] = len(base_decomposed.components)
 
         grain_group_sql = build_grain_group_sql(
-            ctx,
+            scan_ctx,
             grain_group,
             resolved_dimensions,
             components_per_metric,
         )
 
         # Restore original dimensions
-        ctx.dimensions = original_dimensions
+        scan_ctx.dimensions = original_dimensions
 
         # Tag this grain group with the window metrics it serves
         # This helps metrics SQL identify which grain group to use
@@ -3029,8 +3063,7 @@ def build_window_metric_grain_groups(
         grain_group_sql.window_order_by_dim = (
             next(iter(grain_cols)) if grain_cols else None
         )
-        # Mark if this is a cross-fact window group (needs base_metrics as source)
-        grain_group_sql.is_cross_fact_window = is_cross_fact
+        grain_group_sql.source_group_indices = scan_ids
 
         additional_grain_groups.append(grain_group_sql)
 

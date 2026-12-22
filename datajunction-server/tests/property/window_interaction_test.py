@@ -7,11 +7,24 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from tests.property.budget import examples
-from tests.property.graph import assert_same_results, build_graph, create_metric, post
+from tests.property.graph import (
+    assert_same_results,
+    create_metric,
+    post,
+    shared_graph,
+)
 from tests.property.interaction_graph import link, query, source
 from tests.property.interaction_scenarios import time_scenarios
 from tests.property.random_graph_test import fixed
 from tests.property.scenario import values
+
+
+def load_dates(conn, table, days):
+    conn.execute(f'CREATE OR REPLACE TABLE "default".pbt.{table} (day INT)')
+    conn.executemany(
+        f'INSERT INTO "default".pbt.{table} VALUES (?)',
+        [(day,) for day in days],
+    )
 
 
 @pytest.mark.asyncio
@@ -31,6 +44,7 @@ from tests.property.scenario import values
 async def test_partitioned_windows_and_scalar_descendants(
     module__client_with_roads,
     duckdb_conn,
+    graph_cache,
     kind,
     window_role,
     filter_role,
@@ -42,60 +56,76 @@ async def test_partitioned_windows_and_scalar_descendants(
     client, conn = module__client_with_roads, duckdb_conn
     size, rows = case
     scenario = replace(fixed(), fact_rows=rows)
-    graph = await build_graph(client, conn, scenario)
-    table, time_src, time_dim = (
-        graph.fact_table + "_dates",
-        graph.prefix + "dates_src",
-        graph.prefix + "dates",
-    )
-    conn.execute(f'CREATE TABLE "default".pbt.{table} (day INT)')
-    conn.executemany(
-        f'INSERT INTO "default".pbt.{table} VALUES (?)',
-        [(day,) for day in range(size)],
-    )
-    await source(client, time_src, table, [("day", "int")])
-    await post(
+
+    async def create_nodes(graph):
+        time_src, time_dim = graph.prefix + "dates_src", graph.prefix + "dates"
+        await source(client, time_src, graph.fact_table + "_dates", [("day", "int")])
+        await post(
+            client,
+            "/nodes/dimension/",
+            {
+                "name": time_dim,
+                "query": f"SELECT day FROM {time_src}",
+                "primary_key": ["day"],
+                "mode": "published",
+            },
+        )
+        await link(
+            client,
+            graph.fact,
+            time_dim,
+            f"{graph.fact}.y = {time_dim}.day",
+            join_type="left",
+            role="time" if window_role else None,
+        )
+        day, partition = f"{time_dim}.day{window_role}", graph.dimension("label")
+        total = await create_metric(
+            client,
+            graph,
+            "total",
+            f"SELECT SUM(x) FROM {graph.fact}",
+        )
+        over = f"PARTITION BY {partition} ORDER BY {day}"
+        if kind in ("lag", "lead"):
+            expression = f"{kind.upper()}({total}, {extent}) OVER ({over})"
+        elif kind == "share":
+            expression = f"{total} / SUM({total}) OVER (PARTITION BY {partition})"
+        else:
+            expression = f"{kind.upper()}({total}) OVER ({over} ROWS BETWEEN {extent} PRECEDING AND CURRENT ROW)"
+        window = await create_metric(
+            client,
+            graph,
+            "window",
+            f"SELECT {expression}",
+            required_dimensions=[day, partition],
+        )
+        ratio = await create_metric(
+            client,
+            graph,
+            "ratio",
+            f"SELECT {window} / {total}",
+        )
+        nested = await create_metric(
+            client,
+            graph,
+            "nested",
+            f"SELECT ({ratio} + 1) * 2",
+        )
+        return time_dim, total, window, ratio, nested
+
+    # The nodes depend on the window shape, not on the generated rows.
+    key = ("partitioned", kind, window_role, filter_role, extent)
+    graph, (time_dim, total, window, ratio, nested) = await shared_graph(
+        graph_cache,
+        key,
         client,
-        "/nodes/dimension/",
-        {
-            "name": time_dim,
-            "query": f"SELECT day FROM {time_src}",
-            "primary_key": ["day"],
-            "mode": "published",
-        },
+        conn,
+        scenario,
+        create_nodes,
     )
-    await link(
-        client,
-        graph.fact,
-        time_dim,
-        f"{graph.fact}.y = {time_dim}.day",
-        join_type="left",
-        role="time" if window_role else None,
-    )
+    load_dates(conn, graph.fact_table + "_dates", range(size))
     day, partition = f"{time_dim}.day{window_role}", graph.dimension("label")
     filter_day = f"{time_dim}.day{filter_role}"
-    total = await create_metric(
-        client,
-        graph,
-        "total",
-        f"SELECT SUM(x) FROM {graph.fact}",
-    )
-    over = f"PARTITION BY {partition} ORDER BY {day}"
-    if kind in ("lag", "lead"):
-        expression = f"{kind.upper()}({total}, {extent}) OVER ({over})"
-    elif kind == "share":
-        expression = f"{total} / SUM({total}) OVER (PARTITION BY {partition})"
-    else:
-        expression = f"{kind.upper()}({total}) OVER ({over} ROWS BETWEEN {extent} PRECEDING AND CURRENT ROW)"
-    window = await create_metric(
-        client,
-        graph,
-        "window",
-        f"SELECT {expression}",
-        required_dimensions=[day, partition],
-    )
-    ratio = await create_metric(client, graph, "ratio", f"SELECT {window} / {total}")
-    nested = await create_metric(client, graph, "nested", f"SELECT ({ratio} + 1) * 2")
     filters = [f"{nested} > {threshold}"] if filtered else []
     # Rolling requests ask for a narrow output range. DJ must read earlier
     # dates and densify gaps before evaluating the window.
@@ -163,6 +193,7 @@ async def test_partitioned_windows_and_scalar_descendants(
 async def test_rolling_window_expands_only_its_resolved_date_role(
     module__client_with_roads,
     duckdb_conn,
+    graph_cache,
     kind,
     role,
     rows,
@@ -175,69 +206,76 @@ async def test_rolling_window_expands_only_its_resolved_date_role(
         (other, value, day) if role == "ship" else (day, value, other)
         for day, value, other in rows
     )
-    graph = await build_graph(client, conn, replace(fixed(), fact_rows=fact_rows))
-    fact_source = graph.fact
-    graph.fact = graph.prefix + "orders"
-    # Exercise scan-filter injection into a transform CTE, as in a modeled
-    # fact table, rather than reading the physical source directly.
-    await post(
-        client,
-        "/nodes/transform/",
-        {
-            "name": graph.fact,
-            "query": f"SELECT k, x, y FROM {fact_source}",
-            "mode": "published",
-        },
-    )
-    table, time_src, time_dim = (
-        graph.fact_table + "_dates",
-        graph.prefix + "dates_src",
-        graph.prefix + "dates",
-    )
-    conn.execute(f'CREATE TABLE "default".pbt.{table} (day INT)')
-    conn.executemany(
-        f'INSERT INTO "default".pbt.{table} VALUES (?)',
-        [(d,) for d in range(7)],
-    )
-    await source(client, time_src, table, [("day", "int")])
-    await post(
-        client,
-        "/nodes/dimension/",
-        {
-            "name": time_dim,
-            "query": f"SELECT day FROM {time_src}",
-            "primary_key": ["day"],
-            "mode": "published",
-        },
-    )
-    date_links = [("k", "order"), ("y", "ship")]
-    if role is None:
-        date_links.append(("k", None))
-    for column, link_role in date_links:
-        await link(
+    scenario = replace(fixed(), fact_rows=fact_rows)
+
+    async def create_nodes(graph):
+        fact_source = graph.fact
+        graph.fact = graph.prefix + "orders"
+        # Exercise scan-filter injection into a transform CTE, as in a modeled
+        # fact table, rather than reading the physical source directly.
+        await post(
             client,
-            graph.fact,
-            time_dim,
-            f"{graph.fact}.{column} = {time_dim}.day",
-            join_type="left",
-            role=link_role,
+            "/nodes/transform/",
+            {
+                "name": graph.fact,
+                "query": f"SELECT k, x, y FROM {fact_source}",
+                "mode": "published",
+            },
         )
-    day = f"{time_dim}.day" + (f"[{role}]" if role else "")
+        time_src, time_dim = graph.prefix + "dates_src", graph.prefix + "dates"
+        await source(client, time_src, graph.fact_table + "_dates", [("day", "int")])
+        await post(
+            client,
+            "/nodes/dimension/",
+            {
+                "name": time_dim,
+                "query": f"SELECT day FROM {time_src}",
+                "primary_key": ["day"],
+                "mode": "published",
+            },
+        )
+        date_links = [("k", "order"), ("y", "ship")]
+        if role is None:
+            date_links.append(("k", None))
+        for column, link_role in date_links:
+            await link(
+                client,
+                graph.fact,
+                time_dim,
+                f"{graph.fact}.{column} = {time_dim}.day",
+                join_type="left",
+                role=link_role,
+            )
+        day = f"{time_dim}.day" + (f"[{role}]" if role else "")
+        total = await create_metric(
+            client,
+            graph,
+            "total",
+            f"SELECT SUM(x) FROM {graph.fact}",
+        )
+        window = await create_metric(
+            client,
+            graph,
+            "window",
+            f"SELECT {kind.upper()}({total}) OVER "
+            f"(ORDER BY {day}"
+            f" ROWS BETWEEN {extent} PRECEDING AND CURRENT ROW)",
+            required_dimensions=[day],
+        )
+        return day, total, window
+
+    # The nodes depend on the window shape, not on the generated rows.
+    key = ("rolling", kind, role, extent)
+    graph, (day, total, window) = await shared_graph(
+        graph_cache,
+        key,
+        client,
+        conn,
+        scenario,
+        create_nodes,
+    )
+    load_dates(conn, graph.fact_table + "_dates", range(7))
     filter_day = day
-    total = await create_metric(
-        client,
-        graph,
-        "total",
-        f"SELECT SUM(x) FROM {graph.fact}",
-    )
-    window = await create_metric(
-        client,
-        graph,
-        "window",
-        f"SELECT {kind.upper()}({total}) OVER "
-        f"(ORDER BY {day} ROWS BETWEEN {extent} PRECEDING AND CURRENT ROW)",
-        required_dimensions=[day],
-    )
     totals = [
         sum(v for d, v, _ in rows if d == date and v is not None) for date in range(7)
     ]

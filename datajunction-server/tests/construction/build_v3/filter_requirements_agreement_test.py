@@ -529,6 +529,7 @@ def requirement_specs(prefix: str) -> list[MetricSpec]:
     return [
         MetricSpec(
             name=f"req_{scenario.id.replace('-', '_')}",
+            mode="published" if scenario.can_filter else "draft",
             query=_requirement_query(prefix, scenario.metric),
             required_filters=_requirement(f"{prefix}{scenario.attribute}"),
         )

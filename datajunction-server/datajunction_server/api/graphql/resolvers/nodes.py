@@ -93,6 +93,8 @@ async def _attach_raw_columns(session, nodes):
         sa_select(
             CubeRelationship.cube_id,
             Column.name,
+            DBNodeRevision.name,
+            DBNodeRevision.type,
             DBNodeRevision.id,
             DBNodeRevision.display_name,
             DBNodeRevision.description,
@@ -104,16 +106,16 @@ async def _attach_raw_columns(session, nodes):
         )
         .join(Column, Column.id == CubeRelationship.cube_element_id)
         .join(DBNodeRevision, DBNodeRevision.id == Column.node_revision_id)
-        .where(
-            CubeRelationship.cube_id.in_(rev_ids),
-            DBNodeRevision.type == NodeType.METRIC,
-        ),
+        .where(CubeRelationship.cube_id.in_(rev_ids)),
     )
     metric_names_by_rev: dict[int, set[str]] = {}
+    dimension_names_by_rev: dict[int, set[str]] = {}
     metric_scalars_by_rev: dict[int, dict[str, dict]] = {}
     for (
         cube_id,
         elem_name,
+        node_name,
+        node_type,
         rev_id,
         display_name,
         description,
@@ -123,11 +125,17 @@ async def _attach_raw_columns(session, nodes):
         updated_at,
         custom_metadata,
     ) in metric_result:
-        metric_name = elem_name.replace("_DOT_", ".")
-        metric_names_by_rev.setdefault(cube_id, set()).add(metric_name)
-        metric_scalars_by_rev.setdefault(cube_id, {})[metric_name] = {
+        # Elements are identified by their node, as on the ORM full path; a
+        # metric element's own column name can be stale after a copy.
+        if node_type != NodeType.METRIC:
+            dimension_names_by_rev.setdefault(cube_id, set()).add(
+                f"{node_name}.{elem_name}",
+            )
+            continue
+        metric_names_by_rev.setdefault(cube_id, set()).add(node_name)
+        metric_scalars_by_rev.setdefault(cube_id, {})[node_name] = {
             "id": rev_id,
-            "name": metric_name,
+            "name": node_name,
             "display_name": display_name,
             "description": description,
             "mode": mode,
@@ -148,6 +156,7 @@ async def _attach_raw_columns(session, nodes):
         rev_id = node.current.id
         node.current._cube_raw_columns = cols_by_rev.get(rev_id, [])
         node.current._cube_metric_names = metric_names_by_rev.get(rev_id, set())
+        node.current._cube_dimension_names = dimension_names_by_rev.get(rev_id, set())
         node.current._cube_metric_scalars = metric_scalars_by_rev.get(rev_id, {})
 
 
@@ -237,6 +246,7 @@ async def find_nodes_by(
     search: str | None = None,
     custom_metadata_filters: list[CustomMetadataFilter] | None = None,
     rank_search: bool = True,
+    default_branch_only: bool = False,
 ) -> list[DBNode]:
     """
     Finds nodes based on the search parameters. This function also tries to optimize
@@ -305,6 +315,7 @@ async def find_nodes_by(
             search=search,
             custom_metadata_filters=custom_metadata_filters,
             rank_search=rank_search,
+            default_branch_only=default_branch_only,
         )
 
         # For the scalar-only cube path, fetch column data as raw tuples instead
@@ -342,6 +353,7 @@ async def count_nodes_by(
     orphaned_dimension: bool = False,
     search: str | None = None,
     custom_metadata_filters: list[CustomMetadataFilter] | None = None,
+    default_branch_only: bool = False,
 ) -> int:
     """
     Count nodes that match the same filters as ``find_nodes_by``. Used to
@@ -377,6 +389,7 @@ async def count_nodes_by(
             orphaned_dimension=orphaned_dimension,
             search=search,
             custom_metadata_filters=custom_metadata_filters,
+            default_branch_only=default_branch_only,
         )
 
 

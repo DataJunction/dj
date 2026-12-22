@@ -1,5 +1,6 @@
 """Node validation functions."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from sqlalchemy import and_, or_, select
@@ -55,6 +56,60 @@ from datajunction_server.sql.parsing.backends.antlr4 import (
 )
 from datajunction_server.sql.parsing.backends.exceptions import DJParseException
 from datajunction_server.sql.parsing.types import ListType, MapType, StructType
+
+
+def relational_metric_parent_error(
+    node_name: str,
+    node_type: NodeType,
+    parents: Iterable[tuple[str, NodeType]],
+) -> DJError | None:
+    """Relational nodes cannot use metrics as query inputs."""
+    if node_type not in {NodeType.TRANSFORM, NodeType.DIMENSION}:
+        return None
+    metrics = sorted({name for name, kind in parents if kind == NodeType.METRIC})
+    if not metrics:
+        return None
+    return DJError(
+        code=ErrorCode.INVALID_PARENT,
+        message=(
+            f"{node_type.value.capitalize()} node '{node_name}' cannot read metric nodes: "
+            f"{', '.join(metrics)}. Read from source, transform, or dimension nodes instead."
+        ),
+    )
+
+
+def parent_validation_errors(
+    node_name: str,
+    node_type: NodeType,
+    parents: Iterable[NodeRevision],
+) -> list[DJError]:
+    """Validate resolved parent types and statuses without loading dependencies."""
+    parents = list(parents)
+    errors = []
+    type_error = relational_metric_parent_error(
+        node_name,
+        node_type,
+        ((parent.name, parent.type) for parent in parents),
+    )
+    if type_error:
+        errors.append(type_error)
+
+    # Preserve the existing exemption for invalid source status.
+    invalid_parents = sorted(
+        {
+            parent.name
+            for parent in parents
+            if parent.type != NodeType.SOURCE and parent.status == NodeStatus.INVALID
+        },
+    )
+    if invalid_parents:
+        errors.append(
+            DJError(
+                code=ErrorCode.INVALID_PARENT,
+                message=f"References invalid parent node(s) {', '.join(invalid_parents)}",
+            ),
+        )
+    return errors
 
 
 def invalid_reaggregate_dimension_references(dimensions: list[str]) -> set[str]:
@@ -351,6 +406,17 @@ class NodeValidator:
     errors: list[DJError] = field(default_factory=list)
     updated_columns: list[str] = field(default_factory=list)
 
+    def validate_parents(self, node: NodeRevisionBase | NodeRevision) -> None:
+        """Validate dependency types and statuses after resolving query parents."""
+        errors = parent_validation_errors(
+            node.name,
+            node.type,
+            self.dependencies_map,
+        )
+        self.errors.extend(errors)
+        if errors:
+            self.status = NodeStatus.INVALID
+
     def modified_columns(self, node_revision: NodeRevision) -> set[str]:
         """
         Compared to the provided node revision, returns the modified columns
@@ -556,22 +622,7 @@ async def validate_node_data(
                     ),
                 )
 
-    # Invalid parents will invalidate this node
-    # Note: we include source nodes here because they sometimes appear to be invalid, but
-    # this is a bug that needs to be fixed
-    invalid_parents = {
-        parent.name
-        for parent in node_validator.dependencies_map
-        if parent.type != NodeType.SOURCE and parent.status == NodeStatus.INVALID
-    }
-    if invalid_parents:
-        node_validator.errors.append(
-            DJError(
-                code=ErrorCode.INVALID_PARENT,
-                message=f"References invalid parent node(s) {','.join(invalid_parents)}",
-            ),
-        )
-        node_validator.status = NodeStatus.INVALID
+    node_validator.validate_parents(validated_node)
 
     try:
         column_mapping = {col.name: col for col in validated_node.columns}
@@ -1184,20 +1235,7 @@ async def validate_node_data_v2(
                     ),
                 )
 
-    # --- Step 10: invalid-parent check ---
-    invalid_parents = {
-        parent.name
-        for parent in node_validator.dependencies_map
-        if parent.type != NodeType.SOURCE and parent.status == NodeStatus.INVALID
-    }
-    if invalid_parents:
-        node_validator.errors.append(
-            DJError(
-                code=ErrorCode.INVALID_PARENT,
-                message=f"References invalid parent node(s) {','.join(invalid_parents)}",
-            ),
-        )
-        node_validator.status = NodeStatus.INVALID
+    node_validator.validate_parents(validated_node)
 
     # --- Step 11: required dimensions. Metric-only, like Step 9 -- these
     # fields are always empty for other node types, so skip the DB round

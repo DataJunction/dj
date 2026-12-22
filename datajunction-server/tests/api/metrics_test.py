@@ -1720,6 +1720,23 @@ async def test_create_invalid_metric(module__client_with_roads: AsyncClient):
 
 
 @pytest.mark.asyncio
+async def test_read_metrics_uncached_returns_names(
+    module__client_with_roads: AsyncClient,
+) -> None:
+    """
+    ``GET /metrics/`` with the cache bypassed calls ``list_nodes`` directly
+    and still returns names.
+    """
+    response = await module__client_with_roads.get(
+        "/metrics/",
+        headers={"Cache-Control": "no-cache"},
+    )
+    assert response.status_code == 200
+    assert "default.num_repair_orders" in response.json()
+
+
+@pytest.mark.run_background_tasks
+@pytest.mark.asyncio
 async def test_read_metrics_when_cached(
     module__client: AsyncClient,
 ) -> None:
@@ -1747,3 +1764,432 @@ async def test_read_metrics_when_cached(
         # Should be a cache hit
         response2 = await module__client.get("/metrics/")
         assert response2.status_code == 200
+
+
+# Dimensions shared by a metric on the order details fact and a metric on the
+# page views fact: only the date and customer paths overlap.
+V3_PARTIAL_OVERLAP = [
+    ("v3.customer.customer_id[customer]", ["v3.order_details.customer"]),
+    ("v3.customer.email[customer]", ["v3.order_details.customer"]),
+    ("v3.customer.location_id[customer]", ["v3.order_details.customer"]),
+    ("v3.customer.name[customer]", ["v3.order_details.customer"]),
+    ("v3.customer.registration_date[customer]", ["v3.order_details.customer"]),
+    (
+        "v3.date.date_id[customer->registration]",
+        ["v3.order_details.customer", "v3.customer.registration"],
+    ),
+    ("v3.date.date_id[order]", ["v3.order_details.order"]),
+    (
+        "v3.date.date_value[customer->registration]",
+        ["v3.order_details.customer", "v3.customer.registration"],
+    ),
+    ("v3.date.date_value[order]", ["v3.order_details.order"]),
+    (
+        "v3.date.day_of_week[customer->registration]",
+        ["v3.order_details.customer", "v3.customer.registration"],
+    ),
+    ("v3.date.day_of_week[order]", ["v3.order_details.order"]),
+    (
+        "v3.date.month[customer->registration]",
+        ["v3.order_details.customer", "v3.customer.registration"],
+    ),
+    ("v3.date.month[order]", ["v3.order_details.order"]),
+    (
+        "v3.date.quarter[customer->registration]",
+        ["v3.order_details.customer", "v3.customer.registration"],
+    ),
+    ("v3.date.quarter[order]", ["v3.order_details.order"]),
+    (
+        "v3.date.week[customer->registration]",
+        ["v3.order_details.customer", "v3.customer.registration"],
+    ),
+    ("v3.date.week[order]", ["v3.order_details.order"]),
+    (
+        "v3.date.year[customer->registration]",
+        ["v3.order_details.customer", "v3.customer.registration"],
+    ),
+    ("v3.date.year[order]", ["v3.order_details.order"]),
+    (
+        "v3.location.city[customer->home]",
+        ["v3.order_details.customer", "v3.customer.home"],
+    ),
+    (
+        "v3.location.country[customer->home]",
+        ["v3.order_details.customer", "v3.customer.home"],
+    ),
+    (
+        "v3.location.location_id[customer->home]",
+        ["v3.order_details.customer", "v3.customer.home"],
+    ),
+    (
+        "v3.location.postal_code[customer->home]",
+        ["v3.order_details.customer", "v3.customer.home"],
+    ),
+    (
+        "v3.location.region[customer->home]",
+        ["v3.order_details.customer", "v3.customer.home"],
+    ),
+    ("v3.product.category", ["v3.order_details"]),
+    ("v3.product.name", ["v3.order_details"]),
+    ("v3.product.price", ["v3.order_details"]),
+    ("v3.product.product_id", ["v3.order_details"]),
+    ("v3.product.subcategory", ["v3.order_details"]),
+]
+
+
+def _names_and_paths(response) -> list[tuple[str, list[str]]]:
+    return [(dim["name"], dim["path"]) for dim in response.json()]
+
+
+async def _common_dimensions(client: AsyncClient, *metrics: str):
+    return await client.get("/metrics/common/dimensions/", params={"metric": metrics})
+
+
+@pytest.mark.asyncio
+async def test_common_dimensions_response_shape(
+    module__client_with_build_v3: AsyncClient,
+) -> None:
+    """
+    A single metric returns its full dimension attributes, sorted by name and path.
+    """
+    response = await _common_dimensions(
+        module__client_with_build_v3,
+        "v3.total_revenue",
+    )
+    assert response.status_code == 200
+    dims = response.json()
+    assert len(dims) == 41
+    assert [(d["name"], d["path"]) for d in dims] == sorted(
+        (d["name"], d["path"]) for d in dims
+    )
+    assert {
+        "name": "v3.product.category",
+        "node_name": "v3.product",
+        "node_display_name": "Product",
+        "column_display_name": "Category",
+        "filter_only": False,
+        "type": "string",
+        "path": ["v3.order_details"],
+        "properties": [],
+    } in dims
+
+
+@pytest.mark.asyncio
+async def test_common_dimensions_metrics_with_partial_overlap(
+    module__client_with_build_v3: AsyncClient,
+) -> None:
+    """
+    Metrics on different facts share only the dimensions both can reach.
+    """
+    client = module__client_with_build_v3
+    response = await _common_dimensions(
+        client,
+        "v3.total_revenue",
+        "v3.page_view_count",
+    )
+    assert response.status_code == 200
+    assert _names_and_paths(response) == V3_PARTIAL_OVERLAP
+
+    # Order does not matter, and neither does repeating a metric
+    reversed_response = await _common_dimensions(
+        client,
+        "v3.page_view_count",
+        "v3.total_revenue",
+        "v3.page_view_count",
+    )
+    assert _names_and_paths(reversed_response) == V3_PARTIAL_OVERLAP
+
+
+@pytest.mark.asyncio
+async def test_common_dimensions_metrics_sharing_a_parent(
+    module__client_with_build_v3: AsyncClient,
+) -> None:
+    """
+    Metrics on the same fact have the same dimensions as each one alone.
+    """
+    client = module__client_with_build_v3
+    single = await _common_dimensions(client, "v3.total_revenue")
+    pair = await _common_dimensions(client, "v3.total_revenue", "v3.order_count")
+    assert single.status_code == pair.status_code == 200
+    assert pair.json() == single.json()
+
+
+@pytest.mark.asyncio
+async def test_common_dimensions_derived_metric(
+    module__client_with_build_v3: AsyncClient,
+) -> None:
+    """
+    A derived metric gets the union of its base metrics' dimensions, and
+    combining it with a base metric does not change what it shares.
+    """
+    client = module__client_with_build_v3
+    base = await _common_dimensions(client, "v3.total_revenue")
+    derived = await _common_dimensions(client, "v3.conversion_rate")
+    assert derived.status_code == 200
+    base_names = {name for name, _ in _names_and_paths(base)}
+    derived_names = {name for name, _ in _names_and_paths(derived)}
+    assert derived_names - base_names == {"v3.page_views_enriched.view_id"}
+    assert base_names <= derived_names
+
+    combined = await _common_dimensions(
+        client,
+        "v3.conversion_rate",
+        "v3.total_revenue",
+    )
+    assert combined.json() == base.json()
+
+
+@pytest.mark.asyncio
+async def test_common_dimensions_metric_with_required_dimensions(
+    module__client_with_build_v3: AsyncClient,
+) -> None:
+    """
+    Required dimensions do not change which dimensions a metric shares.
+    """
+    client = module__client_with_build_v3
+    base = await _common_dimensions(client, "v3.total_revenue")
+    required = await _common_dimensions(client, "v3.wow_revenue_change")
+    assert required.status_code == 200
+    assert required.json() == base.json()
+    assert ("v3.date.week[order]", ["v3.order_details.order"]) in _names_and_paths(
+        required,
+    )
+
+    mixed = await _common_dimensions(
+        client,
+        "v3.wow_revenue_change",
+        "v3.page_view_count",
+    )
+    # Paths come from whichever metric is read first, so compare names only
+    assert [name for name, _ in _names_and_paths(mixed)] == [
+        name for name, _ in V3_PARTIAL_OVERLAP
+    ]
+
+
+@pytest.mark.asyncio
+async def test_common_dimensions_non_metric_and_unknown_names(
+    module__client_with_build_v3: AsyncClient,
+) -> None:
+    """
+    A non-metric node or an unknown name is rejected with a specific error.
+    """
+    client = module__client_with_build_v3
+    response = await _common_dimensions(client, "v3.total_revenue", "v3.order_details")
+    assert response.status_code == 422
+    assert response.json() == {
+        "message": "Not a metric node: v3.order_details",
+        "errors": [
+            {
+                "code": "NODE_TYPE_ERROR",
+                "message": "Not a metric node: v3.order_details",
+                "debug": None,
+                "context": "",
+            },
+        ],
+        "warnings": [],
+    }
+
+    response = await _common_dimensions(client, "v3.does_not_exist")
+    assert response.status_code == 422
+    assert response.json()["message"] == "Metric nodes not found: v3.does_not_exist"
+    assert response.json()["errors"][0]["code"] == "UNKNOWN_NODE"
+
+
+@pytest.mark.asyncio
+async def test_common_dimensions_deactivated_metric(
+    module__client_with_build_v3: AsyncClient,
+) -> None:
+    """
+    A deactivated metric is treated as not found.
+    """
+    client = module__client_with_build_v3
+    response = await client.post(
+        "/nodes/metric/",
+        json={
+            "name": "v3.deactivated_metric",
+            "description": "Metric that is deactivated right away",
+            "query": "SELECT COUNT(*) FROM v3.order_details",
+            "mode": "published",
+        },
+    )
+    assert response.status_code < 400, response.text
+    assert (
+        await _common_dimensions(client, "v3.deactivated_metric")
+    ).status_code == 200
+
+    assert (await client.delete("/nodes/v3.deactivated_metric/")).status_code < 400
+    response = await _common_dimensions(client, "v3.deactivated_metric")
+    assert response.status_code == 422
+    assert response.json()["message"] == "Metric nodes not found: v3.deactivated_metric"
+
+
+@pytest.mark.asyncio
+async def test_common_dimensions_query_count(
+    client_with_build_v3: AsyncClient,
+    session: AsyncSession,
+    capture_queries: list[str],
+) -> None:
+    """
+    Statement count is flat per metric: a fixed three statements plus the
+    dimension walk for each distinct parent, with no tag or owner loads.
+    """
+    client = client_with_build_v3
+    auth_tables = ("FROM users", "FROM group_members", "FROM role_assignments")
+    counts = {}
+    for key, metrics in {
+        "one": ("v3.total_revenue",),
+        "same_parent": ("v3.total_revenue", "v3.order_count", "v3.avg_unit_price"),
+        "two_parents": ("v3.total_revenue", "v3.page_view_count"),
+    }.items():
+        session.expunge_all()
+        del capture_queries[:]
+        response = await _common_dimensions(client, *metrics)
+        assert response.status_code == 200
+        queries = [q for q in capture_queries if not any(t in q for t in auth_tables)]
+        counts[key] = len(queries)
+        assert not [q for q in queries if "FROM tag" in q or "node_owners" in q], (
+            "\n".join(q[:150] for q in queries)
+        )
+    assert counts["same_parent"] == counts["one"], counts
+    assert counts["one"] <= 11, counts
+    assert counts["two_parents"] <= 16, counts
+
+
+COMMON_DIMENSIONS_GRAPHQL = """
+query CommonDimensions($nodes: [String!]) {
+  commonDimensions(nodes: $nodes) {
+    name
+  }
+}
+"""
+
+
+async def _graphql_common_dimensions(client: AsyncClient, *nodes: str) -> list[str]:
+    response = await client.post(
+        "/graphql",
+        json={"query": COMMON_DIMENSIONS_GRAPHQL, "variables": {"nodes": nodes}},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert "errors" not in body, body
+    return [dim["name"] for dim in body["data"]["commonDimensions"]]
+
+
+@pytest.mark.asyncio
+async def test_graphql_common_dimensions_match_rest(
+    module__client_with_build_v3: AsyncClient,
+) -> None:
+    """
+    The GraphQL query returns the same dimensions as the REST endpoint.
+    """
+    client = module__client_with_build_v3
+    assert await _graphql_common_dimensions(
+        client,
+        "v3.total_revenue",
+        "v3.page_view_count",
+    ) == [name for name, _ in V3_PARTIAL_OVERLAP]
+
+    single = await _common_dimensions(client, "v3.total_revenue")
+    assert await _graphql_common_dimensions(client, "v3.total_revenue") == [
+        dim["name"] for dim in single.json()
+    ]
+    # A node with nothing in common with the others leaves nothing in common
+    assert (
+        await _graphql_common_dimensions(client, "v3.total_revenue", "v3.customer")
+        == []
+    )
+
+
+@pytest.mark.asyncio
+async def test_graphql_common_dimensions_query_count(
+    client_with_build_v3: AsyncClient,
+    session: AsyncSession,
+    capture_queries: list[str],
+) -> None:
+    """
+    Parent revisions load in one statement, however many parents there are.
+    """
+    auth_tables = ("FROM users", "FROM group_members", "FROM role_assignments")
+    revision_loads = {}
+    counts = {}
+    for key, metrics in {
+        "one": ("v3.total_revenue",),
+        "same_parent": ("v3.total_revenue", "v3.order_count", "v3.avg_unit_price"),
+        "two_parents": ("v3.total_revenue", "v3.page_view_count"),
+    }.items():
+        session.expunge_all()
+        del capture_queries[:]
+        await _graphql_common_dimensions(client_with_build_v3, *metrics)
+        queries = [q for q in capture_queries if not any(t in q for t in auth_tables)]
+        counts[key] = len(queries)
+        revision_loads[key] = len(
+            [q for q in queries if "noderevision.version = node.current_version" in q],
+        )
+    assert revision_loads == {"one": 1, "same_parent": 1, "two_parents": 1}, (
+        revision_loads
+    )
+    assert counts["same_parent"] == counts["one"], counts
+
+
+@pytest.mark.asyncio
+async def test_graphql_common_dimensions_counts_every_node(
+    client_with_build_v3: AsyncClient,
+) -> None:
+    """
+    Every requested node counts, however many there are, and unknown names are skipped.
+    """
+    client = client_with_build_v3
+    # The older revenue metric would fall outside the newest 100 nodes
+    new_metrics = []
+    for index in range(100):
+        response = await client.post(
+            "/nodes/metric/",
+            json={
+                "name": f"v3.extra_page_views_{index}",
+                "description": "Extra page views",
+                "query": "SELECT COUNT(view_id) FROM v3.page_views_enriched",
+                "mode": "published",
+            },
+        )
+        assert response.status_code in (200, 201), response.text
+        new_metrics.append(f"v3.extra_page_views_{index}")
+    assert await _graphql_common_dimensions(
+        client,
+        "v3.total_revenue",
+        "v3.missing_metric",
+        *new_metrics,
+    ) == [name for name, _ in V3_PARTIAL_OVERLAP]
+    assert await _graphql_common_dimensions(client) == []
+
+
+@pytest.mark.asyncio
+async def test_graphql_common_dimensions_nested_node_fields(
+    module__client_with_build_v3: AsyncClient,
+) -> None:
+    """
+    A requested dimension node keeps its creator and tags when it is also the
+    node behind a returned dimension.
+    """
+    response = await module__client_with_build_v3.post(
+        "/graphql",
+        json={
+            "query": """
+            query {
+              commonDimensions(nodes: ["v3.date"]) {
+                name
+                dimensionNode { name createdBy { username } tags { name } }
+              }
+            }
+            """,
+        },
+    )
+    body = response.json()
+    assert "errors" not in body, body
+    assert body["data"]["commonDimensions"][0] == {
+        "name": "v3.date.date_id",
+        "dimensionNode": {
+            "name": "v3.date",
+            "createdBy": {"username": "dj"},
+            "tags": [],
+        },
+    }

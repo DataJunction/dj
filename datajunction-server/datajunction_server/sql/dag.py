@@ -18,11 +18,18 @@ from sqlalchemy import (
     or_,
     select,
     text,
+    true,
     union_all,
 )
 from sqlalchemy.dialects.postgresql import array
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased, joinedload, load_only, noload, selectinload
+from sqlalchemy.orm import (
+    aliased,
+    joinedload,
+    load_only,
+    noload,
+    selectinload,
+)
 from sqlalchemy.sql.base import ExecutableOption
 from sqlalchemy.sql.operators import is_
 
@@ -82,7 +89,8 @@ def _dag_timed(operation: str):
     return decorator
 
 
-# State during BFS traversal of the dimensions DAG in _get_dimensions_dag_bfs.
+# State during BFS traversal of the dimensions DAG in _walk_dimension_graph.
+# start_id:   ID of the Node the walk began from
 # node_id:    ID of the current Node (not NodeRevision)
 # node_name:  name of the current node (used to build edge labels)
 # path_edges: list of edge labels like "A.b_id" or "A.role_name" accumulated so far
@@ -90,7 +98,7 @@ def _dag_timed(operation: str):
 # visited:    frozenset of node_ids already seen (cycle prevention)
 DimBFSState = namedtuple(
     "DimBFSState",
-    ["node_id", "node_name", "path_edges", "role_path", "visited"],
+    ["start_id", "node_id", "node_name", "path_edges", "role_path", "visited"],
 )
 
 
@@ -597,7 +605,7 @@ async def get_dimension_nodes(
 @_dag_timed("get_dimensions_dag")
 async def get_dimensions_dag(
     session: AsyncSession,
-    node_revision: NodeRevision,
+    node_revision: "NodeRevision | NodeRevisionRef",
     with_attributes: bool = True,
     depth: int = 30,
 ) -> list[DimensionAttributeOutput | Node]:
@@ -620,47 +628,88 @@ async def get_dimensions_dag(
 
 async def _get_dimensions_dag_bfs(
     session: AsyncSession,
-    node_revision: NodeRevision,
+    node_revision: "NodeRevision | NodeRevisionRef",
     with_attributes: bool = True,
     depth: int = 30,
 ) -> list[DimensionAttributeOutput | Node]:
     """
-    BFS implementation of get_dimensions_dag.
-
-    Phase A: seed the frontier from the starting node revision.
-    Phase B: expand one layer per iteration using raw SQL.
-             - Depth 0: follows BOTH DimensionLink edges AND Column→dimension edges.
-             - Depth 1+: follows DimensionLink edges only (same as old CTE).
-    Phase C: batch-fetch column info for all discovered dimension nodes.
-    Phase D: assemble DimensionAttributeOutput objects.
-
-    The ``path`` on each output mirrors the old CTE: each element is an edge label
-    ``"from_node_name"`` (DimensionLink, no role), ``"from_node_name.role"``
-    (DimensionLink with role), or ``"from_node_name.col_name"`` (Column→dim edge).
+    Dimensions graph of one node revision, as attributes or as dimension Nodes.
     """
-    is_sqlite = session.bind.dialect.name == "sqlite"
+    discovered = (await _walk_dimension_graph(session, [node_revision], depth))[
+        node_revision.node_id
+    ]
+    if not with_attributes:
+        # Return dimension Node objects via ORM
+        if not discovered:
+            return []
+        discovered_names = list({name for (name, _) in discovered.values()})
+        result = await session.execute(
+            select(Node)
+            .where(Node.name.in_(discovered_names))
+            .options(*_node_output_options()),
+        )
+        return result.unique().scalars().all()
+    return (
+        await _dimension_attributes(
+            session,
+            [node_revision],
+            {node_revision.node_id: discovered},
+        )
+    )[node_revision.node_id]
 
-    # -------------------------------------------------------------------------
-    # Phase A – seed frontier
-    # -------------------------------------------------------------------------
-    # Maps (node_id, role_path) -> (node_name, path_edges)
-    # Using (node_id, role_path) as key so that the same node reached via different
-    # role paths produces separate DimensionAttributeOutput entries (matching old CTE).
-    discovered: dict[tuple[int, str], tuple[str, list[str]]] = {}
 
+@_dag_timed("get_dimensions_dag_many")
+async def get_dimensions_dag_many(
+    session: AsyncSession,
+    node_revisions: "list[NodeRevision | NodeRevisionRef]",
+    depth: int = 30,
+) -> dict[int, list[DimensionAttributeOutput]]:
+    """
+    Dimension attributes of several node revisions, keyed by node id, with each
+    query shared across all of them.
+    """
+    revisions = list(
+        {revision.node_id: revision for revision in node_revisions}.values(),
+    )
+    if not revisions:  # pragma: no cover
+        return {}
+    discovered = await _walk_dimension_graph(session, revisions, depth)
+    return await _dimension_attributes(session, revisions, discovered)
+
+
+async def _walk_dimension_graph(
+    session: AsyncSession,
+    revisions: "list[NodeRevision | NodeRevisionRef]",
+    depth: int,
+) -> dict[int, dict[tuple[int, str], tuple[str, list[str]]]]:
+    """
+    Layered BFS over the dimension links of every starting revision at once.
+
+    Each layer is one query for all starting nodes. Depth 0 follows BOTH
+    DimensionLink edges AND Column->dimension edges; depth 1+ follows
+    DimensionLink edges only.
+
+    Returns, per starting node id, (node_id, role_path) -> (node_name, path_edges).
+    The path edges are each of the form ``"from_node_name"`` (DimensionLink, no
+    role), ``"from_node_name.role"`` (DimensionLink with role), or
+    ``"from_node_name.col_name"`` (Column->dim edge). The same node reached via
+    different role paths is a separate entry.
+    """
+    discovered: dict[int, dict[tuple[int, str], tuple[str, list[str]]]] = {
+        revision.node_id: {} for revision in revisions
+    }
     frontier: list[DimBFSState] = [
         DimBFSState(
-            node_id=node_revision.node_id,
-            node_name=node_revision.name,
+            start_id=revision.node_id,
+            node_id=revision.node_id,
+            node_name=revision.name,
             path_edges=[],
             role_path="",
-            visited=frozenset([node_revision.node_id]),
-        ),
+            visited=frozenset([revision.node_id]),
+        )
+        for revision in revisions
     ]
 
-    # -------------------------------------------------------------------------
-    # Phase B – BFS expansion
-    # -------------------------------------------------------------------------
     for current_depth in range(depth + 1):
         if not frontier:
             break
@@ -670,11 +719,8 @@ async def _get_dimensions_dag_bfs(
         for item in frontier:
             frontier_by_node.setdefault(item.node_id, []).append(item)
 
-        frontier_node_ids = list(frontier_by_node.keys())
-
         if current_depth == 0:
-            # Depth 0: expand via BOTH DimensionLink edges AND Column→dimension edges.
-            # col_name is NULL for DimensionLink rows, non-NULL for Column→dim rows.
+            # col_name is NULL for DimensionLink rows, non-NULL for Column->dim rows.
             expand_query = text("""
                 SELECT from_node_id, to_node_id, to_node_name, link_role, col_name FROM (
                     SELECT
@@ -686,7 +732,7 @@ async def _get_dimensions_dag_bfs(
                     FROM noderevision nr
                     JOIN dimensionlink dl ON dl.node_revision_id = nr.id
                     JOIN node n ON dl.dimension_id = n.id AND n.deactivated_at IS NULL
-                    WHERE nr.id = :node_revision_id
+                    WHERE nr.id IN :node_revision_ids
                     UNION ALL
                     SELECT
                         nr2.node_id AS from_node_id,
@@ -697,13 +743,13 @@ async def _get_dimensions_dag_bfs(
                     FROM noderevision nr2
                     JOIN "column" c ON c.node_revision_id = nr2.id
                     JOIN node n2 ON c.dimension_id = n2.id AND n2.deactivated_at IS NULL
-                    WHERE nr2.id = :node_revision_id
+                    WHERE nr2.id IN :node_revision_ids
                       AND c.dimension_id IS NOT NULL
                 ) edges
-            """)
+            """).bindparams(bindparam("node_revision_ids", expanding=True))
             rows_result = await session.execute(
                 expand_query,
-                {"node_revision_id": node_revision.id},
+                {"node_revision_ids": [revision.id for revision in revisions]},
             )
         else:
             # Depth 1+: expand via DimensionLink only (col_name always NULL)
@@ -724,13 +770,11 @@ async def _get_dimensions_dag_bfs(
             """).bindparams(bindparam("node_ids", expanding=True))
             rows_result = await session.execute(
                 expand_query,
-                {"node_ids": frontier_node_ids},
+                {"node_ids": list(frontier_by_node)},
             )
 
-        rows = rows_result.fetchall()
-
         new_frontier: list[DimBFSState] = []
-        for row in rows:
+        for row in rows_result.fetchall():
             for item in frontier_by_node.get(row.from_node_id, []):
                 if row.to_node_id in item.visited:
                     continue  # cycle prevention
@@ -746,10 +790,7 @@ async def _get_dimensions_dag_bfs(
                 else:
                     new_role_path = item.role_path + "->" + link_role
 
-                # Build edge label matching the old CTE's join_path format:
-                #   - Column→dim: "from_node.col_name"
-                #   - DimensionLink with role: "from_node.role_name"
-                #   - DimensionLink without role: "from_node"
+                # Build edge label matching the old CTE's join_path format
                 col_name = row.col_name
                 if col_name is not None:
                     edge_label = f"{item.node_name}.{col_name}"
@@ -759,54 +800,51 @@ async def _get_dimensions_dag_bfs(
                     edge_label = item.node_name
 
                 new_path_edges = item.path_edges + [edge_label]
-                new_visited = item.visited | frozenset([row.to_node_id])
                 disc_key = (row.to_node_id, new_role_path)
 
                 # Record path for this (node, role_path) combination.
                 # Skip if already recorded to avoid re-exploring identical states.
-                if disc_key not in discovered:
-                    discovered[disc_key] = (row.to_node_name, new_path_edges)
+                if disc_key not in discovered[item.start_id]:
+                    discovered[item.start_id][disc_key] = (
+                        row.to_node_name,
+                        new_path_edges,
+                    )
                     new_frontier.append(
                         DimBFSState(
+                            start_id=item.start_id,
                             node_id=row.to_node_id,
                             node_name=row.to_node_name,
                             path_edges=new_path_edges,
                             role_path=new_role_path,
-                            visited=new_visited,
+                            visited=item.visited | frozenset([row.to_node_id]),
                         ),
                     )
 
         frontier = new_frontier
 
-    if not discovered:
-        # No dimension nodes reachable — still need to handle local dimension attributes
-        # on the starting node itself (e.g., when the node IS a dimension node).
-        if not with_attributes:
-            return []
-        # Fall through to Phase C/D with empty discovered set; local columns handled below.
+    return discovered
 
-    # -------------------------------------------------------------------------
-    # If with_attributes=False, return dimension Node objects via ORM
-    # -------------------------------------------------------------------------
-    if not with_attributes:
-        discovered_names = list({name for (name, _) in discovered.values()})
-        result = await session.execute(
-            select(Node)
-            .where(Node.name.in_(discovered_names))
-            .options(*_node_output_options()),
-        )
-        return result.unique().scalars().all()
 
-    # -------------------------------------------------------------------------
-    # Phase C – batch fetch columns for discovered dimension nodes
-    # -------------------------------------------------------------------------
+async def _dimension_attributes(
+    session: AsyncSession,
+    revisions: "list[NodeRevision | NodeRevisionRef]",
+    discovered: dict[int, dict[tuple[int, str], tuple[str, list[str]]]],
+) -> dict[int, list[DimensionAttributeOutput]]:
+    """
+    Dimension attributes for each starting revision, from what the walk found.
+    One query reads the columns of every dimension node reached, and one reads
+    the starting revisions' own columns.
+    """
+    is_sqlite = session.bind.dialect.name == "sqlite"
     agg_fn = "group_concat(at.name, ',')" if is_sqlite else "string_agg(at.name, ',')"
 
+    # node_name -> list of (col_name, col_type, attribute_types_csv, col_display_name)
     dim_columns: dict[str, list[tuple[str, str, str | None, str | None]]] = {}
-    # Maps node_name -> list of (col_name, col_type, attribute_types_csv, col_display_name)
     dim_display_names: dict[str, str] = {}
 
-    discovered_names = list({name for (name, _) in discovered.values()})
+    discovered_names = list(
+        {name for found in discovered.values() for (name, _) in found.values()},
+    )
     if discovered_names:
         dim_col_query = text(f"""
             SELECT
@@ -836,10 +874,10 @@ async def _get_dimensions_dag_bfs(
             )
             dim_display_names[row.node_name] = row.node_display_name
 
-    # Also fetch local columns on the starting node revision (for local dimension attrs)
+    # Also fetch the columns of the starting revisions (for local dimension attrs)
     local_col_query = text(f"""
         SELECT
-            nr.name         AS node_name,
+            nr.node_id      AS start_id,
             nr.display_name AS node_display_name,
             c.name          AS col_name,
             c.display_name  AS col_display_name,
@@ -849,69 +887,142 @@ async def _get_dimensions_dag_bfs(
         JOIN "column" c ON c.node_revision_id = nr.id
         LEFT JOIN columnattribute ca ON ca.column_id = c.id
         LEFT JOIN attributetype at ON at.id = ca.attribute_type_id
-        WHERE nr.id = :node_revision_id
-        GROUP BY nr.name, nr.display_name, c.name, c.display_name, c.type
-    """)
+        WHERE nr.id IN :node_revision_ids
+        GROUP BY nr.node_id, nr.display_name, c.name, c.display_name, c.type
+    """).bindparams(bindparam("node_revision_ids", expanding=True))
     local_col_result = await session.execute(
         local_col_query,
-        {"node_revision_id": node_revision.id},
+        {"node_revision_ids": [revision.id for revision in revisions]},
     )
-    local_node_display_name = node_revision.name
-    local_columns: list[tuple[str, str, str | None, str | None]] = []
+    local_display_names: dict[int, str] = {}
+    local_columns: dict[int, list[tuple[str, str, str | None, str | None]]] = {}
     for row in local_col_result.fetchall():
-        local_node_display_name = row.node_display_name
-        local_columns.append(
+        local_display_names[row.start_id] = row.node_display_name
+        local_columns.setdefault(row.start_id, []).append(
             (row.col_name, row.col_type, row.attribute_types, row.col_display_name),
         )
 
-    # -------------------------------------------------------------------------
-    # Phase D – build DimensionAttributeOutput objects
-    # -------------------------------------------------------------------------
-    results: list[DimensionAttributeOutput] = []
+    output: dict[int, list[DimensionAttributeOutput]] = {}
+    for revision in revisions:
+        results: list[DimensionAttributeOutput] = []
 
-    # Columns from discovered dimension nodes
-    for (_, role_path), (node_name, path_edges) in discovered.items():
-        role_suffix = f"[{role_path}]" if role_path else ""
-        node_display_name = dim_display_names.get(node_name, node_name)
-        for col_name, col_type, attribute_types, col_display_name in dim_columns.get(
-            node_name,
+        # Columns from discovered dimension nodes
+        for (_, role_path), (node_name, path_edges) in discovered[
+            revision.node_id
+        ].items():
+            role_suffix = f"[{role_path}]" if role_path else ""
+            node_display_name = dim_display_names.get(node_name, node_name)
+            for (
+                col_name,
+                col_type,
+                attribute_types,
+                col_display_name,
+            ) in dim_columns.get(node_name, []):
+                attr_list = attribute_types.split(",") if attribute_types else []
+                results.append(
+                    DimensionAttributeOutput(
+                        name=f"{node_name}.{col_name}{role_suffix}",
+                        node_name=node_name,
+                        node_display_name=node_display_name,
+                        column_display_name=col_display_name,
+                        properties=attr_list,
+                        type=col_type,
+                        path=list(path_edges),
+                    ),
+                )
+
+        # Local columns on the starting node: only include if tagged dimension or
+        # primary_key, or if the starting node itself is a dimension
+        for col_name, col_type, attribute_types, col_display_name in local_columns.get(
+            revision.node_id,
             [],
         ):
             attr_list = attribute_types.split(",") if attribute_types else []
-            results.append(
-                DimensionAttributeOutput(
-                    name=f"{node_name}.{col_name}{role_suffix}",
-                    node_name=node_name,
-                    node_display_name=node_display_name,
-                    column_display_name=col_display_name,
-                    properties=attr_list,
-                    type=col_type,
-                    path=list(path_edges),
-                ),
+            is_dim_attr = (
+                ColumnAttributes.DIMENSION.value in attr_list
+                or ColumnAttributes.PRIMARY_KEY.value in attr_list
             )
+            if is_dim_attr or revision.type == NodeType.DIMENSION:
+                results.append(
+                    DimensionAttributeOutput(
+                        name=f"{revision.name}.{col_name}",
+                        node_name=revision.name,
+                        node_display_name=local_display_names.get(
+                            revision.node_id,
+                            revision.name,
+                        ),
+                        column_display_name=col_display_name,
+                        properties=attr_list,
+                        type=col_type,
+                        path=[],
+                    ),
+                )
 
-    # Local columns on starting node: only include if tagged dimension or primary_key,
-    # or if the starting node itself is a dimension
-    for col_name, col_type, attribute_types, col_display_name in local_columns:
-        attr_list = attribute_types.split(",") if attribute_types else []
-        is_dim_attr = (
-            ColumnAttributes.DIMENSION.value in attr_list
-            or ColumnAttributes.PRIMARY_KEY.value in attr_list
+        output[revision.node_id] = sorted(
+            results,
+            key=lambda x: (x.name, ",".join(x.path)),
         )
-        if is_dim_attr or node_revision.type == NodeType.DIMENSION:
-            results.append(
-                DimensionAttributeOutput(
-                    name=f"{node_revision.name}.{col_name}",
-                    node_name=node_revision.name,
-                    node_display_name=local_node_display_name,
-                    column_display_name=col_display_name,
-                    properties=attr_list,
-                    type=col_type,
-                    path=[],
-                ),
-            )
+    return output
 
-    return sorted(results, key=lambda x: (x.name, ",".join(x.path)))
+
+async def _get_current_revisions(
+    session: AsyncSession,
+    nodes: list[Node],
+) -> dict[int, NodeRevision]:
+    """
+    Return the current revision of each node, keyed by node id, in one query.
+    Loaded in full: callers later read these revisions from the session.
+    """
+    if not nodes:  # pragma: no cover
+        return {}
+    statement = (
+        select(NodeRevision)
+        .join(Node, NodeRevision.node_id == Node.id)
+        .where(
+            Node.id.in_([node.id for node in nodes]),
+            NodeRevision.version == Node.current_version,
+        )
+    )
+    revisions = (await session.execute(statement)).scalars().all()
+    return {revision.node_id: revision for revision in revisions}
+
+
+@dataclass(frozen=True)
+class NodeRevisionRef:
+    """The NodeRevision fields the dimension graph walk reads."""
+
+    id: int
+    node_id: int
+    name: str
+    type: NodeType
+
+
+async def _get_current_revision_refs(
+    session: AsyncSession,
+    nodes: list[Node],
+) -> dict[int, NodeRevisionRef]:
+    """
+    Return the walk fields of each node's current revision, keyed by node id,
+    in one query. Nothing enters the session, so callers must not read the
+    revisions from it afterwards.
+    """
+    statement = (
+        select(
+            NodeRevision.id,
+            NodeRevision.node_id,
+            NodeRevision.name,
+            NodeRevision.type,
+        )
+        .join(Node, NodeRevision.node_id == Node.id)
+        .where(
+            Node.id.in_([node.id for node in nodes]),
+            NodeRevision.version == Node.current_version,
+        )
+    )
+    return {
+        row.node_id: NodeRevisionRef(row.id, row.node_id, row.name, row.type)
+        for row in (await session.execute(statement)).all()
+    }
 
 
 async def get_dimensions(
@@ -929,18 +1040,7 @@ async def get_dimensions(
     all non-metric parents.
     """
     if node.type != NodeType.METRIC:
-        node_revision = (
-            (
-                await session.execute(
-                    select(NodeRevision).where(
-                        NodeRevision.node_id == node.id,
-                        NodeRevision.version == node.current_version,
-                    ),
-                )
-            )
-            .scalars()
-            .first()
-        )
+        node_revision = (await _get_current_revisions(session, [node]))[node.id]
         return await get_dimensions_dag(
             session,
             node_revision,
@@ -959,18 +1059,7 @@ async def get_dimensions(
     # Get dimensions for all ultimate parents
     all_dimensions: list[list[DimensionAttributeOutput]] = []
     for parent in ultimate_parents:
-        node_revision = (
-            (
-                await session.execute(
-                    select(NodeRevision).where(
-                        NodeRevision.node_id == parent.id,
-                        NodeRevision.version == parent.current_version,
-                    ),
-                )
-            )
-            .scalars()
-            .first()
-        )
+        node_revision = (await _get_current_revisions(session, [parent]))[parent.id]
         parent_dims = await get_dimensions_dag(
             session,
             node_revision,
@@ -1111,22 +1200,6 @@ async def get_filter_only_dimensions(
     return filter_only_dimensions
 
 
-async def group_dimensions_by_name(
-    session: AsyncSession,
-    node: Node,
-) -> dict[str, list[DimensionAttributeOutput]]:
-    """
-    Group the dimensions for the node by the dimension attribute name
-    """
-    return {
-        k: list(v)
-        for k, v in itertools.groupby(
-            await get_dimensions(session, node),
-            key=lambda dim: dim.name,
-        )
-    }
-
-
 @dataclass
 class SharedDimensionsResult:
     """Result of get_shared_dimensions, carrying both the shared list and per-metric detail."""
@@ -1171,10 +1244,15 @@ async def get_shared_dimensions(
                 unique_parents[parent.id] = parent
 
     # Compute dimensions once per unique parent
+    revisions = await _get_current_revisions(session, list(unique_parents.values()))
     parent_dims_cache: dict[int, dict[str, list[DimensionAttributeOutput]]] = {}
-    for parent_id, parent in unique_parents.items():
-        parent_dims = await group_dimensions_by_name(session, parent)
-        parent_dims_cache[parent_id] = parent_dims
+    walked = await get_dimensions_dag_many(session, list(revisions.values()))
+    for parent_id in unique_parents:
+        dimensions = walked[parent_id]
+        parent_dims_cache[parent_id] = {
+            k: list(v)
+            for k, v in itertools.groupby(dimensions, key=lambda dim: dim.name)
+        }
 
     # Map cached results back to each metric, keyed by metric name
     per_metric: dict[str, dict[str, list[DimensionAttributeOutput]]] = {}
@@ -1393,17 +1471,26 @@ async def get_common_dimensions(session: AsyncSession, nodes: list[Node]):
     if not nodes:
         return []
 
-    common = await group_dimensions_by_name(session, nodes[0])
-    for node in nodes[1:]:
-        node_dimensions = await group_dimensions_by_name(session, node)
-
-        # Merge each set of dimensions based on the name and path
-        to_delete = set(common.keys() - node_dimensions.keys())
-        common_dim_keys = common.keys() & list(node_dimensions.keys())
-        if not common_dim_keys:
+    revisions = await _get_current_revision_refs(session, nodes)
+    walked = await get_dimensions_dag_many(session, list(revisions.values()))
+    common: dict[str, list[DimensionAttributeOutput]] = {}
+    for index, node in enumerate(nodes):
+        node_dimensions = {
+            name: list(group)
+            for name, group in itertools.groupby(
+                walked[node.id],
+                key=lambda dim: dim.name,
+            )
+        }
+        common = (
+            node_dimensions
+            if index == 0
+            else {
+                name: dims for name, dims in common.items() if name in node_dimensions
+            }
+        )
+        if not common:
             return []
-        for dim_key in to_delete:  # pragma: no cover
-            del common[dim_key]  # pragma: no cover
     return sorted(
         [y for x in common.values() for y in x],
         key=lambda x: (x.name, x.path),
@@ -1475,52 +1562,80 @@ async def get_nodes_with_common_dimensions(
         "CYCLE reachable_dim_id SET is_cycle USING path",
     )
 
-    # Recursive case: find dimensions that link to dimensions already in our set
+    # Recursive case: find dimensions that link to dimensions already in our set.
+    # LATERAL turns each step into index lookups on dimension_id instead of a
+    # join against all of graph_branches. required_dimensions are skipped here
+    # since they only exist on metrics, which are never DIMENSION nodes.
+    def _linking_dimension_ids(model):
+        return (
+            select(Node.id.label("source_node_id"))
+            .select_from(model)
+            .join(NodeRevision, model.node_revision_id == NodeRevision.id)
+            .join(
+                Node,
+                (NodeRevision.node_id == Node.id)
+                & (Node.current_version == NodeRevision.version),
+            )
+            .where(model.dimension_id == dimension_graph.c.reachable_dim_id)
+            .where(Node.type == NodeType.DIMENSION)
+            .where(Node.deactivated_at.is_(None))
+        )
+
+    linking_dimensions = (
+        union_all(
+            _linking_dimension_ids(Column),
+            _linking_dimension_ids(DimensionLink),
+        )
+        .subquery("linking_dimensions")
+        .lateral()
+    )
     dimension_graph = dimension_graph.union_all(
         select(
             dimension_graph.c.target_dim_id,
-            Node.id.label("reachable_dim_id"),
+            linking_dimensions.c.source_node_id.label("reachable_dim_id"),
         )
-        .select_from(graph_branches)
-        .join(
-            NodeRevision,
-            graph_branches.c.node_revision_id == NodeRevision.id,
-        )
-        .join(
-            Node,
-            (NodeRevision.node_id == Node.id)
-            & (Node.current_version == NodeRevision.version),
-        )
-        .join(
-            dimension_graph,
-            graph_branches.c.dimension_id == dimension_graph.c.reachable_dim_id,
-        )
-        .where(Node.type == NodeType.DIMENSION)
-        .where(Node.deactivated_at.is_(None)),
+        .select_from(dimension_graph)
+        .join(linking_dimensions, true()),
     )
 
-    # Find all node revisions that link to any dimension in the expanded graph
-    nodes_linked_to_expanded_dims = (
-        select(
-            graph_branches.c.node_revision_id,
-            dimension_graph.c.target_dim_id,
+    if num_dimensions == 1:
+        # With a single target every reachable link qualifies, so a DISTINCT
+        # replaces the GROUP BY/HAVING and is computed once for both uses.
+        nodes_with_all_dims = (
+            select(graph_branches.c.node_revision_id)
+            .select_from(graph_branches)
+            .join(
+                dimension_graph,
+                graph_branches.c.dimension_id == dimension_graph.c.reachable_dim_id,
+            )
+            .distinct()
+            .cte("linked")
+            .prefix_with("MATERIALIZED")
         )
-        .select_from(graph_branches)
-        .join(
-            dimension_graph,
-            graph_branches.c.dimension_id == dimension_graph.c.reachable_dim_id,
-        )
-    ).subquery()
+    else:
+        nodes_linked_to_expanded_dims = (
+            select(
+                graph_branches.c.node_revision_id,
+                dimension_graph.c.target_dim_id,
+            )
+            .select_from(graph_branches)
+            .join(
+                dimension_graph,
+                graph_branches.c.dimension_id == dimension_graph.c.reachable_dim_id,
+            )
+        ).subquery()
 
-    # Find node_revisions linked to all target dimensions
-    nodes_with_all_dims = (
-        select(nodes_linked_to_expanded_dims.c.node_revision_id)
-        .group_by(nodes_linked_to_expanded_dims.c.node_revision_id)
-        .having(
-            func.count(func.distinct(nodes_linked_to_expanded_dims.c.target_dim_id))
-            >= num_dimensions,
-        )
-    ).subquery()
+        # Find node_revisions linked to all target dimensions
+        nodes_with_all_dims = (
+            select(nodes_linked_to_expanded_dims.c.node_revision_id)
+            .group_by(nodes_linked_to_expanded_dims.c.node_revision_id)
+            .having(
+                func.count(
+                    func.distinct(nodes_linked_to_expanded_dims.c.target_dim_id),
+                )
+                >= num_dimensions,
+            )
+        ).subquery()
 
     # Find parent node IDs that have all dimensions
     parents_with_all_dims = (

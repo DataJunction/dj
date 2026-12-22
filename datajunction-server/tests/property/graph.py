@@ -79,15 +79,15 @@ async def post(client: AsyncClient, path: str, payload: dict):
     return response.json()
 
 
-async def build_graph(client, conn, scenario: Scenario) -> Graph:
-    graph = Graph(next(counter))
+def load_tables(conn, graph: Graph, scenario: Scenario) -> None:
+    """(Re)create the graph's tables holding the scenario's rows."""
     conn.execute('CREATE SCHEMA IF NOT EXISTS "default".pbt')
     conn.execute(
-        f'CREATE TABLE "default".pbt.{graph.dim_table} '
+        f'CREATE OR REPLACE TABLE "default".pbt.{graph.dim_table} '
         "(k INTEGER, label VARCHAR, bucket INTEGER)",
     )
     conn.execute(
-        f'CREATE TABLE "default".pbt.{graph.fact_table} '
+        f'CREATE OR REPLACE TABLE "default".pbt.{graph.fact_table} '
         "(k INTEGER, x INTEGER, y INTEGER)",
     )
     conn.executemany(
@@ -99,6 +99,11 @@ async def build_graph(client, conn, scenario: Scenario) -> Graph:
             f'INSERT INTO "default".pbt.{graph.fact_table} VALUES (?, ?, ?)',
             scenario.fact_rows,
         )
+
+
+async def build_graph(client, conn, scenario: Scenario) -> Graph:
+    graph = Graph(next(counter))
+    load_tables(conn, graph, scenario)
 
     def source(name, table, columns):
         return {
@@ -239,3 +244,20 @@ def describe(scenario: Scenario, *sql: str) -> str:
             *sql,
         ],
     )
+
+
+async def shared_graph(cache: dict, key, client, conn, scenario: Scenario, extend):
+    """
+    `build_graph` plus whatever `extend(graph)` creates, built once per `key`.
+
+    DJ never reads table contents, so nodes whose definitions don't depend on
+    the generated rows can serve every example; later examples reload the rows
+    into the same tables and skip the API calls that create the nodes.
+    """
+    if key in cache:
+        graph, extra = cache[key]
+        load_tables(conn, graph, scenario)
+        return graph, extra
+    graph = await build_graph(client, conn, scenario)
+    cache[key] = graph, await extend(graph)
+    return cache[key]

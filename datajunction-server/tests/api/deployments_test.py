@@ -1347,6 +1347,11 @@ ADDITIVE_RESULT_FIELDS = (
 ADDITIVE_INFO_FIELDS = ("check_results",)
 
 
+# How often a test asks whether a deployment finished. A deployment takes well
+# under a second here, so a coarse interval is most of the test's wall time.
+DEPLOYMENT_POLL_SECONDS = 0.05
+
+
 async def deploy_and_poll(client, deployment_spec: DeploymentSpec):
     """Deploy and wait, keeping every field the API returned."""
     response = await client.post(
@@ -1359,7 +1364,7 @@ async def deploy_and_poll(client, deployment_spec: DeploymentSpec):
         DeploymentStatus.FAILED.value,
         DeploymentStatus.SUCCESS.value,
     ):
-        await asyncio.sleep(1)
+        await asyncio.sleep(DEPLOYMENT_POLL_SECONDS)
         response = await client.get(f"/deployments/{deployment_uuid}")
         data = response.json()
     return data
@@ -1391,7 +1396,7 @@ async def impact_and_poll(client, deployment_spec: DeploymentSpec):
         DeploymentStatus.FAILED.value,
         DeploymentStatus.SUCCESS.value,
     ):
-        await asyncio.sleep(1)
+        await asyncio.sleep(DEPLOYMENT_POLL_SECONDS)
         response = await client.get(f"/deployments/{deployment_uuid}")
         data = response.json()
     return data
@@ -1453,9 +1458,7 @@ class TestDeployments:
         """
         Test deployment with non-existent upstream dependencies.
 
-        The new behavior (vs raising DJInvalidDeploymentConfig) is to proceed
-        with deployment and mark affected nodes as INVALID, so the caller
-        can see exactly which nodes failed and why.
+        Invalid published definitions fail with their validation diagnostics.
         """
         namespace = "missing_upstreams"
         data = await deploy_and_wait(
@@ -1465,19 +1468,11 @@ class TestDeployments:
                 nodes=[default_hard_hat],
             ),
         )
-        assert data["uuid"] == mock.ANY
-        assert data["namespace"] == namespace
         assert data["status"] == "failed"
-        assert data["downstream_impacts"] == []
-        # hard_hat node deployed as INVALID (missing hard_hats upstream)
-        node_result = next(r for r in data["results"] if r["deploy_type"] == "node")
-        assert node_result["name"] == f"{namespace}.default.hard_hat"
-        assert node_result["status"] == "invalid"
-        assert node_result["operation"] == "create"
-        # link to us_state failed (node doesn't exist)
-        link_result = next(r for r in data["results"] if r["deploy_type"] == "link")
-        assert f"{namespace}.default.us_state" in link_result["name"]
-        assert link_result["status"] == "failed"
+        assert "Cannot publish invalid nodes" in json.dumps(data["results"])
+        assert f"{namespace}.default.hard_hats" in json.dumps(data["results"])
+        response = await client.get(f"/nodes/{namespace}.default.hard_hat/")
+        assert response.status_code == 404
 
     @pytest.mark.asyncio
     async def test_revalidation_only_marks_pre_existing_failures(self, client):
@@ -1490,6 +1485,7 @@ class TestDeployments:
         namespace = "revalidation_only"
         transform = TransformSpec(
             name="${prefix}default.repair_totals",
+            mode="draft",
             query="SELECT repair_order_id, price FROM ${prefix}default.repairs",
             owners=["dj"],
         )
@@ -1607,34 +1603,11 @@ class TestDeployments:
                 ],
             ),
         )
-        # Node is INVALID due to PK error; link validation error is reported
-        # separately during link deployment (not duplicated in node message)
-        assert data["uuid"] == mock.ANY
-        assert data["namespace"] == namespace
-
-        node_results = {
-            r["name"]: r for r in data["results"] if r["deploy_type"] == "node"
-        }
-        link_results = {
-            r["name"]: r for r in data["results"] if r["deploy_type"] == "link"
-        }
-
-        # Sources created successfully
-        assert node_results[f"{namespace}.default.hard_hats"]["status"] == "success"
-        assert node_results[f"{namespace}.default.us_states"]["status"] == "success"
-        assert node_results[f"{namespace}.default.us_state"]["status"] == "success"
-
-        # Dimension with bad PK is INVALID
-        hard_hat = node_results[f"{namespace}.default.hard_hat"]
-        assert hard_hat["status"] == "invalid"
-        assert "primary key ['hard_hat_id']" in hard_hat["message"]
-
-        # Link is created but warns about INVALID node
-        link = link_results[
-            f"{namespace}.default.hard_hat -> {namespace}.default.us_state"
-        ]
-        assert link["status"] == "success"
-        assert "INVALID" in link["message"]
+        assert data["status"] == "failed"
+        assert "primary key ['hard_hat_id']" in json.dumps(data["results"])
+        for name in ("hard_hat", "hard_hats", "us_state", "us_states"):
+            response = await client.get(f"/nodes/{namespace}.default.{name}/")
+            assert response.status_code == 404
 
     @pytest.mark.asyncio
     async def test_deploy_with_dimension_link_removal(
@@ -2120,6 +2093,136 @@ class TestDeployments:
         response = await client.get(f"/nodes/{namespace}.default.hard_hat")
         link = response.json()["dimension_links"][0]
         assert link["default_value"] is True
+
+    @pytest.mark.asyncio
+    async def test_redeploy_join_link_default_values(
+        self,
+        client,
+        default_hard_hats,
+        default_us_states,
+        default_us_state,
+    ):
+        """
+        default_values survives a redeploy as a noop, a change to it is an
+        update, and the stored map is exported back into the spec.
+        """
+        namespace = "join_link_default_values"
+
+        def nodes_for(default_values):
+            dim_spec = DimensionSpec(
+                name="default.hard_hat",
+                description="Hard hat dimension",
+                query="""
+                SELECT
+                    hard_hat_id,
+                    state
+                FROM ${prefix}default.hard_hats
+                """,
+                primary_key=["hard_hat_id"],
+                owners=["dj"],
+                dimension_links=[
+                    DimensionJoinLinkSpec(
+                        dimension_node="${prefix}default.us_state",
+                        join_type="left",
+                        join_on=(
+                            "${prefix}default.hard_hat.state = "
+                            "${prefix}default.us_state.state_short"
+                        ),
+                        default_values=default_values,
+                    ),
+                ],
+            )
+            return [dim_spec, default_hard_hats, default_us_states, default_us_state]
+
+        link_name = f"{namespace}.default.hard_hat -> {namespace}.default.us_state"
+
+        async def deploy(default_values):
+            data = await deploy_and_wait(
+                client,
+                DeploymentSpec(namespace=namespace, nodes=nodes_for(default_values)),
+            )
+            assert data["status"] == "success", data
+            return {
+                result["name"]: result["operation"]
+                for result in data["results"]
+                if result["name"] in (link_name, f"{namespace}.default.hard_hat")
+            }
+
+        async def stored():
+            response = await client.get(f"/nodes/{namespace}.default.hard_hat")
+            return response.json()["dimension_links"][0]
+
+        values = {"string": "Unknown", "integer": -1, "date": "1970-01-01"}
+        assert (await deploy(values))[link_name] == "create"
+        assert (await stored())["default_values"] == values
+
+        assert await deploy(values) == {f"{namespace}.default.hard_hat": "noop"}
+
+        assert (await deploy({**values, "integer": 0}))[link_name] == "update"
+        assert (await stored())["default_values"] == {**values, "integer": 0}
+
+        assert (await deploy(None))[link_name] == "update"
+        assert (await stored())["default_values"] is None
+
+    @pytest.mark.asyncio
+    async def test_default_value_on_join_link_warns_deprecated(
+        self,
+        client,
+        default_hard_hats,
+        default_us_states,
+        default_us_state,
+    ):
+        """A join link with default_value warns; default_values does not."""
+        namespace = "join_link_default_value_deprecated"
+
+        def nodes_for(**defaults):
+            dim_spec = DimensionSpec(
+                name="default.hard_hat",
+                description="Hard hat dimension",
+                query="""
+                SELECT
+                    hard_hat_id,
+                    state
+                FROM ${prefix}default.hard_hats
+                """,
+                primary_key=["hard_hat_id"],
+                owners=["dj"],
+                dimension_links=[
+                    DimensionJoinLinkSpec(
+                        dimension_node="${prefix}default.us_state",
+                        join_type="left",
+                        join_on=(
+                            "${prefix}default.hard_hat.state = "
+                            "${prefix}default.us_state.state_short"
+                        ),
+                        **defaults,
+                    ),
+                ],
+            )
+            return [dim_spec, default_hard_hats, default_us_states, default_us_state]
+
+        data = await deploy_and_wait(
+            client,
+            DeploymentSpec(
+                namespace=namespace,
+                nodes=nodes_for(default_value="Unknown"),
+            ),
+        )
+        assert data["status"] == "success", data
+        messages = [item["message"] for item in data["warnings"]]
+        assert len(messages) == 1
+        assert "`default_value` is deprecated" in messages[0]
+        assert "default_values" in messages[0]
+
+        data = await deploy_and_wait(
+            client,
+            DeploymentSpec(
+                namespace=namespace,
+                nodes=nodes_for(default_values={"string": "Unknown"}),
+            ),
+        )
+        assert data["status"] == "success", data
+        assert data["warnings"] == []
 
     @pytest.mark.asyncio
     async def test_required_dimension_from_linked_dimension_roundtrips(
@@ -2863,6 +2966,10 @@ class TestDeployments:
         )
         assert data["status"] == "success"
 
+        original = (
+            await client.get(f"/nodes/{namespace}.default.avg_length_of_employment/")
+        ).json()
+
         # Bad query - metric should fail to deploy
         default_avg_length_of_employment.query = """
         SELECT hard_hat_id FROM ${prefix}default.hard_hat
@@ -2871,22 +2978,13 @@ class TestDeployments:
             client,
             DeploymentSpec(namespace=namespace, nodes=nodes_list),
         )
-        assert data["status"] == "success"
-        metric_result = next(
-            res
-            for res in data["results"]
-            if res["name"] == "metric_update.default.avg_length_of_employment"
-        )
-        assert metric_result == {
-            "deploy_type": "node",
-            "message": "Updated metric (v2.0)\n└─ Updated query\n"
-            "[invalid] Metric metric_update.default.avg_length_of_employment has an invalid "
-            "query, should have an aggregate expression",
-            "name": "metric_update.default.avg_length_of_employment",
-            "operation": "update",
-            "changed_fields": ["query"],
-            "status": "invalid",
-        }
+        assert data["status"] == "failed"
+        assert "should have an aggregate expression" in json.dumps(data["results"])
+        saved = (
+            await client.get(f"/nodes/{namespace}.default.avg_length_of_employment/")
+        ).json()
+        assert saved["version"] == original["version"]
+        assert saved["query"] == original["query"]
 
         # Fix query - metric should deploy successfully
         default_avg_length_of_employment.query = """
@@ -2904,7 +3002,7 @@ class TestDeployments:
         )
         assert metric_result == {
             "deploy_type": "node",
-            "message": "Updated metric (v3.0)\n└─ Updated query",
+            "message": "Updated metric (v2.0)\n└─ Updated query",
             "name": "metric_update.default.avg_length_of_employment",
             "operation": "update",
             "changed_fields": ["query"],
@@ -3011,6 +3109,10 @@ class TestDeployments:
         )
         assert data["status"] == "success"
 
+        original = (
+            await client.get(f"/nodes/{namespace}.default.repairs_cube/")
+        ).json()
+
         # Update cube to have a bad dimension - cube should fail to deploy
         cube.dimensions = [
             "${prefix}default.hard_hat.state",
@@ -3021,21 +3123,13 @@ class TestDeployments:
             client,
             DeploymentSpec(namespace=namespace, nodes=nodes_list),
         )
-        assert data["status"] == "success"
-        assert data["results"][-1] == {
-            "deploy_type": "node",
-            "message": "Updated cube (v2.0)\n"
-            "└─ Updated dimensions\n"
-            "[invalid] One or more dimensions not found for cube "
-            "cube_update.default.repairs_cube: cube_update.default.us_state.non_existent_column",
-            "name": "cube_update.default.repairs_cube",
-            "operation": "update",
-            "changed_fields": ["dimensions"],
-            "status": "invalid",
-        }
+        assert data["status"] == "failed"
+        assert "non_existent_column" in json.dumps(data["results"])
+        saved = (await client.get(f"/nodes/{namespace}.default.repairs_cube/")).json()
+        assert saved["version"] == original["version"]
+        assert saved["columns"] == original["columns"]
 
-        # Remove the bad dimension — the cube is still INVALID from the previous
-        # deploy, so it gets re-deployed and should now succeed.
+        # Correcting the definition publishes the next revision.
         cube.dimensions = [
             "${prefix}default.hard_hat.state",
             "${prefix}default.us_state.state_region",
@@ -3267,6 +3361,7 @@ class TestDeployments:
             f"{namespace}.default.hard_hat.state",
         ]
 
+    @pytest.mark.run_background_tasks
     @pytest.mark.asyncio
     async def test_patch_and_deployment_agree_on_an_upstream_change(
         self,
@@ -4615,11 +4710,13 @@ class TestDeployments:
             client,
             DeploymentSpec(namespace=namespace, nodes=nodes_list),
         )
-        assert data["status"] == "success"
-        failed_result = next(
-            r for r in data["results"] if r["status"] in ("failed", "invalid")
-        )
-        assert "is not reachable from parent node" in failed_result["message"]
+        assert data["status"] == "failed"
+        assert "is not reachable from parent node" in json.dumps(data["results"])
+        saved = (
+            await client.get(f"/nodes/{namespace}.default.repairs_cube_dim_check/")
+        ).json()
+        assert saved["version"] == "v1.0"
+        assert saved["status"] == "valid"
 
     @pytest.mark.asyncio
     async def test_deploy_cube_filter_bad_column(
@@ -4657,15 +4754,11 @@ class TestDeployments:
             client,
             DeploymentSpec(namespace=namespace, nodes=nodes_list),
         )
-        assert data["status"] == "success"
-        cube_result = next(
-            r
-            for r in data["results"]
-            if r["name"] == f"{namespace}.default.filter_cube"
-        )
-        assert cube_result["status"] == "invalid"
-        assert "nonexistent_col" in cube_result["message"]
-        assert "does not exist" in cube_result["message"]
+        assert data["status"] == "failed"
+        assert "nonexistent_col" in json.dumps(data["results"])
+        assert "does not exist" in json.dumps(data["results"])
+        response = await client.get(f"/nodes/{namespace}.default.filter_cube/")
+        assert response.status_code == 404
 
     @pytest.mark.asyncio
     async def test_deploy_cube_filter_unreachable_dim(
@@ -4707,14 +4800,10 @@ class TestDeployments:
             client,
             DeploymentSpec(namespace=namespace, nodes=nodes_list),
         )
-        assert data["status"] == "success"
-        cube_result = next(
-            r
-            for r in data["results"]
-            if r["name"] == f"{namespace}.default.filter_dim_cube"
-        )
-        assert cube_result["status"] == "invalid"
-        assert "is not reachable from parent node" in cube_result["message"]
+        assert data["status"] == "failed"
+        assert "is not reachable from parent node" in json.dumps(data["results"])
+        response = await client.get(f"/nodes/{namespace}.default.filter_dim_cube/")
+        assert response.status_code == 404
 
     @pytest.mark.asyncio
     async def test_deploy_failed_with_bad_node_spec_links(
@@ -4760,63 +4849,11 @@ class TestDeployments:
                 ],
             ),
         )
-        assert data == {
-            "status": "success",
-            "uuid": mock.ANY,
-            "namespace": namespace,
-            "results": [
-                {
-                    "deploy_type": "node",
-                    "message": "Created source (v1.0)",
-                    "name": f"{namespace}.default.us_states",
-                    "status": "success",
-                    "operation": "create",
-                    "changed_fields": [],
-                },
-                {
-                    "deploy_type": "node",
-                    "message": "Created source (v1.0)",
-                    "name": f"{namespace}.default.hard_hats",
-                    "status": "success",
-                    "operation": "create",
-                    "changed_fields": [],
-                },
-                {
-                    "deploy_type": "node",
-                    "message": "Created dimension (v1.0)",
-                    "name": f"{namespace}.default.us_state",
-                    "status": "success",
-                    "operation": "create",
-                    "changed_fields": [],
-                },
-                {
-                    "deploy_type": "node",
-                    "message": "Created dimension (v1.0)\n"
-                    f"[invalid] Column 'state' referenced in join_on for "
-                    f"'{namespace}.default.us_state' not found on node "
-                    f"'{namespace}.default.hard_hat'",
-                    "name": f"{namespace}.default.hard_hat",
-                    "status": "invalid",
-                    "operation": "create",
-                    "changed_fields": [],
-                },
-                {
-                    "deploy_type": "link",
-                    "message": "Join link successfully deployed\n"
-                    f"[invalid] Node '{namespace}.default.hard_hat' is INVALID "
-                    "— link may not function until the node is fixed",
-                    "name": f"{namespace}.default.hard_hat -> {namespace}.default.us_state",
-                    "operation": "create",
-                    "status": "success",
-                    "changed_fields": [],
-                },
-            ],
-            "created_at": None,
-            "created_by": None,
-            "warnings": [],
-            "downstream_impacts": [],
-            "source": None,
-        }
+        assert data["status"] == "failed"
+        assert "Column 'state' referenced in join_on" in json.dumps(data["results"])
+        for name in ("hard_hat", "hard_hats", "us_state", "us_states"):
+            response = await client.get(f"/nodes/{namespace}.default.{name}/")
+            assert response.status_code == 404
 
     @pytest.mark.asyncio
     async def test_deploy_succeeds_with_existing_deps(
@@ -5871,29 +5908,13 @@ class TestDeployments:
             ),
         )
 
-        # The metric should succeed; the cube should fail because the external
-        # dimension attributes aren't reachable from the metric (no join path).
-        # Critically, the failure must NOT be "external.dimension is a missing
-        # dependency" — that intermediate namespace prefix must NOT be flagged
-        # as a missing node (regression test for Issue #1775).
-        assert data2["namespace"] == "analytics"
-        node_results = [r for r in data2["results"] if r["deploy_type"] == "node"]
-        assert len(node_results) == 2
-
-        metric_result = next(
-            r for r in node_results if "metric.user_count_by_type" in r["name"]
-        )
-        assert metric_result["status"] == "success"
-
-        cube_result = next(r for r in node_results if "cube.user_analysis" in r["name"])
-        assert cube_result["status"] in ("failed", "invalid")
-        # The failure is about dimension reachability, not a missing namespace prefix
-        assert "is not reachable from parent node" in cube_result["message"]
-        assert not any(
-            "external.dimension" in r.get("message", "")
-            and "missing" in r.get("message", "")
-            for r in data2["results"]
-        )
+        assert data2["status"] == "failed"
+        messages = json.dumps(data2["results"])
+        assert "is not reachable from parent node" in messages
+        assert "external.dimension is a missing dependency" not in messages
+        for name in ("metric.user_count_by_type", "cube.user_analysis"):
+            response = await client.get(f"/nodes/analytics.{name}/")
+            assert response.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -6526,9 +6547,23 @@ class TestDeclaredCubeMaterializations:
         default_us_states,
         default_us_state,
         default_avg_length_of_employment,
+        default_repair_orders,
+        default_repair_order_details,
+        default_repair_orders_fact,
     ) -> list:
         """The sources, dimensions and metric every cube in this class is built on."""
+        # Only the hard-hat link is used by these cubes.
+        default_repair_orders.dimension_links = []
+        default_repair_order_details.dimension_links = []
+        default_repair_orders_fact.dimension_links = [
+            link
+            for link in default_repair_orders_fact.dimension_links
+            if link.dimension_node == "${prefix}default.hard_hat"
+        ]
         return [
+            default_repair_orders,
+            default_repair_order_details,
+            default_repair_orders_fact,
             default_hard_hats,
             default_hard_hat,
             default_us_states,
@@ -7719,13 +7754,13 @@ class TestDeclaredCubeMaterializations:
         assert mock_qs.materialize_cube.call_count == 2
         assert mock_qs.deactivate_cube_workflow.call_args_list == []
         assert await self._persisted_materializations(client, cube_name) == [
+            (full_name, "0 6 * * *", "full", True),
             (
                 self._materialization_name(namespace),
                 "59 23 * * *",
                 "incremental_time",
                 True,
             ),
-            (full_name, "0 6 * * *", "full", True),
         ]
 
         # Both round-trip back out, so a cube pulled and pushed keeps both.
@@ -8268,13 +8303,13 @@ class TestDeclaredCubeMaterializations:
         scheduled = mock_qs.materialize_cube.call_args.kwargs["materialization_input"]
         assert scheduled.strategy == MaterializationStrategy.FULL
         assert await self._persisted_materializations(client, cube_name) == [
+            (full_name, "0 6 * * *", "full", True),
             (
                 self._materialization_name(namespace),
                 "59 23 * * *",
                 "incremental_time",
                 True,
             ),
-            (full_name, "0 6 * * *", "full", True),
         ]
 
     @pytest.mark.asyncio
@@ -8328,13 +8363,13 @@ class TestDeclaredCubeMaterializations:
             mock.call(cube_name, version="v1.0", request_headers=mock.ANY),
         ]
         assert await self._persisted_materializations(client, cube_name) == [
+            (full_name, "0 6 * * *", "full", True),
             (
                 self._materialization_name(namespace),
                 "59 23 * * *",
                 "incremental_time",
                 True,
             ),
-            (full_name, "0 6 * * *", "full", True),
         ]
 
     @pytest.mark.asyncio
@@ -8391,13 +8426,13 @@ class TestDeclaredCubeMaterializations:
             mock.call(cube_name, version="v1.0", request_headers=mock.ANY),
         ]
         assert await self._persisted_materializations(client, cube_name) == [
+            (full_name, "0 6 * * *", "full", False),
             (
                 self._materialization_name(namespace),
                 "59 23 * * *",
                 "incremental_time",
                 False,
             ),
-            (full_name, "0 6 * * *", "full", False),
         ]
 
     @pytest.mark.asyncio
@@ -8446,13 +8481,13 @@ class TestDeclaredCubeMaterializations:
         )
         assert data["status"] == "success", data
         assert await self._persisted_materializations(client, cube_name) == [
+            (full_name, "0 6 * * *", "full", True),
             (
                 self._materialization_name(namespace),
                 "59 23 * * *",
                 "incremental_time",
                 True,
             ),
-            (full_name, "0 6 * * *", "full", True),
         ]
 
         mock_qs.reset_mock()
@@ -8480,13 +8515,13 @@ class TestDeclaredCubeMaterializations:
         rescheduled = mock_qs.materialize_cube.call_args.kwargs["materialization_input"]
         assert rescheduled.strategy == MaterializationStrategy.INCREMENTAL_TIME
         assert await self._persisted_materializations(client, cube_name) == [
+            (full_name, "0 6 * * *", "full", False),
             (
                 self._materialization_name(namespace),
                 "59 23 * * *",
                 "incremental_time",
                 True,
             ),
-            (full_name, "0 6 * * *", "full", False),
         ]
 
     @pytest.mark.asyncio
@@ -8562,13 +8597,13 @@ class TestDeclaredCubeMaterializations:
             mock.call(cube_name, version="v1.0", request_headers=mock.ANY),
         ]
         assert await self._persisted_materializations(client, cube_name) == [
-            (legacy_name, "@daily", "incremental_time", False),
             (
                 self._materialization_name(namespace),
                 "0 6 * * *",
                 "incremental_time",
                 True,
             ),
+            (legacy_name, "@daily", "incremental_time", False),
         ]
 
     @pytest.mark.asyncio
@@ -8624,13 +8659,13 @@ class TestDeclaredCubeMaterializations:
         assert [item["message"] for item in data["warnings"]] == [warning]
         assert mock_qs.method_calls == []
         assert await self._persisted_materializations(client, cube_name) == [
+            (full_name, "0 6 * * *", "full", True),
             (
                 self._materialization_name(namespace),
                 "59 23 * * *",
                 "incremental_time",
                 True,
             ),
-            (full_name, "0 6 * * *", "full", True),
         ]
 
     @pytest.mark.asyncio
@@ -10448,11 +10483,10 @@ class TestCubeChainedRoleDeployment:
             client,
             DeploymentSpec(namespace=namespace, nodes=nodes),
         )
-        cube_result = next(
-            r for r in data["results"] if r["name"] == f"{namespace}.orders_cube"
-        )
-        assert cube_result["status"] in ("invalid", "failed"), cube_result
-        assert "no_such_column" in cube_result["message"], cube_result
+        assert data["status"] == "failed"
+        assert "no_such_column" in json.dumps(data["results"])
+        response = await client.get(f"/nodes/{namespace}.orders_cube/")
+        assert response.status_code == 404
 
 
 @pytest.mark.xdist_group(name="deployments")
@@ -10554,20 +10588,10 @@ class TestCubeBareDimRoleAwareDeployment:
             client,
             DeploymentSpec(namespace=namespace, nodes=self._nodes(bare=True)),
         )
-        cube_result = next(
-            r for r in data["results"] if r["name"] == f"{namespace}.orders_cube"
-        )
-        assert cube_result["status"] in ("invalid", "failed"), cube_result
-        assert f"{namespace}.dates_d" in cube_result["message"], cube_result
-        assert (
-            "not reachable" in cube_result["message"]
-            or "not available on every metric" in cube_result["message"]
-        ), cube_result
-
-        # The deploy-time status must match what revalidation would compute.
+        assert data["status"] == "failed"
+        assert "not reachable" in json.dumps(data["results"])
         response = await client.get(f"/nodes/{namespace}.orders_cube/")
-        assert response.status_code == 200, response.json()
-        assert response.json()["status"] == "invalid"
+        assert response.status_code == 404
 
     @pytest.mark.asyncio
     async def test_deploy_role_qualified_dim_passes(self, client):
@@ -12993,6 +13017,52 @@ async def test_node_checks_endpoint_evaluates_the_current_node(
 
 
 @pytest.mark.asyncio
+async def test_node_checks_endpoint_evaluates_a_cube(module__client_with_roads):
+    """
+    A cube reads its metrics and dimensions off its cube elements, which the
+    checks endpoint has to load up front rather than lazily.
+    """
+    namespace = f"cubechecks{uuid.uuid4().hex[:8]}"
+    await deploy_and_poll(
+        module__client_with_roads,
+        DeploymentSpec(
+            namespace=namespace,
+            nodes=[
+                CubeSpec(
+                    name="repairs_cube",
+                    description="Cube for analyzing repair orders.",
+                    metrics=["default.num_repair_orders"],
+                    dimensions=["default.hard_hat.state"],
+                ),
+            ],
+            checks=[
+                DeploymentCheckSpec(
+                    name="demo.described",
+                    condition="node.description != ''",
+                    gate="warn",
+                ),
+            ],
+        ),
+    )
+
+    response = await module__client_with_roads.get(
+        f"/nodes/{namespace}.repairs_cube/checks/",
+    )
+    assert response.json() == {
+        "node": f"{namespace}.repairs_cube",
+        "checks": [
+            {
+                "check": "demo.described",
+                "verdict": "passed",
+                "gate": "warn",
+                "description": "",
+            },
+        ],
+        "rulesets": [],
+    }
+
+
+@pytest.mark.asyncio
 async def test_node_checks_endpoint_is_null_without_a_governing_manifest(
     module__client_with_roads,
 ):
@@ -13347,6 +13417,9 @@ class TestMetricTypedByLinkedDimension:
                     "SELECT MAX(${prefix}acct_start.no_such_column) "
                     "FROM ${prefix}event_facts"
                 )
+        for node in nodes:
+            if node.name == "max_elapsed":
+                node.mode = NodeMode.DRAFT
         data = await deploy_and_wait(
             client,
             DeploymentSpec(namespace=namespace, nodes=nodes),
@@ -13356,7 +13429,7 @@ class TestMetricTypedByLinkedDimension:
         }
         assert invalid == {
             f"{namespace}.max_elapsed": (
-                "Created metric (v1.0)\n[invalid] Unable to infer type for column "
+                "Created metric (v0.1)\n[invalid] Unable to infer type for column "
                 f"`{namespace.replace('.', '_DOT_')}_DOT_max_elapsed`. Unresolved "
                 f"column reference(s): {namespace}.acct_start.no_such_column."
             ),
@@ -13379,17 +13452,17 @@ class TestMetricTypedByLinkedDimension:
         """Deployment message per metric when nothing links the fact to a dimension."""
         return {
             f"{namespace}.max_tenure": (
-                "Created metric (v1.0)\n[invalid] Unable to infer type for column "
+                "Created metric (v0.1)\n[invalid] Unable to infer type for column "
                 f"`{namespace}_DOT_max_tenure`. Unresolved column reference(s): "
                 f"{namespace}.acct_dim.tenure_weeks."
             ),
             f"{namespace}.max_elapsed": (
-                "Created metric (v1.0)\n[invalid] Unable to infer type for column "
+                "Created metric (v0.1)\n[invalid] Unable to infer type for column "
                 f"`{namespace}_DOT_max_elapsed`. Unresolved column reference(s): "
                 f"{namespace}.acct_start.elapsed_days."
             ),
             f"{namespace}.double_tenure": (
-                "Created metric (v1.0)\n[invalid] References invalid parent "
+                "Created metric (v0.1)\n[invalid] References invalid parent "
                 f"node(s) {namespace}.max_tenure"
             ),
         }
@@ -13403,6 +13476,9 @@ class TestMetricTypedByLinkedDimension:
     async def test_metric_on_unlinked_dimension_is_invalid(self, client):
         namespace = "dim_typed_metric_unlinked"
         nodes = self._without_links("event_facts")
+        for node in nodes:
+            if node.name in ("max_tenure", "max_elapsed", "double_tenure"):
+                node.mode = NodeMode.DRAFT
         data = await deploy_and_wait(
             client,
             DeploymentSpec(namespace=namespace, nodes=nodes),
@@ -13457,6 +13533,9 @@ class TestMetricTypedByLinkedDimension:
                         ),
                     ),
                 ]
+        for node in nodes:
+            if node.name == "max_elapsed":
+                node.mode = NodeMode.DRAFT
         data = await deploy_and_wait(
             client,
             DeploymentSpec(namespace=namespace, nodes=nodes),
@@ -13465,7 +13544,7 @@ class TestMetricTypedByLinkedDimension:
             r["name"]: r["message"] for r in data["results"] if r["status"] == "invalid"
         } == {
             f"{namespace}.max_elapsed": (
-                "Created metric (v1.0)\n[invalid] Unable to infer type for column "
+                "Created metric (v0.1)\n[invalid] Unable to infer type for column "
                 f"`{namespace}_DOT_max_elapsed`. Unresolved column reference(s): "
                 f"{namespace}.acct_start.elapsed_days."
             ),
@@ -13490,9 +13569,13 @@ class TestMetricTypedByLinkedDimension:
             ("dim_typed_metric_new_first_hop", "event_facts"),
             ("dim_typed_metric_new_second_hop", "acct_dim"),
         ):
+            drafts = self._without_links(unsaved)
+            for node in drafts:
+                if node.node_type == NodeType.METRIC:
+                    node.mode = NodeMode.DRAFT
             first = await deploy_and_wait(
                 client,
-                DeploymentSpec(namespace=name, nodes=self._without_links(unsaved)),
+                DeploymentSpec(namespace=name, nodes=drafts),
             )
             assert first["status"] == "success", first["results"]
 
@@ -13550,6 +13633,9 @@ class TestMetricTypedByLinkedDimension:
     async def test_upstream_change_keeps_unlinked_metrics_invalid(self, client):
         namespace = "dim_typed_metric_unlinked_upstream"
         unlinked = self._without_links("event_facts")
+        for node in unlinked:
+            if node.name in ("max_tenure", "max_elapsed", "double_tenure"):
+                node.mode = NodeMode.DRAFT
         first = await deploy_and_wait(
             client,
             DeploymentSpec(namespace=namespace, nodes=unlinked),

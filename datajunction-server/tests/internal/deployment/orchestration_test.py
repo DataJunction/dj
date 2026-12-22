@@ -5,6 +5,7 @@ Unit tests for DeploymentOrchestrator
 from datetime import UTC, date
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
@@ -51,6 +52,7 @@ from datajunction_server.internal.deployment.validation import (
     CubeValidationData,
     NodeValidationResult,
 )
+from datajunction_server.internal.nodes import copy_nodes_to_namespace
 from datajunction_server.internal.materializations import (
     CoverageBackfill,
     CubeMaterializationSwap,
@@ -1453,12 +1455,13 @@ class TestCubeDeployment:
     @pytest.mark.asyncio
     async def test_create_cubes_from_validation_invalid_cubes(self, orchestrator):
         """Test creating cubes when validation results contain invalid cubes.
-        Invalid cubes now go through the normal path with _cube_validation_data."""
+        Invalid draft cubes go through the normal path with _cube_validation_data."""
         invalid_results = [
             NodeValidationResult(
                 spec=CubeSpec(
                     name="test.invalid_cube",
                     node_type="cube",
+                    mode="draft",
                     metrics=[],
                     dimensions=[],
                 ),
@@ -2929,6 +2932,173 @@ async def test_validate_single_cube_with_invalid_metric(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["draft", "published"])
+async def test_cube_with_invalid_metric_respects_publication_mode(
+    client,
+    session,
+    current_user,
+    mode,
+):
+    """Published cubes reject invalid metrics; drafts preserve the dependency."""
+    metric_name = "default.num_repair_orders"
+    metric = await Node.get_by_name(session, metric_name)
+    metric.current.status = NodeStatus.INVALID
+    await session.commit()
+
+    namespace = "cube_invalid_metric"
+    orchestrator = DeploymentOrchestrator(
+        deployment_spec=DeploymentSpec(
+            namespace=namespace,
+            nodes=[
+                CubeSpec(name="cube", metrics=[metric_name], dimensions=[], mode=mode),
+            ],
+        ),
+        deployment_id=str(uuid4()),
+        session=session,
+        context=DeploymentContext(current_user=current_user),
+    )
+    if mode == "published":
+        with pytest.raises(DJInvalidDeploymentConfig) as exc:
+            await orchestrator.execute()
+        assert any(
+            error.code == ErrorCode.INVALID_CUBE and metric_name in error.message
+            for error in exc.value.errors
+        )
+        saved = await session.scalar(
+            select(Node).where(Node.name == f"{namespace}.cube"),
+        )
+        assert saved is None
+    else:
+        await orchestrator.execute()
+        saved = await Node.get_by_name(session, f"{namespace}.cube")
+        assert saved.current.mode.value == "draft"
+        assert saved.current.status == NodeStatus.INVALID
+        assert metric_name in [parent.name for parent in saved.current.parents]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["draft", "published"])
+async def test_copied_cube_rechecks_metrics_invalidated_during_copy(
+    client,
+    session,
+    current_user,
+    mode,
+):
+    """A legacy metric-reading transform invalidates copied descendants, including cubes."""
+    source = "legacy_cube_source"
+    target = "legacy_cube_copy"
+    await DeploymentOrchestrator(
+        deployment_spec=DeploymentSpec(
+            namespace=source,
+            nodes=[
+                MetricSpec(
+                    name="base",
+                    query="SELECT COUNT(*) FROM default.repair_orders",
+                ),
+                TransformSpec(
+                    name="relation",
+                    mode="draft",
+                    query="SELECT 1 AS id FROM default.repair_orders",
+                ),
+                MetricSpec(
+                    name="total",
+                    mode="draft",
+                    query="SELECT SUM(id) FROM ${prefix}relation",
+                ),
+                CubeSpec(name="cube", metrics=["${prefix}total"], mode=mode),
+            ],
+        ),
+        deployment_id=str(uuid4()),
+        session=session,
+        context=DeploymentContext(current_user=current_user),
+    ).execute()
+
+    # Simulate a graph saved before metric inputs were forbidden. Every source
+    # revision still says VALID; the copy must check its newly created parents.
+    base = await Node.get_by_name(session, f"{source}.base")
+    relation = await Node.get_by_name(session, f"{source}.relation")
+    relation.current.query = f"SELECT 1 AS id FROM {source}.base"
+    relation.current.parents = [base]
+    await session.commit()
+
+    if mode == "published":
+        with pytest.raises(DJInvalidDeploymentConfig) as exc:
+            await copy_nodes_to_namespace(session, source, target, current_user)
+        assert any(
+            error.code == ErrorCode.INVALID_CUBE and f"{target}.total" in error.message
+            for error in exc.value.errors
+        )
+        copied_names = await session.scalars(
+            select(Node.name).where(Node.namespace == target),
+        )
+        assert copied_names.all() == []
+    else:
+        results = await copy_nodes_to_namespace(session, source, target, current_user)
+        assert {
+            result.name: result.status.value
+            for result in results
+            if result.deploy_type == DeploymentResult.Type.NODE
+        } == {
+            f"{target}.base": "success",
+            f"{target}.relation": "invalid",
+            f"{target}.total": "invalid",
+            f"{target}.cube": "invalid",
+        }
+        cube = await Node.get_by_name(session, f"{target}.cube")
+        assert cube.current.status == NodeStatus.INVALID
+        assert [parent.name for parent in cube.current.parents] == [f"{target}.total"]
+
+    for name in ("base", "relation", "total", "cube"):
+        original = await Node.get_by_name(session, f"{source}.{name}")
+        assert original.current.status == NodeStatus.VALID
+
+
+@pytest.mark.asyncio
+async def test_deploy_join_link_on_invalid_draft(client, session, current_user):
+    """An invalid draft retains its join link and reports that it may not work yet."""
+    namespace = "aspirational_link"
+    join_on = f"{namespace}.broken.hard_hat_id = default.hard_hat.hard_hat_id"
+    orchestrator = DeploymentOrchestrator(
+        deployment_spec=DeploymentSpec(
+            namespace=namespace,
+            nodes=[
+                TransformSpec(
+                    name="broken",
+                    mode="draft",
+                    query="SELECT missing_column FROM default.repair_orders",
+                    dimension_links=[
+                        DimensionJoinLinkSpec(
+                            dimension_node="default.hard_hat",
+                            join_on=join_on,
+                        ),
+                    ],
+                ),
+            ],
+        ),
+        deployment_id=str(uuid4()),
+        session=session,
+        context=DeploymentContext(current_user=current_user),
+    )
+
+    result = await orchestrator.execute()
+
+    link_result = next(
+        r for r in result.results if r.deploy_type == DeploymentResult.Type.LINK
+    )
+    assert link_result.status == DeploymentResult.Status.SUCCESS
+    assert (
+        f"[invalid] Node '{namespace}.broken' is INVALID — "
+        "link may not function until the node is fixed"
+    ) in link_result.message
+    saved = await Node.get_by_name(session, f"{namespace}.broken")
+    assert saved.current.status == NodeStatus.INVALID
+    assert saved.current.mode.value == "draft"
+    assert len(saved.current.dimension_links) == 1
+    assert saved.current.dimension_links[0].join_sql == join_on
+    assert saved.current.dimension_links[0].dimension.name == "default.hard_hat"
+
+
+@pytest.mark.asyncio
 async def test_deploy_reference_link_on_invalid_node(
     session,
     current_user,
@@ -3702,6 +3872,7 @@ class TestCreateOrUpdateDimensionJoinLink:
         existing_link.join_type = JoinType.LEFT
         existing_link.join_cardinality = JoinCardinality.MANY_TO_ONE
         existing_link.default_value = None
+        existing_link.default_values = None
         existing_link.spark_hints = None
 
         node_revision = MagicMock()
@@ -3751,6 +3922,7 @@ class TestCreateOrUpdateDimensionJoinLink:
         link_epoch.join_type = JoinType.INNER
         link_epoch.join_cardinality = JoinCardinality.MANY_TO_ONE
         link_epoch.default_value = None
+        link_epoch.default_values = None
         link_epoch.spark_hints = None
 
         link_region = MagicMock()
@@ -3760,6 +3932,7 @@ class TestCreateOrUpdateDimensionJoinLink:
         link_region.join_type = JoinType.INNER
         link_region.join_cardinality = JoinCardinality.MANY_TO_ONE
         link_region.default_value = None
+        link_region.default_values = None
         link_region.spark_hints = None
 
         node_revision = MagicMock()
@@ -3822,6 +3995,7 @@ class TestCreateOrUpdateDimensionJoinLink:
         existing_link.join_type = JoinType.LEFT
         existing_link.join_cardinality = JoinCardinality.MANY_TO_ONE
         existing_link.default_value = None
+        existing_link.default_values = None
         existing_link.spark_hints = None
 
         node_revision = MagicMock()

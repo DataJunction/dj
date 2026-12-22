@@ -1087,9 +1087,7 @@ def build_synthetic_grain_group(
     # (filter-only dimensions were added by add_dimensions_from_filters() in setup_build_context)
     dimension_aliases: dict[str, str] = {}
 
-    output_dimensions = [
-        dim for dim in ctx.dimensions if dim not in ctx.filter_dimensions
-    ]
+    output_dimensions = ctx.output_dimensions
     internal_reaggregate_dimensions = missing_reaggregate_dimensions(
         decomposed_metrics.values(),
         output_dimensions,
@@ -1107,6 +1105,8 @@ def build_synthetic_grain_group(
     for dim_ref in internal_reaggregate_dimensions:
         if dim_ref not in dimension_refs:
             dimension_refs.append(dim_ref)
+    # (alias, physical column) -> index of its entry in grain_group_columns.
+    selected_columns: dict[tuple[str, str], int] = {}
     for dim_ref in dimension_refs:
         parsed_dim = parse_dimension_ref(dim_ref)
         short_name = parsed_dim.column_name
@@ -1117,13 +1117,21 @@ def build_synthetic_grain_group(
             dim_ref,
             short_name,
         )
-        dim_short_names.append(short_name)
-        dim_physical_names.append(physical_name)
-        # Use the physical column name for WHERE clause resolution:
-        # the WHERE is applied directly on the cube table, so we must reference
-        # the physical column (e.g. common_DOT_..._DOT_dateint) not the alias.
         dimension_aliases[dim_ref] = physical_name
         dimension_to_alias[dim_ref] = short_name
+        # Two refs can name one cube column through different nodes (a filter
+        # on the metric's parent and a required dimension). Select it once and
+        # name it after the output dimension.
+        column_key = (short_name, physical_name)
+        if column_key in selected_columns:
+            if dim_ref not in ctx.input_dimensions:
+                grain_group_columns[
+                    selected_columns[column_key]
+                ].semantic_name = dim_ref
+            continue
+        selected_columns[column_key] = len(grain_group_columns)
+        dim_short_names.append(short_name)
+        dim_physical_names.append(physical_name)
         grain_group_columns.append(
             ColumnMetadata(
                 name=short_name,

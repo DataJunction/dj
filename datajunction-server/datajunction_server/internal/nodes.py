@@ -1267,6 +1267,7 @@ async def copy_to_new_node(
                 role=link.role,
                 materialization_conf=link.materialization_conf,
                 default_value=link.default_value,
+                default_values=link.default_values,
                 spark_hints=link.spark_hints,
             ),
         )
@@ -1370,9 +1371,8 @@ async def copy_nodes_to_namespace(
     if not node_specs:
         return []
 
-    # Mark specs as from validated source to skip re-parsing/re-validation
-    # These specs come from already-validated nodes, so we can safely skip
-    # expensive SQL parsing and dependency extraction
+    # Reuse the exported SQL analysis and columns. The deployment still checks
+    # structural dependencies and rejects invalid published definitions.
     for spec in node_specs:
         spec._skip_validation = True
 
@@ -2665,6 +2665,7 @@ def copy_existing_node_revision(old_revision: NodeRevision, current_user: User):
                 role=link.role,
                 materialization_conf=link.materialization_conf,
                 default_value=link.default_value,
+                default_values=link.default_values,
                 spark_hints=link.spark_hints,
             )
             for link in old_revision.dimension_links
@@ -2991,6 +2992,7 @@ async def create_new_revision_from_existing(
                 role=link.role,
                 materialization_conf=link.materialization_conf,
                 default_value=link.default_value,
+                default_values=link.default_values,
                 spark_hints=link.spark_hints,
             )
             for link in old_revision.dimension_links
@@ -3228,11 +3230,15 @@ async def get_column_level_lineage(
         NodeType.SOURCE,
         NodeType.CUBE,
     ):
+        # Every column of a node reads the same query, so compile each node's
+        # query once rather than once per column.
+        compiled: dict[int, ast.Query] = {}
         return [
             await column_lineage(
                 session,
                 node_revision,
                 col.name,
+                compiled,
             )
             for col in node_revision.columns
         ]
@@ -3243,9 +3249,13 @@ async def column_lineage(
     session: AsyncSession,
     node_rev: NodeRevision,
     column_name: str,
+    compiled: dict[int, ast.Query],
 ) -> LineageColumn:
     """
     Helper function to determine the lineage for a column on a node.
+
+    ``compiled`` holds the compiled query of each node revision already seen,
+    keyed by id, so resolving many columns doesn't compile a query repeatedly.
     """
     if node_rev.type == NodeType.SOURCE:
         return LineageColumn(
@@ -3256,18 +3266,22 @@ async def column_lineage(
             lineage=[],
         )
 
-    ctx = CompileContext(session, DJException())
-    query = (
-        NodeRevision.format_metric_alias(
-            node_rev.query,  # type: ignore
-            node_rev.name,
+    if node_rev.id in compiled:
+        query_ast = compiled[node_rev.id]
+    else:
+        ctx = CompileContext(session, DJException())
+        query = (
+            NodeRevision.format_metric_alias(
+                node_rev.query,  # type: ignore
+                node_rev.name,
+            )
+            if node_rev.type == NodeType.METRIC
+            else node_rev.query
         )
-        if node_rev.type == NodeType.METRIC
-        else node_rev.query
-    )
-    query_ast = parse(query)
-    await query_ast.compile(ctx)
-    query_ast.select.add_aliases_to_unnamed_columns()
+        query_ast = parse(query)
+        await query_ast.compile(ctx)
+        query_ast.select.add_aliases_to_unnamed_columns()
+        compiled[node_rev.id] = query_ast  # type: ignore
 
     lineage_column = LineageColumn(
         column_name=column_name,
@@ -3319,6 +3333,7 @@ async def column_lineage(
                     current.name.name
                     if not current.is_struct_ref
                     else current.struct_column_name,
+                    compiled,
                 ),
             )
         else:
@@ -3573,9 +3588,11 @@ async def upsert_complex_dimension_link(
         )
         dimension_link.join_cardinality = link_input.join_cardinality
         dimension_link.default_value = link_input.default_value
+        dimension_link.default_values = link_input.default_values
         # SQLAlchemy compares old and new with ==, which counts 1 and True
         # as the same value and skips the column in the UPDATE.
         flag_modified(dimension_link, "default_value")
+        flag_modified(dimension_link, "default_values")
         dimension_link.spark_hints = link_input.spark_hints
     else:
         # If there is no existing link, create new dimension link object
@@ -3587,6 +3604,7 @@ async def upsert_complex_dimension_link(
             join_cardinality=link_input.join_cardinality,
             role=link_input.role,
             default_value=link_input.default_value,
+            default_values=link_input.default_values,
             spark_hints=link_input.spark_hints,
         )
         new_revision.dimension_links.append(dimension_link)  # type: ignore
@@ -4947,6 +4965,7 @@ async def refresh_source(
                 role=link.role,
                 materialization_conf=link.materialization_conf,
                 default_value=link.default_value,
+                default_values=link.default_values,
                 spark_hints=link.spark_hints,
             )
             for link in current_revision.dimension_links

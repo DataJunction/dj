@@ -162,3 +162,32 @@ async def test_resolver_gets_no_cube_for_a_query_without_metrics(calls):
         resolve_execution=True,
     )
     assert calls["resolve"][0]["matched_cube"] is None
+
+
+@pytest.mark.asyncio
+async def test_scopes_skip_pinned_cube_validation_and_engine(calls, monkeypatch):
+    from datajunction_server.construction.build_v3.filter_requirements import (
+        MetricFilterScope,
+    )
+
+    checked = CheckedFilters(
+        [],
+        metric_scopes={"m": MetricFilterScope("m", ("d.x = 1",))},
+    )
+
+    async def check(*args):
+        return checked
+
+    monkeypatch.setattr(prepare, "check_filter_requirements", check)
+    prepared = await prepare_metrics_query(
+        MagicMock(),
+        ["m"],
+        [],
+        [],
+        matched_cube=MagicMock(),
+        resolve_execution=True,
+    )
+    assert prepared.filters is checked
+    assert calls["validate"] == []
+    assert calls["resolve"][0]["use_materialized"] is False
+    assert calls["resolve"][0]["dialect_override"] is None

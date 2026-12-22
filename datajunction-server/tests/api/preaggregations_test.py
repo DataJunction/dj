@@ -603,6 +603,7 @@ class TestListPreaggregations:
         assert response.status_code == 404
         assert "Version" in response.json()["message"]
 
+    @pytest.mark.run_background_tasks
     @pytest.mark.asyncio
     async def test_list_preaggs_include_stale(self, client_with_preaggs):
         """

@@ -8,7 +8,8 @@ title: "Dimensions"
 Dimension nodes can be thought of as **special views**, with the additional ability to configure joins.
 {{< /alert >}}
 
-Dimension nodes include a query that can select from any other node to create a representation of a dimension.
+Dimension nodes include a query that can select from source, transform, or dimension nodes to create a representation of a dimension.
+They cannot read from metric nodes, including materialized metrics. Drafts with metric dependencies are invalid and cannot be published.
 They must always have a primary key configured, and can have any number of associated dimensional attributes.
 
 One key feature of dimension nodes is the ability to configure **join links**. Any DJ node can be linked to a dimension

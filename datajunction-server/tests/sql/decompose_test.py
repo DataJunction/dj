@@ -2717,6 +2717,8 @@ def test_is_duplication_invariant():
     assert invariant("SELECT HLL_SKETCH_AGG(x) FROM t") is True
     assert invariant("SELECT HLL_UNION_AGG(x) FROM t") is True
     assert invariant("SELECT EVERY(x) FROM t") is True
+    assert invariant("SELECT BOOL_OR(x) FROM t") is True
+    assert invariant("SELECT BOOL_AND(x) FROM t") is True
     # Pick-one-row: arbitrary which row, but extra copies can't move the answer --
     # the same verdict ANY_VALUE gets from its ANY_VALUE merge.
     assert invariant("SELECT ANY_VALUE(x) FROM t") is True
@@ -2728,6 +2730,22 @@ def test_is_duplication_invariant():
     assert invariant("SELECT ARRAY_AGG(x) FROM t") is False
     assert invariant("SELECT COUNT_MIN_SKETCH(x, 0.1, 0.9, 1) FROM t") is False
     assert invariant("SELECT APPROX_PERCENTILE(x, 0.5) FROM t") is False
+
+
+@pytest.mark.parametrize("name", ["BOOL_OR", "BOOL_AND"])
+@pytest.mark.parametrize("cast_to_integer", [False, True])
+def test_boolean_metric_duplication_sensitivity(
+    name: str,
+    cast_to_integer: bool,
+) -> None:
+    expression = f"{name}(x)"
+    if cast_to_integer:
+        expression = f"CAST({expression} AS INTEGER)"
+    query = parse(f"SELECT {expression} FROM t")
+    assert is_metric_duplication_sensitive(query) is False
+    # An immune boolean aggregate must not hide a sensitive term.
+    query = parse(f"SELECT {expression}, SUM(y) FROM t")
+    assert is_metric_duplication_sensitive(query) is True
 
 
 def test_duplication_invariant_allowlist_is_only_for_non_decomposables():

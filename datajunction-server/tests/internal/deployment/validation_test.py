@@ -12,7 +12,7 @@ from datajunction_server.database.catalog import Catalog
 from datajunction_server.database.column import Column
 from datajunction_server.database.node import Node, NodeRevision
 from datajunction_server.database.user import OAuthProvider, User
-from datajunction_server.errors import DJError, ErrorCode
+from datajunction_server.errors import DJError, DJInvalidDeploymentConfig, ErrorCode
 from datajunction_server.internal.deployment.type_inference import validate_node_query
 from datajunction_server.internal.deployment.validation import (
     NodeSpecBulkValidator,
@@ -21,6 +21,7 @@ from datajunction_server.internal.deployment.validation import (
     _declared_link_keys,
     _reparse_column_types,
     bulk_validate_node_data,
+    require_valid_published_nodes,
 )
 from datajunction_server.models.deployment import (
     ColumnSpec,
@@ -467,7 +468,7 @@ class TestValidateQuery:
         )
 
         validator = NodeSpecBulkValidator(context)
-        result = validator.validate_query_node(spec)
+        result = (await validator.validate([spec]))[0]
 
         assert result.status == NodeStatus.INVALID
         error_codes = [e.code for e in result.errors]
@@ -3219,3 +3220,130 @@ class TestHardcodedNamespaceRefCheck:
         error = validator._check_hardcoded_namespace_ref(spec)
 
         assert error is None
+
+
+@pytest.mark.parametrize("mode", ["draft", "published"])
+@pytest.mark.parametrize(
+    "code",
+    [None, ErrorCode.TYPE_INFERENCE, ErrorCode.INVALID_CUBE],
+)
+def test_publication_policy_is_independent_of_error_kind(mode, code):
+    errors = [DJError(code=code, message="Invalid definition")] if code else []
+    result = NodeValidationResult(
+        spec=TransformSpec(name="test.invalid", query="SELECT 1", mode=mode),
+        status=NodeStatus.INVALID,
+        inferred_columns=[],
+        errors=errors,
+        dependencies=[],
+    )
+    if mode == "draft":
+        require_valid_published_nodes([result])
+        return
+
+    with pytest.raises(DJInvalidDeploymentConfig) as exc:
+        require_valid_published_nodes([result])
+    assert [error.code for error in exc.value.errors] == ([code] if code else [])
+    if code:
+        assert exc.value.errors[0].message == "test.invalid: Invalid definition"
+    assert "test.invalid" in exc.value.message
+
+
+async def test_copied_invalid_status_is_preserved(session):
+    spec = TransformSpec(
+        name="test.invalid_copy",
+        query="This copied SQL must not be parsed",
+        mode="draft",
+        columns=[ColumnSpec(name="id", type="int")],
+    )
+    spec._skip_validation = True
+    spec._source_status = NodeStatus.INVALID
+    results = await bulk_validate_node_data([spec], {spec.name: []}, session, {})
+    assert results[0].status == NodeStatus.INVALID
+    assert results[0].inferred_columns == spec.columns
+    assert results[0].errors == []
+
+
+def test_publication_errors_identify_each_node():
+    error = DJError(
+        code=ErrorCode.TYPE_INFERENCE,
+        message="Unable to infer column type",
+        debug={"column": "amount"},
+        context="SELECT amount",
+    )
+    results = [
+        NodeValidationResult(
+            spec=TransformSpec(name=name, query="SELECT amount"),
+            status=NodeStatus.INVALID,
+            inferred_columns=[],
+            errors=[error],
+            dependencies=[],
+        )
+        for name in ("test.first", "test.second")
+    ]
+    with pytest.raises(DJInvalidDeploymentConfig) as exc:
+        require_valid_published_nodes(results)
+    assert [item.message for item in exc.value.errors] == [
+        "test.first: Unable to infer column type",
+        "test.second: Unable to infer column type",
+    ]
+    assert all(item.debug == error.debug for item in exc.value.errors)
+    assert all(item.context == error.context for item in exc.value.errors)
+    assert error.message == "Unable to infer column type"
+
+
+@pytest.mark.parametrize("source_status", [NodeStatus.VALID, NodeStatus.INVALID])
+async def test_copied_source_does_not_require_query_output(session, source_status):
+    spec = SourceSpec(
+        name="test.empty_source",
+        mode="draft",
+        catalog="default",
+        schema_="test",
+        table="facts",
+        columns=[],
+    )
+    spec._skip_validation = True
+    spec._source_status = source_status
+    results = await bulk_validate_node_data([spec], {spec.name: []}, session, {})
+    assert results[0].status == source_status
+    assert results[0].errors == []
+
+
+async def test_copied_metric_requires_exported_columns(session):
+    spec = MetricSpec(
+        name="test.empty_metric",
+        query="This copied SQL must not be parsed",
+    )
+    spec._skip_validation = True
+    results = await bulk_validate_node_data([spec], {spec.name: []}, session, {})
+    assert results[0].status == NodeStatus.INVALID
+    assert any(
+        error.code == ErrorCode.INVALID_SQL_QUERY
+        and error.message == "No columns could be inferred from the SQL query."
+        for error in results[0].errors
+    )
+
+
+@pytest.mark.parametrize("spec_type", [TransformSpec, DimensionSpec])
+async def test_copied_relation_with_unloaded_parent_is_invalid(session, spec_type):
+    spec = spec_type(
+        name="test.child",
+        query="SELECT id FROM test.unloaded_parent",
+        columns=[ColumnSpec(name="id", type="int")],
+        primary_key=["id"],
+    )
+    spec._skip_validation = True
+    spec._source_status = NodeStatus.VALID
+    results = await bulk_validate_node_data(
+        [spec],
+        {spec.name: ["test.unloaded_parent"]},
+        session,
+        {},
+    )
+    assert results[0].status == NodeStatus.INVALID
+    assert any(
+        error.code == ErrorCode.MISSING_PARENT
+        and "test.unloaded_parent" in error.message
+        for error in results[0].errors
+    )
+    with pytest.raises(DJInvalidDeploymentConfig):
+        require_valid_published_nodes(results)
