@@ -639,7 +639,7 @@ class MetricMetadataBase(BaseModel):  # type: ignore
         default=MetricDirection.NEUTRAL,
     )
     unit: MetricUnit | None = Field(
-        sa_column=SqlaColumn(Enum(MetricUnit)),
+        sa_column=SqlaColumn(Enum(MetricUnit, native_enum=False, length=255)),
         default=MetricUnit.UNKNOWN,
     )
 
